@@ -1182,7 +1182,10 @@ export class NewApiClient {
   /** Tells the server to revoke the session, then clears the local one. */
   async logout(): Promise<void> {
     const session = this.scopedSession();
-    if (session?.access_token) {
+    if (!session) {
+      return;
+    }
+    if (session.access_token) {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${session.access_token}`,
@@ -1203,11 +1206,9 @@ export class NewApiClient {
       }
     }
     if (this.accountId) {
-      await removeAccount(this.accountId, session ?? undefined);
-    } else if (session) {
-      await removeAccount(accountIdOf(session), session);
+      await removeAccount(this.accountId, session);
     } else {
-      await saveSession(null);
+      await removeAccount(accountIdOf(session), session);
     }
   }
 

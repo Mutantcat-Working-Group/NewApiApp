@@ -558,6 +558,40 @@ describe('logout coordination', () => {
       expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(reloggedIn);
     },
   );
+
+  it.each(['explicit', 'implicit'] as const)(
+    'preserves a queued re-login when %s account logout captures no session',
+    async (mode) => {
+      const reloggedIn = makeSession({
+        access_token: 'relogin-token',
+        access_expires_at: Math.floor(Date.now() / 1000) + 7200,
+        refresh_token: 'relogin-refresh-token',
+        session_id: 'relogin-session',
+      });
+      const locks = createMockLockManager();
+      vi.stubGlobal('navigator', { locks });
+      const blockerEntered = deferred<void>();
+      const releaseBlocker = deferred<void>();
+      const blocker = locks.request('newapi-account-store', async () => {
+        blockerEntered.resolve();
+        await releaseBlocker.promise;
+      });
+      await blockerEntered.promise;
+
+      const relogin = saveSession(reloggedIn);
+      await vi.waitFor(() => expect(locks.request).toHaveBeenCalledTimes(2));
+      const client =
+        mode === 'explicit' ? new NewApiClient(SITE, CANONICAL_ID) : new NewApiClient(SITE);
+      const pendingLogout = client.logout();
+
+      releaseBlocker.resolve();
+      await Promise.all([blocker, relogin, pendingLogout]);
+
+      expect(loadSession()).toEqual(reloggedIn);
+      expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(reloggedIn);
+      expect(tauriFetch).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('refresh coordination', () => {

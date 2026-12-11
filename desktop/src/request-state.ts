@@ -39,6 +39,21 @@ export function createRequestGate(): RequestGate {
   };
 }
 
+type PendingRequestClient = { cancelPendingRequests: () => void };
+
+/** Cancels sibling requests only while their ticket still owns the gate. */
+export function cancelPendingRequestsForCurrentTicket(
+  gate: RequestGate,
+  ticket: number,
+  client: PendingRequestClient | null,
+): boolean {
+  if (!gate.isCurrent(ticket)) {
+    return false;
+  }
+  client?.cancelPendingRequests();
+  return true;
+}
+
 type BooleanRef = { current: boolean };
 
 /** A failed switch must not leave the previous request's spinner or guards behind. */

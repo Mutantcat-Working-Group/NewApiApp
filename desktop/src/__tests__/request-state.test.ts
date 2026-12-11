@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createRequestGate, resetLoadingAfterFailedAccountSwitch } from '../request-state';
+import {
+  cancelPendingRequestsForCurrentTicket,
+  createRequestGate,
+  resetLoadingAfterFailedAccountSwitch,
+} from '../request-state';
 
 describe('desktop request gate', () => {
   it('invalidation aborts the active signal and makes its ticket stale', () => {
@@ -52,6 +56,27 @@ describe('desktop request gate', () => {
     expect(gate.isCurrent(first.ticket)).toBe(false);
     expect(gate.isCurrent(second.ticket)).toBe(true);
     expect(second.signal.aborted).toBe(false);
+  });
+});
+
+describe('failed request cancellation', () => {
+  it('cancels sibling requests for the current ticket', () => {
+    const gate = createRequestGate();
+    const { ticket } = gate.begin();
+    const client = { cancelPendingRequests: vi.fn() };
+
+    expect(cancelPendingRequestsForCurrentTicket(gate, ticket, client)).toBe(true);
+    expect(client.cancelPendingRequests).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not cancel requests for a stale ticket', () => {
+    const gate = createRequestGate();
+    const { ticket } = gate.begin();
+    gate.invalidate();
+    const client = { cancelPendingRequests: vi.fn() };
+
+    expect(cancelPendingRequestsForCurrentTicket(gate, ticket, client)).toBe(false);
+    expect(client.cancelPendingRequests).not.toHaveBeenCalled();
   });
 });
 

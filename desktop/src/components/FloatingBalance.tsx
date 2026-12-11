@@ -23,7 +23,11 @@ import FittedText from './FittedText';
 import { cacheKey, formatCacheAge, readCache, writeCache } from '../cache';
 import { subscribeRateLimit } from '../rate-limit';
 import type { RateLimitStatus } from '../rate-limit';
-import { createRequestGate, resetLoadingAfterFailedAccountSwitch } from '../request-state';
+import {
+  cancelPendingRequestsForCurrentTicket,
+  createRequestGate,
+  resetLoadingAfterFailedAccountSwitch,
+} from '../request-state';
 
 const REFRESH_INTERVAL_MS = 30000;
 
@@ -137,8 +141,9 @@ export default function FloatingBalance() {
         setDataSavedAt(cached.savedAt);
       }
     }
+    let client: NewApiClient | null = null;
     try {
-      const client = new NewApiClient(session.baseUrl, accountIdOf(session), signal);
+      client = new NewApiClient(session.baseUrl, accountIdOf(session), signal);
       const [nextStatus, nextUser] = await Promise.all([client.getStatus(), client.getSelf()]);
       if (!requestGate.isCurrent(ticket)) {
         return;
@@ -152,7 +157,10 @@ export default function FloatingBalance() {
         user: nextUser,
       });
     } catch (loadError) {
-      if (!requestGate.isCurrent(ticket) || isAbortError(loadError)) {
+      if (!cancelPendingRequestsForCurrentTicket(requestGate, ticket, client)) {
+        return;
+      }
+      if (isAbortError(loadError)) {
         return;
       }
       if (loadError instanceof RateLimitError) {

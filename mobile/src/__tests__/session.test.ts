@@ -17,6 +17,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   __resetRefreshCoordinatorForTests,
   NewApiClient,
+  RateLimitError,
+  SessionExpiredError,
   SessionNetworkError,
   accountIdOf,
   isSameAccount,
@@ -319,6 +321,22 @@ describe('refresh coordination', () => {
       name: 'timeout response',
       respond: () => Promise.resolve(makeResponse(408, { success: false, message: 'Request Timeout' })),
     },
+    {
+      name: '403 response',
+      respond: () => Promise.resolve(makeResponse(403, { success: false, message: 'Forbidden' })),
+    },
+    {
+      name: '404 response',
+      respond: () => Promise.resolve(makeResponse(404, { success: false, message: 'Not Found' })),
+    },
+    {
+      name: '405 response',
+      respond: () => Promise.resolve(makeResponse(405, { success: false, message: 'Method Not Allowed' })),
+    },
+    {
+      name: '409 response',
+      respond: () => Promise.resolve(makeResponse(409, { success: false, message: 'Conflict' })),
+    },
   ];
 
   beforeEach(() => {
@@ -389,19 +407,107 @@ describe('refresh coordination', () => {
     },
   );
 
-  test('classifies a malformed refresh success as SessionNetworkError without dropping the account', async () => {
+  test.each(['proactive refresh', 'after a 401'] as const)(
+    'classifies refresh 429 as RateLimitError without dropping the account during %s',
+    async (trigger) => {
+      const proactive = trigger === 'proactive refresh';
+      const session = makeSession({
+        access_token: proactive ? 'expired-token' : 'active-token',
+        access_expires_at: proactive ? 1 : Math.floor(Date.now() / 1000) + 3600,
+        refresh_token: 'refresh-token',
+      });
+      seedActiveSession(session);
+      if (!proactive) {
+        fetchMock.mockResolvedValueOnce(makeResponse(401, { success: false, message: 'Unauthorized' }));
+      }
+      fetchMock.mockResolvedValueOnce(
+        makeResponse(
+          429,
+          { success: false, message: 'Too Many Requests' },
+          { 'retry-after': '2' },
+        ),
+      );
+      const client = new NewApiClient(SITE, CANONICAL_ID);
+
+      await expect(client.getSelf()).rejects.toBeInstanceOf(RateLimitError);
+
+      expect(await loadSession()).toEqual(session);
+      expect(fetchMock).toHaveBeenCalledTimes(proactive ? 1 : 2);
+    },
+  );
+
+  test.each([
+    {
+      name: '401 response',
+      respond: () => Promise.resolve(makeResponse(401, { success: false, message: 'Unauthorized' })),
+    },
+    {
+      name: 'HTTP 200 auth message',
+      respond: () =>
+        Promise.resolve(makeResponse(200, { success: false, message: 'invalid access token' })),
+    },
+    {
+      name: '403 auth message',
+      respond: () =>
+        Promise.resolve(makeResponse(403, { success: false, message: 'Access token invalid' })),
+    },
+  ])('deletes only the affected account after an explicit $name refresh failure', async ({ respond }) => {
     const session = makeSession({
       access_token: 'expired-token',
       access_expires_at: 1,
       refresh_token: 'refresh-token',
     });
-    seedActiveSession(session);
-    fetchMock.mockResolvedValueOnce(makeResponse(200, { success: true, data: {} }));
+    const unrelated = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'other-token',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    seedAccountStore({
+      version: 2,
+      activeAccountId: CANONICAL_ID,
+      accounts: {
+        [CANONICAL_ID]: session,
+        [accountIdOf(unrelated)]: unrelated,
+      },
+    });
+    fetchMock.mockImplementationOnce(respond);
     const client = new NewApiClient(SITE, CANONICAL_ID);
 
-    await expect(client.getSelf()).rejects.toBeInstanceOf(SessionNetworkError);
+    await expect(client.getSelf()).rejects.toBeInstanceOf(SessionExpiredError);
 
-    expect(await loadSession()).toEqual(session);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await loadSessionById(CANONICAL_ID)).toBeNull();
+    expect(await listAccounts()).toEqual([unrelated]);
+    expect(await loadSession()).toEqual(unrelated);
   });
+
+  test.each([
+    { name: 'missing access token', data: {} },
+    { name: 'blank access token', data: { access_token: '   ' } },
+    { name: 'missing expiry', data: { access_token: 'new-token' } },
+    {
+      name: 'non-numeric expiry',
+      data: { access_token: 'new-token', access_expires_at: 'later' },
+    },
+    {
+      name: 'non-finite expiry',
+      data: { access_token: 'new-token', access_expires_at: Number.NaN },
+    },
+  ])(
+    'classifies malformed refresh success with $name as SessionNetworkError without dropping the account',
+    async ({ data }) => {
+      const session = makeSession({
+        access_token: 'expired-token',
+        access_expires_at: 1,
+        refresh_token: 'refresh-token',
+      });
+      seedActiveSession(session);
+      fetchMock.mockResolvedValueOnce(makeResponse(200, { success: true, data }));
+      const client = new NewApiClient(SITE, CANONICAL_ID);
+
+      await expect(client.refresh(session)).rejects.toBeInstanceOf(SessionNetworkError);
+
+      expect(storage.setItem).not.toHaveBeenCalled();
+      expect(await loadSession()).toEqual(session);
+    },
+  );
 });

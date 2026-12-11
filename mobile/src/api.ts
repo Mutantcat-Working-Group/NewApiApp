@@ -122,10 +122,10 @@ function isAuthFailure(response: RawResponse): boolean {
   if (response.status === 401) {
     return true;
   }
-  if (response.data.success) {
+  if (response.data?.success) {
     return false;
   }
-  return AUTH_FAILURE_PATTERN.test(response.data.message ?? '');
+  return AUTH_FAILURE_PATTERN.test(response.data?.message ?? '');
 }
 
 /**
@@ -847,7 +847,10 @@ export class NewApiClient {
       throw new SessionNetworkError(response.data?.message || undefined);
     }
     if (!response.ok) {
-      throw new SessionExpiredError(response.data?.message || '刷新会话失败');
+      if (isAuthFailure(response)) {
+        throw new SessionExpiredError(response.data?.message || '刷新会话失败');
+      }
+      throw new SessionNetworkError(response.data?.message || undefined);
     }
     if (!response.data || typeof response.data.success !== 'boolean') {
       throw new SessionNetworkError('刷新响应格式异常');
@@ -864,9 +867,15 @@ export class NewApiClient {
       !data ||
       typeof data !== 'object' ||
       typeof data.access_token !== 'string' ||
-      !data.access_token
+      !data.access_token.trim()
     ) {
       throw new SessionNetworkError('刷新响应缺少访问令牌');
+    }
+    if (
+      typeof data.access_expires_at !== 'number' ||
+      !Number.isFinite(data.access_expires_at)
+    ) {
+      throw new SessionNetworkError('刷新响应中的访问令牌有效期无效');
     }
     const nextRefreshToken = getRefreshCookie(response.headers) ?? session.refresh_token;
     const next: StoredSession = {

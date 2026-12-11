@@ -116,7 +116,9 @@ export function refreshAccountSecret<T>(
 function sessionWasRefreshed(previous: StoredSession, latest: StoredSession): boolean {
   return (
     latest.access_token !== previous.access_token ||
-    latest.access_expires_at > previous.access_expires_at
+    latest.access_expires_at > previous.access_expires_at ||
+    latest.refresh_token !== previous.refresh_token ||
+    latest.session_id !== previous.session_id
   );
 }
 
@@ -137,7 +139,10 @@ function refreshAccountSession(
   }
   return navigator.locks.request(`newapi-refresh:${accountId}`, async () => {
     const latest = loadSessionById(accountId);
-    if (latest && sessionWasRefreshed(previousSession, latest)) {
+    if (!latest) {
+      throw new SessionExpiredError();
+    }
+    if (sessionWasRefreshed(previousSession, latest)) {
       return latest;
     }
     return refreshInThisRealm();
@@ -301,10 +306,10 @@ function isAuthFailure(response: RawResponse): boolean {
   if (response.status === 401) {
     return true;
   }
-  if (response.data.success) {
+  if (response.data?.success) {
     return false;
   }
-  return AUTH_FAILURE_PATTERN.test(response.data.message ?? '');
+  return AUTH_FAILURE_PATTERN.test(response.data?.message ?? '');
 }
 
 /**
@@ -977,7 +982,10 @@ export class NewApiClient {
       throw new SessionNetworkError(response.data?.message || undefined);
     }
     if (!response.ok) {
-      throw new SessionExpiredError(response.data?.message || 'Refresh failed');
+      if (isAuthFailure(response)) {
+        throw new SessionExpiredError(response.data?.message || 'Refresh failed');
+      }
+      throw new SessionNetworkError(response.data?.message || undefined);
     }
     if (!response.data || typeof response.data.success !== 'boolean') {
       throw new SessionNetworkError('Malformed refresh response');
@@ -994,9 +1002,15 @@ export class NewApiClient {
       !data ||
       typeof data !== 'object' ||
       typeof data.access_token !== 'string' ||
-      !data.access_token
+      !data.access_token.trim()
     ) {
       throw new SessionNetworkError('Refresh response is missing an access token');
+    }
+    if (
+      typeof data.access_expires_at !== 'number' ||
+      !Number.isFinite(data.access_expires_at)
+    ) {
+      throw new SessionNetworkError('Refresh response has an invalid access expiry');
     }
     const nextRefreshToken = getRefreshCookie(response.headers) ?? session.refresh_token;
     const next: StoredSession = {

@@ -25,6 +25,7 @@ import type { StoredSession } from './api';
 import { cacheKey, readCache, writeCache, clearCachePrefix } from './cache';
 import { subscribeRateLimit } from './rate-limit';
 import type { RateLimitStatus } from './rate-limit';
+import { createRequestGate, resetLoadingAfterFailedAccountSwitch } from './request-state';
 import type {
   CheckinStatus,
   GroupInfo,
@@ -139,20 +140,17 @@ function MainApp() {
   const [persistTick, setPersistTick] = useState(0);
   /** 跨窗口切换时对比用：监听回调里拿不到最新的 session state。 */
   const sessionRef = useRef<StoredSession | null>(loadSession());
-  const requestTicketRef = useRef(0);
-  const requestAbortRef = useRef<AbortController | null>(null);
+  const [requestGate] = useState(createRequestGate);
 
   const invalidatePendingRequests = useCallback(() => {
-    requestTicketRef.current += 1;
-    requestAbortRef.current?.abort();
-    requestAbortRef.current = null;
+    requestGate.invalidate();
     refreshingRef.current = false;
     refreshQueuedRef.current = false;
     if (rateLimitRetryRef.current !== null) {
       window.clearTimeout(rateLimitRetryRef.current);
       rateLimitRetryRef.current = null;
     }
-  }, []);
+  }, [requestGate]);
 
   useEffect(() => subscribeRateLimit(setRateLimit), []);
 
@@ -243,7 +241,7 @@ function MainApp() {
   }
 
   const loadExtras = useCallback(async (client: NewApiClient, ticket: number) => {
-    const isCurrent = () => ticket === requestTicketRef.current;
+    const isCurrent = () => requestGate.isCurrent(ticket);
     const ignore = (err: unknown) => {
       if (
         err instanceof SessionExpiredError ||
@@ -301,7 +299,7 @@ function MainApp() {
         setLoadingExtras(false);
       }
     }
-  }, []);
+  }, [requestGate]);
 
   const loadDashboard = useCallback(async () => {
     if (!session) {
@@ -312,9 +310,7 @@ function MainApp() {
       return;
     }
     invalidatePendingRequests();
-    const ticket = requestTicketRef.current;
-    const controller = new AbortController();
-    requestAbortRef.current = controller;
+    const { ticket, signal } = requestGate.begin();
     refreshingRef.current = true;
     setLoading(true);
     setLoadingExtras(false);
@@ -329,14 +325,14 @@ function MainApp() {
       }
     }
     try {
-      const activeClient = new NewApiClient(session.baseUrl, activeAccountId, controller.signal);
+      const activeClient = new NewApiClient(session.baseUrl, activeAccountId, signal);
       const [nextStatus, nextUser, nextTokens, nextStat] = await Promise.all([
         activeClient.getStatus(),
         activeClient.getSelf(),
         activeClient.getTokens(),
         activeClient.getSelfLogStat(),
       ]);
-      if (ticket !== requestTicketRef.current) {
+      if (!requestGate.isCurrent(ticket)) {
         return;
       }
       setStatus(nextStatus);
@@ -347,7 +343,7 @@ function MainApp() {
       setDataSavedAt(null);
       rateLimitBackoffRef.current = 12_000;
       await loadExtras(activeClient, ticket);
-      if (ticket !== requestTicketRef.current) {
+      if (!requestGate.isCurrent(ticket)) {
         return;
       }
       // Merge into the stored session only if it has not changed since the
@@ -359,13 +355,13 @@ function MainApp() {
           await storeSession(merged, stored);
         }
       }
-      if (ticket !== requestTicketRef.current) {
+      if (!requestGate.isCurrent(ticket)) {
         return;
       }
       // 记号推进后，下面的 effect 会把这个账号的新快照写进磁盘缓存。
       setPersistTick((t) => t + 1);
     } catch (loadError) {
-      if (ticket !== requestTicketRef.current || isAbortError(loadError)) {
+      if (!requestGate.isCurrent(ticket) || isAbortError(loadError)) {
         return;
       }
       if (loadError instanceof SessionExpiredError) {
@@ -386,8 +382,8 @@ function MainApp() {
       }
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     } finally {
-      if (ticket === requestTicketRef.current) {
-        requestAbortRef.current = null;
+      if (requestGate.isCurrent(ticket)) {
+        requestGate.finish(ticket);
         refreshingRef.current = false;
         const stillLoggedIn = Boolean(loadSession());
         if (refreshQueuedRef.current && stillLoggedIn) {
@@ -399,7 +395,7 @@ function MainApp() {
         }
       }
     }
-  }, [session, invalidatePendingRequests]);
+  }, [session, invalidatePendingRequests, requestGate]);
 
   // 每次成功刷新后把看板快照落盘；下次冷启动或限流时用它顶着。
   useEffect(() => {
@@ -511,10 +507,10 @@ function MainApp() {
 
   async function handleSwitchAccount(accountId: string) {
     invalidatePendingRequests();
-    const ticket = requestTicketRef.current;
+    const ticket = requestGate.currentTicket();
     try {
       await setActiveAccount(accountId);
-      if (ticket !== requestTicketRef.current) {
+      if (!requestGate.isCurrent(ticket)) {
         return;
       }
       resetDashboardData();
@@ -523,7 +519,17 @@ function MainApp() {
       setSession(next);
       setAccounts(listAccounts());
     } catch (switchError) {
-      if (ticket === requestTicketRef.current && !isAbortError(switchError)) {
+      if (!requestGate.isCurrent(ticket)) {
+        return;
+      }
+      resetLoadingAfterFailedAccountSwitch(
+        requestGate,
+        refreshingRef,
+        refreshQueuedRef,
+        setLoading,
+        setLoadingExtras,
+      );
+      if (!isAbortError(switchError)) {
         setError(switchError instanceof Error ? switchError.message : String(switchError));
       }
     }
@@ -531,7 +537,7 @@ function MainApp() {
 
   async function handleRemoveAccount(accountId: string) {
     invalidatePendingRequests();
-    const ticket = requestTicketRef.current;
+    const ticket = requestGate.currentTicket();
     try {
       const target = listAccounts().find((item) => accountIdOf(item) === accountId);
       if (target) {
@@ -540,7 +546,7 @@ function MainApp() {
         await removeAccount(accountId);
       }
       clearCachePrefix(accountId);
-      if (ticket !== requestTicketRef.current) {
+      if (!requestGate.isCurrent(ticket)) {
         return;
       }
       resetDashboardData();
@@ -549,7 +555,7 @@ function MainApp() {
       setSession(next);
       setAccounts(listAccounts());
     } catch (removeError) {
-      if (ticket === requestTicketRef.current && !isAbortError(removeError)) {
+      if (requestGate.isCurrent(ticket) && !isAbortError(removeError)) {
         setError(removeError instanceof Error ? removeError.message : String(removeError));
       }
     }

@@ -13,6 +13,7 @@ import {
   NewApiClient,
   RateLimitError,
   SessionExpiredError,
+  SessionNetworkError,
   accountIdOf,
   listAccounts,
   loadSession,
@@ -144,7 +145,12 @@ function AppContent() {
           // 模型分布和逐小时走势都由 src/usage.ts 在客户端算。
           // 站点禁用该接口时不影响其它卡片，但限流与会话失效必须照样抛出去。
           client.getQuotaDates(dayAgo, now).catch((extraError: unknown) => {
-            if (extraError instanceof RateLimitError || extraError instanceof SessionExpiredError) {
+            if (
+              extraError instanceof RateLimitError ||
+              extraError instanceof SessionExpiredError ||
+              extraError instanceof SessionNetworkError ||
+              isAbortError(extraError)
+            ) {
               throw extraError;
             }
             // null 表示这一项拿不到，卡片显示 “-”，不要伪装成 0。
@@ -179,7 +185,7 @@ function AppContent() {
           }
         }
       } catch (loadError) {
-        if (ticket !== refreshTokenRef.current || isAbortError(loadError)) {
+        if (ticket !== refreshTokenRef.current) {
           return;
         }
         if (loadError instanceof SessionExpiredError) {

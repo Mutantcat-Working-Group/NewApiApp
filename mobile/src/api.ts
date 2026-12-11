@@ -53,7 +53,72 @@ const PAGE_SIZE = 100;
 const MAX_TOKEN_PAGES = 20;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 
-/** Fetch with a deadline that can also be cancelled by the caller. */
+function abortErrorFrom(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error && reason.name === 'AbortError') {
+    return reason;
+  }
+  const error = new Error('请求已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
+function timeoutError(): SessionNetworkError {
+  return new SessionNetworkError('请求超时，请检查网络');
+}
+
+/** Wait for a rate-limit slot without making cancellation wait behind the queue. */
+function acquireSlotWithAbort(critical: boolean, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(abortErrorFrom(signal));
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let slotGranted = false;
+    let releaseOnGrant = false;
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(abortErrorFrom(signal));
+      if (slotGranted) {
+        releaseSlot();
+      } else {
+        releaseOnGrant = true;
+      }
+    };
+    const acquisition = acquireSlot(critical);
+    signal.addEventListener('abort', onAbort, { once: true });
+    acquisition.then(
+      () => {
+        slotGranted = true;
+        if (releaseOnGrant) {
+          releaseSlot();
+          return;
+        }
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+    // The signal may have aborted between the initial check and listener setup.
+    if (signal.aborted) onAbort();
+  });
+}
+
+/**
+ * Fetch with a deadline that can also be cancelled by the caller. Headers are
+ * not the end of a request: the deadline and external signal stay attached until
+ * the response body has been consumed.
+ */
 export async function fetchWithTimeout(
   input: RequestInfo | URL,
   init: RequestInit = {},
@@ -61,18 +126,60 @@ export async function fetchWithTimeout(
   signal?: AbortSignal,
 ): Promise<Response> {
   const controller = new AbortController();
+  let timedOut = false;
+  let cleanedUp = false;
   const abort = () => controller.abort();
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', abort);
+  };
+  const stoppedError = (): Error | null => {
+    if (timedOut) return timeoutError();
+    if (signal?.aborted) return abortErrorFrom(signal);
+    return null;
+  };
+  const classifyError = (error: unknown): unknown => stoppedError() ?? error;
+
   if (signal?.aborted) {
     abort();
   } else {
     signal?.addEventListener('abort', abort, { once: true });
   }
-  const timeoutId = setTimeout(abort, timeoutMs);
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    abort();
+  }, timeoutMs);
+
+  const consumeBody = async <T,>(read: () => Promise<T>): Promise<T> => {
+    try {
+      const result = await read();
+      const stopped = stoppedError();
+      if (stopped) throw stopped;
+      return result;
+    } catch (error) {
+      throw classifyError(error);
+    } finally {
+      cleanup();
+    }
+  };
+
   try {
-    return await fetch(input, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timeoutId);
-    signal?.removeEventListener('abort', abort);
+    const response = await fetch(input, { ...init, signal: controller.signal });
+    return new Proxy(response, {
+      get(target, property) {
+        if (property === 'json' || property === 'text') {
+          return (...args: unknown[]) =>
+            consumeBody(() => Reflect.apply(target[property], target, args));
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  } catch (error) {
+    cleanup();
+    throw classifyError(error);
   }
 }
 
@@ -739,7 +846,7 @@ export class NewApiClient {
     } = {},
   ): Promise<RawResponse> {
     const cls = rateLimitClassOf(path);
-    await acquireSlot(cls === 'critical');
+    await acquireSlotWithAbort(cls === 'critical', this.abortController.signal);
     try {
       const headers: Record<string, string> = {
         Accept: 'application/json',
@@ -760,7 +867,11 @@ export class NewApiClient {
           this.abortController.signal,
         );
       } catch (error) {
-        if (isAbortError(error) || this.abortController.signal.aborted) {
+        if (
+          isAbortError(error) ||
+          this.abortController.signal.aborted ||
+          error instanceof SessionNetworkError
+        ) {
           throw error;
         }
         // 明文 HTTP 被系统策略拦掉、DNS 解析失败、证书不受信都会落到这里，
@@ -771,7 +882,14 @@ export class NewApiClient {
       let data: ApiEnvelope<unknown> = { success: response.ok };
       try {
         data = (await response.json()) as ApiEnvelope<unknown>;
-      } catch {
+      } catch (error) {
+        if (
+          isAbortError(error) ||
+          this.abortController.signal.aborted ||
+          error instanceof SessionNetworkError
+        ) {
+          throw error;
+        }
         data = { success: response.ok };
       }
       const result: RawResponse = {

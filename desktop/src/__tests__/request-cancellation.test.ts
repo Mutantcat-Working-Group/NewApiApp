@@ -1,7 +1,7 @@
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NewApiClient } from '../api';
-import { releaseSlot } from '../rate-limit';
+import { acquireSlot, releaseSlot } from '../rate-limit';
 
 vi.mock('@tauri-apps/plugin-http', () => ({ fetch: vi.fn() }));
 vi.mock('../rate-limit', () => ({
@@ -119,5 +119,55 @@ describe('NewApiClient request cancellation', () => {
       resolveFetch(makeResponse());
       await pending.catch(() => undefined);
     }
+  });
+
+  it('preserves queue acquisition errors without releasing an ungranted slot', async () => {
+    const queueError = new Error('queue unavailable');
+    vi.mocked(acquireSlot).mockRejectedValue(queueError);
+
+    await expect(new NewApiClient(SITE).getStatus()).rejects.toBe(queueError);
+
+    expect(releaseSlot).not.toHaveBeenCalled();
+    expect(tauriFetch).not.toHaveBeenCalled();
+  });
+
+  it('a pre-aborted signal rejects without entering the queue', async () => {
+    const external = new AbortController();
+    external.abort();
+
+    await expect(
+      new NewApiClient(SITE, undefined, external.signal).getStatus(),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(acquireSlot).not.toHaveBeenCalled();
+    expect(releaseSlot).not.toHaveBeenCalled();
+    expect(tauriFetch).not.toHaveBeenCalled();
+  });
+
+  it('queued cancellation rejects promptly and releases a late slot without sending', async () => {
+    let grantSlot!: () => void;
+    const slot = new Promise<void>((resolve) => {
+      grantSlot = resolve;
+    });
+    vi.mocked(acquireSlot).mockReturnValue(slot);
+    const external = new AbortController();
+    let rejection: unknown;
+    const pending = new NewApiClient(SITE, undefined, external.signal).getStatus().catch((error) => {
+      rejection = error;
+    });
+    await vi.waitFor(() => expect(acquireSlot).toHaveBeenCalledWith(false));
+
+    external.abort();
+    for (let i = 0; i < 20; i += 1) {
+      await Promise.resolve();
+    }
+    const rejectedPromptly = rejection !== undefined;
+    grantSlot();
+    await pending;
+
+    expect(rejectedPromptly).toBe(true);
+    expect(rejection).toMatchObject({ name: 'AbortError' });
+    expect(releaseSlot).toHaveBeenCalledTimes(1);
+    expect(tauriFetch).not.toHaveBeenCalled();
   });
 });

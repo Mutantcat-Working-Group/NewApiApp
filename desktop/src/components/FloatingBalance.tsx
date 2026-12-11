@@ -23,6 +23,7 @@ import FittedText from './FittedText';
 import { cacheKey, formatCacheAge, readCache, writeCache } from '../cache';
 import { subscribeRateLimit } from '../rate-limit';
 import type { RateLimitStatus } from '../rate-limit';
+import { createRequestGate, resetLoadingAfterFailedAccountSwitch } from '../request-state';
 
 const REFRESH_INTERVAL_MS = 30000;
 
@@ -57,16 +58,13 @@ export default function FloatingBalance() {
   /** 已经有实时数据时不再用缓存铺底，否则每轮轮询会闪一下旧值。 */
   const hasDataRef = useRef(false);
   const sessionRef = useRef<StoredSession | null>(session);
-  const requestTicketRef = useRef(0);
-  const requestAbortRef = useRef<AbortController | null>(null);
+  const [requestGate] = useState(createRequestGate);
 
   const invalidatePendingRequests = useCallback(() => {
-    requestTicketRef.current += 1;
-    requestAbortRef.current?.abort();
-    requestAbortRef.current = null;
+    requestGate.invalidate();
     refreshingRef.current = false;
     refreshQueuedRef.current = false;
-  }, []);
+  }, [requestGate]);
 
   useEffect(() => subscribeRateLimit(setRateLimit), []);
 
@@ -126,9 +124,7 @@ export default function FloatingBalance() {
       return;
     }
     invalidatePendingRequests();
-    const ticket = requestTicketRef.current;
-    const controller = new AbortController();
-    requestAbortRef.current = controller;
+    const { ticket, signal } = requestGate.begin();
     refreshingRef.current = true;
     setLoading(true);
     setError('');
@@ -142,9 +138,9 @@ export default function FloatingBalance() {
       }
     }
     try {
-      const client = new NewApiClient(session.baseUrl, accountIdOf(session), controller.signal);
+      const client = new NewApiClient(session.baseUrl, accountIdOf(session), signal);
       const [nextStatus, nextUser] = await Promise.all([client.getStatus(), client.getSelf()]);
-      if (ticket !== requestTicketRef.current) {
+      if (!requestGate.isCurrent(ticket)) {
         return;
       }
       setStatus(nextStatus);
@@ -156,7 +152,7 @@ export default function FloatingBalance() {
         user: nextUser,
       });
     } catch (loadError) {
-      if (ticket !== requestTicketRef.current || isAbortError(loadError)) {
+      if (!requestGate.isCurrent(ticket) || isAbortError(loadError)) {
         return;
       }
       if (loadError instanceof RateLimitError) {
@@ -167,8 +163,8 @@ export default function FloatingBalance() {
       }
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     } finally {
-      if (ticket === requestTicketRef.current) {
-        requestAbortRef.current = null;
+      if (requestGate.isCurrent(ticket)) {
+        requestGate.finish(ticket);
         refreshingRef.current = false;
         const stillLoggedIn = Boolean(loadSession());
         if (refreshQueuedRef.current && stillLoggedIn) {
@@ -180,7 +176,7 @@ export default function FloatingBalance() {
         }
       }
     }
-  }, [session, invalidatePendingRequests]);
+  }, [session, invalidatePendingRequests, requestGate]);
 
   useEffect(() => {
     void load();
@@ -235,10 +231,10 @@ export default function FloatingBalance() {
 
   async function handleAccountSwitch(accountId: string) {
     invalidatePendingRequests();
-    const ticket = requestTicketRef.current;
+    const ticket = requestGate.currentTicket();
     try {
       await setActiveAccount(accountId);
-      if (ticket !== requestTicketRef.current) {
+      if (!requestGate.isCurrent(ticket)) {
         return;
       }
       hasDataRef.current = false;
@@ -249,7 +245,16 @@ export default function FloatingBalance() {
       setUser(next?.user ?? null);
       setDataSavedAt(null);
     } catch (switchError) {
-      if (ticket === requestTicketRef.current && !isAbortError(switchError)) {
+      if (!requestGate.isCurrent(ticket)) {
+        return;
+      }
+      resetLoadingAfterFailedAccountSwitch(
+        requestGate,
+        refreshingRef,
+        refreshQueuedRef,
+        setLoading,
+      );
+      if (!isAbortError(switchError)) {
         setError(switchError instanceof Error ? switchError.message : String(switchError));
       }
     }

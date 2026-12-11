@@ -93,6 +93,15 @@ function AppContent() {
     }
   }, []);
 
+  const invalidatePendingRequests = useCallback(() => {
+    refreshTokenRef.current += 1;
+    requestAbortRef.current?.abort();
+    requestAbortRef.current = null;
+    clearRetryTimer();
+    setLoading(false);
+    return refreshTokenRef.current;
+  }, [clearRetryTimer]);
+
   const resetDashboard = useCallback(() => {
     hasDataRef.current = false;
     setStatus(null);
@@ -188,6 +197,7 @@ function AppContent() {
         if (ticket !== refreshTokenRef.current) {
           return;
         }
+        controller.abort();
         if (loadError instanceof SessionExpiredError) {
           const [nextSession, savedAccounts] = await Promise.all([
             loadSession(),
@@ -229,13 +239,22 @@ function AppContent() {
   useEffect(() => {
     let active = true;
     void (async () => {
-      const [stored, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
-      if (!active) {
-        return;
+      try {
+        const [stored, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
+        if (!active) {
+          return;
+        }
+        setSession(stored);
+        setAccounts(savedAccounts);
+      } catch (bootError) {
+        if (active) {
+          setError(bootError instanceof Error ? bootError.message : String(bootError));
+        }
+      } finally {
+        if (active) {
+          setBooting(false);
+        }
       }
-      setSession(stored);
-      setAccounts(savedAccounts);
-      setBooting(false);
     })();
     return () => {
       active = false;
@@ -274,12 +293,9 @@ function AppContent() {
     void loadDashboard(session);
   }, [session, loading, loadDashboard]);
 
-  const handleLogout = useCallback(() => {
-    refreshTokenRef.current += 1;
-    requestAbortRef.current?.abort();
-    requestAbortRef.current = null;
-    clearRetryTimer();
-    void (async () => {
+  const handleLogout = useCallback(async () => {
+    const ticket = invalidatePendingRequests();
+    try {
       const activeId = session ? accountIdOf(session) : null;
       if (session) {
         await new NewApiClient(session.baseUrl, activeId ?? undefined).logout();
@@ -287,56 +303,98 @@ function AppContent() {
       if (activeId) {
         await clearCachePrefix(activeId);
       }
+      if (ticket !== refreshTokenRef.current) {
+        return;
+      }
       const [nextSession, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
+      if (ticket !== refreshTokenRef.current) {
+        return;
+      }
       setSession(nextSession);
       setAccounts(savedAccounts);
       resetDashboard();
-    })();
-  }, [session, clearRetryTimer, resetDashboard]);
+    } catch (logoutError) {
+      if (ticket !== refreshTokenRef.current) {
+        return;
+      }
+      requestAbortRef.current = null;
+      setLoading(false);
+      setError(logoutError instanceof Error ? logoutError.message : String(logoutError));
+    }
+  }, [session, invalidatePendingRequests, resetDashboard]);
 
-  const handleLoggedIn = useCallback(() => {
-    void (async () => {
+  const handleLoggedIn = useCallback(async () => {
+    try {
       const [stored, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
       setAddingAccount(false);
       setSession(stored);
       setAccounts(savedAccounts);
-    })();
+    } catch (loginError) {
+      setError(loginError instanceof Error ? loginError.message : String(loginError));
+    }
   }, []);
 
   const handleSwitchAccount = useCallback(
-    (accountId: string) => {
-      void (async () => {
+    async (accountId: string) => {
+      const ticket = invalidatePendingRequests();
+      resetDashboard();
+      try {
         await setActiveAccount(accountId);
-        refreshTokenRef.current += 1;
-        clearRetryTimer();
+        if (ticket !== refreshTokenRef.current) {
+          return;
+        }
         const [stored, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
+        if (ticket !== refreshTokenRef.current) {
+          return;
+        }
         setSession(stored);
         setAccounts(savedAccounts);
-        resetDashboard();
-      })();
+      } catch (switchError) {
+        if (ticket !== refreshTokenRef.current) {
+          return;
+        }
+        requestAbortRef.current = null;
+        setLoading(false);
+        setError(switchError instanceof Error ? switchError.message : String(switchError));
+      }
     },
-    [clearRetryTimer, resetDashboard],
+    [invalidatePendingRequests, resetDashboard],
   );
 
   const handleRemoveAccount = useCallback(
-    (accountId: string) => {
-      void (async () => {
+    async (accountId: string) => {
+      const ticket = invalidatePendingRequests();
+      resetDashboard();
+      try {
         const target = (await listAccounts()).find((item) => accountIdOf(item) === accountId);
+        if (ticket !== refreshTokenRef.current) {
+          return;
+        }
         if (target) {
           await new NewApiClient(target.baseUrl, accountId).logout();
         } else {
           await removeAccount(accountId);
         }
         await clearCachePrefix(accountId);
-        refreshTokenRef.current += 1;
-        clearRetryTimer();
+        if (ticket !== refreshTokenRef.current) {
+          return;
+        }
         const [stored, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
+        if (ticket !== refreshTokenRef.current) {
+          return;
+        }
         setSession(stored);
         setAccounts(savedAccounts);
-        resetDashboard();
-      })();
+      } catch (removeError) {
+        if (ticket !== refreshTokenRef.current) {
+          return;
+        }
+        requestAbortRef.current = null;
+        setLoading(false);
+        setError(removeError instanceof Error ? removeError.message : String(removeError));
+      }
     },
-    [clearRetryTimer, resetDashboard],
+    [invalidatePendingRequests, resetDashboard],
   );
 
   if (booting) {

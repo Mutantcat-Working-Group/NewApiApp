@@ -67,53 +67,6 @@ function timeoutError(): SessionNetworkError {
   return new SessionNetworkError('请求超时，请检查网络');
 }
 
-/** Wait for a rate-limit slot without making cancellation wait behind the queue. */
-function acquireSlotWithAbort(critical: boolean, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) {
-    return Promise.reject(abortErrorFrom(signal));
-  }
-  return new Promise<void>((resolve, reject) => {
-    let settled = false;
-    let slotGranted = false;
-    let releaseOnGrant = false;
-    const cleanup = () => signal.removeEventListener('abort', onAbort);
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(abortErrorFrom(signal));
-      if (slotGranted) {
-        releaseSlot();
-      } else {
-        releaseOnGrant = true;
-      }
-    };
-    const acquisition = acquireSlot(critical);
-    signal.addEventListener('abort', onAbort, { once: true });
-    acquisition.then(
-      () => {
-        slotGranted = true;
-        if (releaseOnGrant) {
-          releaseSlot();
-          return;
-        }
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve();
-      },
-      (error: unknown) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(error);
-      },
-    );
-    // The signal may have aborted between the initial check and listener setup.
-    if (signal.aborted) onAbort();
-  });
-}
-
 /**
  * Fetch with a deadline that can also be cancelled by the caller. Headers are
  * not the end of a request: the deadline and external signal stay attached until
@@ -846,7 +799,7 @@ export class NewApiClient {
     } = {},
   ): Promise<RawResponse> {
     const cls = rateLimitClassOf(path);
-    await acquireSlotWithAbort(cls === 'critical', this.abortController.signal);
+    await acquireSlot(cls === 'critical', this.abortController.signal);
     try {
       const headers: Record<string, string> = {
         Accept: 'application/json',

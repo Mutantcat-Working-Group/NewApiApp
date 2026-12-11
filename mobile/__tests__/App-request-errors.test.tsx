@@ -5,9 +5,12 @@ import DashboardScreen from '../src/components/DashboardScreen';
 import {
   NewApiClient,
   SessionNetworkError,
+  accountIdOf,
   listAccounts,
   loadSession,
   loadSessionById,
+  removeAccount,
+  setActiveAccount,
 } from '../src/api';
 import type { StoredSession } from '../src/api';
 
@@ -35,8 +38,8 @@ jest.mock('../src/components/DashboardScreen', () => {
   const { Text } = require('react-native');
   return {
     __esModule: true,
-    default: ({ error, loading }: { error: string; loading: boolean }) =>
-      React.createElement(Text, null, `${loading ? 'loading' : 'idle'}:${error}`),
+    default: ({ error, loading, user }: { error: string; loading: boolean; user: unknown }) =>
+      React.createElement(Text, null, `${loading ? 'loading' : 'idle'}:${error}:${user ? 'user' : 'empty'}`),
   };
 });
 
@@ -48,6 +51,8 @@ jest.mock('../src/api', () => {
     loadSession: jest.fn(),
     listAccounts: jest.fn(),
     loadSessionById: jest.fn(),
+    removeAccount: jest.fn(),
+    setActiveAccount: jest.fn(),
   };
 });
 
@@ -64,24 +69,67 @@ function abortError(): Error {
   return error;
 }
 
-function mockClientFailure(error: Error): void {
-  (NewApiClient as unknown as jest.Mock).mockImplementation(() => ({
-    getStatus: jest.fn().mockRejectedValue(error),
-    getSelf: jest.fn().mockResolvedValue(session.user),
-    getTokens: jest.fn().mockResolvedValue([]),
-    getSelfLogStat: jest.fn().mockResolvedValue({}),
-    getQuotaDates: jest.fn().mockResolvedValue(null),
-  }));
+function abortedPromise(signal?: AbortSignal): Promise<never> {
+  return new Promise<never>((_resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    signal?.addEventListener('abort', () => reject(abortError()), { once: true });
+  });
+}
+
+async function drainMicrotasks(): Promise<void> {
+  for (let i = 0; i < 20; i += 1) {
+    await Promise.resolve();
+  }
 }
 
 describe('App current request errors', () => {
   let tree: ReactTestRenderer.ReactTestRenderer | undefined;
+  let requestSignals: AbortSignal[];
+  let logoutMock: jest.Mock;
+
+  function mockClient(create: (signal?: AbortSignal) => Record<string, unknown>): void {
+    (NewApiClient as unknown as jest.Mock).mockImplementation(
+      (_baseUrl: string, _accountId: string | undefined, signal?: AbortSignal) => {
+        if (signal) requestSignals.push(signal);
+        return create(signal);
+      },
+    );
+  }
+
+  function mockClientSuccess(): void {
+    mockClient(() => ({
+      getStatus: jest.fn().mockResolvedValue({}),
+      getSelf: jest.fn().mockResolvedValue(session.user),
+      getTokens: jest.fn().mockResolvedValue([]),
+      getSelfLogStat: jest.fn().mockResolvedValue({}),
+      getQuotaDates: jest.fn().mockResolvedValue(null),
+      logout: logoutMock,
+    }));
+  }
+
+  function mockClientFailure(error: Error): void {
+    mockClient(() => ({
+      getStatus: jest.fn().mockRejectedValue(error),
+      getSelf: jest.fn().mockResolvedValue(session.user),
+      getTokens: jest.fn().mockResolvedValue([]),
+      getSelfLogStat: jest.fn().mockResolvedValue({}),
+      getQuotaDates: jest.fn().mockResolvedValue(null),
+      logout: logoutMock,
+    }));
+  }
 
   beforeEach(() => {
     jest.clearAllMocks();
+    requestSignals = [];
+    logoutMock = jest.fn().mockResolvedValue(undefined);
     jest.mocked(loadSession).mockResolvedValue(session);
     jest.mocked(listAccounts).mockResolvedValue([session]);
     jest.mocked(loadSessionById).mockResolvedValue(session);
+    jest.mocked(removeAccount).mockResolvedValue(undefined);
+    jest.mocked(setActiveAccount).mockResolvedValue(session);
   });
 
   afterEach(() => {
@@ -96,6 +144,10 @@ describe('App current request errors', () => {
     await ReactTestRenderer.act(async () => {
       await Promise.resolve();
     });
+    return tree!.root.findByType(DashboardScreen);
+  }
+
+  function currentDashboard(): ReactTestRenderer.ReactTestInstance {
     return tree!.root.findByType(DashboardScreen);
   }
 
@@ -115,5 +167,151 @@ describe('App current request errors', () => {
 
     expect(dashboard.props.error).toBe('The operation was aborted');
     expect(dashboard.props.loading).toBe(false);
+  });
+
+  test('aborts sibling requests when the current dashboard ticket fails', async () => {
+    const failure = new Error('dashboard failed');
+    let siblingAborted = false;
+    mockClient((signal) => {
+      const stalledSibling = () =>
+        new Promise<never>((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              siblingAborted = true;
+              reject(abortError());
+            },
+            { once: true },
+          );
+        });
+      return {
+        getStatus: jest.fn().mockRejectedValue(failure),
+        getSelf: stalledSibling,
+        getTokens: stalledSibling,
+        getSelfLogStat: stalledSibling,
+        getQuotaDates: stalledSibling,
+        logout: logoutMock,
+      };
+    });
+
+    const dashboard = await renderDashboard();
+
+    expect(requestSignals).toHaveLength(1);
+    expect(requestSignals[0].aborted).toBe(true);
+    expect(siblingAborted).toBe(true);
+    expect(dashboard.props.error).toBe('dashboard failed');
+    expect(dashboard.props.loading).toBe(false);
+  });
+
+  test('failed logout clears loading and shows the error', async () => {
+    mockClientSuccess();
+    const dashboard = await renderDashboard();
+    logoutMock.mockRejectedValueOnce(new Error('logout failed'));
+
+    await ReactTestRenderer.act(async () => {
+      await dashboard.props.onLogout();
+    });
+
+    expect(currentDashboard().props.error).toBe('logout failed');
+    expect(currentDashboard().props.loading).toBe(false);
+  });
+
+  test('failed account removal clears loading and shows the error', async () => {
+    mockClientSuccess();
+    const dashboard = await renderDashboard();
+    logoutMock.mockRejectedValueOnce(new Error('remove failed'));
+
+    await ReactTestRenderer.act(async () => {
+      await dashboard.props.onRemoveAccount(accountIdOf(session));
+    });
+
+    expect(currentDashboard().props.error).toBe('remove failed');
+    expect(currentDashboard().props.loading).toBe(false);
+  });
+
+  test('failed account switch clears loading and shows the error', async () => {
+    mockClientSuccess();
+    const dashboard = await renderDashboard();
+    jest.mocked(setActiveAccount).mockRejectedValueOnce(new Error('switch failed'));
+
+    await ReactTestRenderer.act(async () => {
+      await dashboard.props.onSwitchAccount('other-account');
+    });
+
+    expect(currentDashboard().props.error).toBe('switch failed');
+    expect(currentDashboard().props.loading).toBe(false);
+  });
+
+  test('invalidates and resets before awaiting account switch storage', async () => {
+    mockClient((signal) => ({
+      getStatus: () => abortedPromise(signal),
+      getSelf: jest.fn().mockResolvedValue(session.user),
+      getTokens: jest.fn().mockResolvedValue([]),
+      getSelfLogStat: jest.fn().mockResolvedValue({}),
+      getQuotaDates: jest.fn().mockResolvedValue(null),
+      logout: logoutMock,
+    }));
+    let resolveSwitch!: (value: StoredSession | null) => void;
+    jest.mocked(setActiveAccount).mockReturnValueOnce(
+      new Promise<StoredSession | null>((resolve) => {
+        resolveSwitch = resolve;
+      }),
+    );
+    const dashboard = await renderDashboard();
+    expect(dashboard.props.loading).toBe(true);
+    let action: Promise<void> | undefined;
+
+    try {
+      await ReactTestRenderer.act(async () => {
+        action = dashboard.props.onSwitchAccount('other-account') as unknown as Promise<void>;
+        await Promise.resolve();
+      });
+
+      expect(requestSignals[0].aborted).toBe(true);
+      expect(currentDashboard().props.loading).toBe(false);
+      expect(currentDashboard().props.user).toBeNull();
+    } finally {
+      resolveSwitch(session);
+      await ReactTestRenderer.act(async () => {
+        await action;
+      });
+    }
+  });
+
+  test('invalidates and resets before awaiting account removal storage', async () => {
+    mockClient((signal) => ({
+      getStatus: () => abortedPromise(signal),
+      getSelf: jest.fn().mockResolvedValue(session.user),
+      getTokens: jest.fn().mockResolvedValue([]),
+      getSelfLogStat: jest.fn().mockResolvedValue({}),
+      getQuotaDates: jest.fn().mockResolvedValue(null),
+      logout: logoutMock,
+    }));
+    let resolveAccounts!: (value: StoredSession[]) => void;
+    const dashboard = await renderDashboard();
+    expect(dashboard.props.loading).toBe(true);
+    jest.mocked(listAccounts).mockReturnValueOnce(
+      new Promise<StoredSession[]>((resolve) => {
+        resolveAccounts = resolve;
+      }),
+    );
+    let action: Promise<void> | undefined;
+
+    try {
+      await ReactTestRenderer.act(async () => {
+        action = dashboard.props.onRemoveAccount('other-account') as unknown as Promise<void>;
+        await Promise.resolve();
+      });
+
+      expect(requestSignals[0].aborted).toBe(true);
+      expect(currentDashboard().props.loading).toBe(false);
+      expect(currentDashboard().props.user).toBeNull();
+    } finally {
+      resolveAccounts([]);
+      await ReactTestRenderer.act(async () => {
+        await action;
+      });
+      await drainMicrotasks();
+    }
   });
 });

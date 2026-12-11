@@ -107,4 +107,77 @@ describe('rate-limit', () => {
     await jest.advanceTimersByTimeAsync(30_000);
     expect(granted).toBe(true);
   });
+
+  test('已经取消的请求立即拒绝且不进入队列', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let rejection: unknown;
+
+    void rl.acquireSlot(true, controller.signal).catch((error: unknown) => {
+      rejection = error;
+    });
+    await drain();
+
+    expect(rejection).toMatchObject({ name: 'AbortError' });
+    expect(rl.rateLimitStatus().waiting).toBe(false);
+  });
+
+  test('拿到名额后移除中止监听', async () => {
+    const controller = new AbortController();
+    const addListener = jest.spyOn(controller.signal, 'addEventListener');
+    const removeListener = jest.spyOn(controller.signal, 'removeEventListener');
+
+    await rl.acquireSlot(false, controller.signal);
+
+    expect(addListener).toHaveBeenCalledTimes(1);
+    expect(removeListener).toHaveBeenCalledWith('abort', addListener.mock.calls[0][1]);
+    rl.releaseSlot();
+  });
+
+  test('取消队首关键请求不会阻塞全局请求，也不会花掉关键预算', async () => {
+    const occupied: number[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      void rl.acquireSlot(false).then(() => occupied.push(i));
+    }
+    await drain();
+    expect(occupied).toHaveLength(3);
+
+    const controller = new AbortController();
+    const removeListener = jest.spyOn(controller.signal, 'removeEventListener');
+    let rejection: unknown;
+    void rl.acquireSlot(true, controller.signal).catch((error: unknown) => {
+      rejection = error;
+    });
+    let globalGranted = false;
+    void rl.acquireSlot(false).then(() => {
+      globalGranted = true;
+    });
+    await drain();
+    expect(rl.rateLimitStatus().waiting).toBe(true);
+
+    controller.abort();
+    await drain();
+
+    expect(rejection).toMatchObject({ name: 'AbortError' });
+    expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function));
+    expect(globalGranted).toBe(false);
+
+    rl.releaseSlot();
+    await drain();
+    expect(globalGranted).toBe(true);
+
+    rl.releaseSlot();
+    rl.releaseSlot();
+    rl.releaseSlot();
+    await drain();
+
+    const criticalGranted: number[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      void rl.acquireSlot(true).then(() => criticalGranted.push(i));
+    }
+    await drain();
+
+    expect(criticalGranted).toHaveLength(3);
+    criticalGranted.forEach(() => rl.releaseSlot());
+  });
 });

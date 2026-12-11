@@ -131,43 +131,38 @@ describe('NewApiClient request cancellation', () => {
     expect(tauriFetch).not.toHaveBeenCalled();
   });
 
-  it('a pre-aborted signal rejects without entering the queue', async () => {
+  it('a pre-aborted signal rejects through native queue acquisition without sending', async () => {
     const external = new AbortController();
     external.abort();
+    vi.mocked(acquireSlot).mockRejectedValueOnce(abortError());
 
     await expect(
       new NewApiClient(SITE, undefined, external.signal).getStatus(),
     ).rejects.toMatchObject({ name: 'AbortError' });
 
-    expect(acquireSlot).not.toHaveBeenCalled();
+    expect(acquireSlot).toHaveBeenCalledWith(false, expect.any(AbortSignal));
+    expect(vi.mocked(acquireSlot).mock.calls[0][1]?.aborted).toBe(true);
     expect(releaseSlot).not.toHaveBeenCalled();
     expect(tauriFetch).not.toHaveBeenCalled();
   });
 
-  it('queued cancellation rejects promptly and releases a late slot without sending', async () => {
-    let grantSlot!: () => void;
-    const slot = new Promise<void>((resolve) => {
-      grantSlot = resolve;
+  it('passes the client cancellation signal to native queue acquisition', async () => {
+    let queueSignal: AbortSignal | null | undefined;
+    vi.mocked(acquireSlot).mockImplementation((_critical, signal) => {
+      queueSignal = signal;
+      return new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(abortError()), { once: true });
+      });
     });
-    vi.mocked(acquireSlot).mockReturnValue(slot);
     const external = new AbortController();
-    let rejection: unknown;
-    const pending = new NewApiClient(SITE, undefined, external.signal).getStatus().catch((error) => {
-      rejection = error;
-    });
-    await vi.waitFor(() => expect(acquireSlot).toHaveBeenCalledWith(false));
+    const pending = new NewApiClient(SITE, undefined, external.signal).getStatus();
+    await vi.waitFor(() => expect(acquireSlot).toHaveBeenCalledTimes(1));
 
     external.abort();
-    for (let i = 0; i < 20; i += 1) {
-      await Promise.resolve();
-    }
-    const rejectedPromptly = rejection !== undefined;
-    grantSlot();
-    await pending;
 
-    expect(rejectedPromptly).toBe(true);
-    expect(rejection).toMatchObject({ name: 'AbortError' });
-    expect(releaseSlot).toHaveBeenCalledTimes(1);
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(queueSignal?.aborted).toBe(true);
+    expect(releaseSlot).not.toHaveBeenCalled();
     expect(tauriFetch).not.toHaveBeenCalled();
   });
 });

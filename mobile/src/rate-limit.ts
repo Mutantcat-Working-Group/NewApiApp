@@ -92,7 +92,17 @@ function spend(bucket: Bucket): void {
   bucket.tokens = Math.max(0, bucket.tokens - 1);
 }
 
-type Waiter = { critical: boolean; resolve: () => void };
+type Waiter = { critical: boolean; resolve: () => void; cleanup: () => void };
+
+function abortErrorFrom(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error && reason.name === 'AbortError') {
+    return reason;
+  }
+  const error = new Error('请求已取消');
+  error.name = 'AbortError';
+  return error;
+}
 
 const waiters: Waiter[] = [];
 let inFlight = 0;
@@ -149,6 +159,7 @@ function pump(): void {
       break;
     }
     waiters.shift();
+    head.cleanup();
     spend(buckets.global);
     if (head.critical) {
       spend(buckets.critical);
@@ -164,10 +175,32 @@ function pump(): void {
   }
 }
 
-/** 拿到一个发送名额；预算不足时会等待，直到可以发出去为止。 */
-export function acquireSlot(critical: boolean): Promise<void> {
-  return new Promise<void>((resolve) => {
-    waiters.push({ critical, resolve });
+/** 拿到一个发送名额；预算不足时会等待，直到可以发出去或信号被取消。 */
+export function acquireSlot(critical: boolean, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(abortErrorFrom(signal));
+  }
+  return new Promise<void>((resolve, reject) => {
+    let waiter: Waiter;
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    const onAbort = () => {
+      const index = waiters.indexOf(waiter);
+      if (index < 0) {
+        return;
+      }
+      waiters.splice(index, 1);
+      cleanup();
+      reject(abortErrorFrom(signal!));
+      pump();
+    };
+    waiter = { critical, resolve, cleanup };
+    waiters.push(waiter);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    // Covers signals that were aborted between the initial check and listener setup.
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
     pump();
   });
 }

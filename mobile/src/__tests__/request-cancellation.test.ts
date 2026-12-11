@@ -161,44 +161,41 @@ describe('NewApiClient request cancellation', () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  test('a pre-aborted signal rejects without entering the queue', async () => {
+  test('a pre-aborted signal rejects through native queue acquisition without sending', async () => {
     const external = new AbortController();
     external.abort();
+    jest.mocked(acquireSlot).mockRejectedValueOnce(abortError());
     global.fetch = stalledFetch() as unknown as typeof fetch;
 
     await expect(
       new NewApiClient(SITE, undefined, external.signal).getStatus(),
     ).rejects.toMatchObject({ name: 'AbortError' });
 
-    expect(acquireSlot).not.toHaveBeenCalled();
+    expect(acquireSlot).toHaveBeenCalledWith(false, expect.any(AbortSignal));
+    expect(jest.mocked(acquireSlot).mock.calls[0][1]?.aborted).toBe(true);
     expect(releaseSlot).not.toHaveBeenCalled();
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  test('queued cancellation rejects promptly and releases a late slot without sending', async () => {
-    let grantSlot!: () => void;
-    const slot = new Promise<void>((resolve) => {
-      grantSlot = resolve;
+  test('passes the client cancellation signal to native queue acquisition', async () => {
+    let queueSignal: AbortSignal | null | undefined;
+    jest.mocked(acquireSlot).mockImplementation((_critical, signal) => {
+      queueSignal = signal;
+      return new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(abortError()), { once: true });
+      });
     });
-    jest.mocked(acquireSlot).mockReturnValue(slot);
     global.fetch = stalledFetch() as unknown as typeof fetch;
     const external = new AbortController();
-    let rejection: unknown;
-    const pending = new NewApiClient(SITE, undefined, external.signal).getStatus().catch((error) => {
-      rejection = error;
-    });
+    const pending = new NewApiClient(SITE, undefined, external.signal).getStatus();
     await flushMicrotasks();
-    expect(acquireSlot).toHaveBeenCalledWith(false);
+    expect(acquireSlot).toHaveBeenCalledTimes(1);
 
     external.abort();
-    await flushMicrotasks();
-    const rejectedPromptly = rejection !== undefined;
-    grantSlot();
-    await pending;
 
-    expect(rejectedPromptly).toBe(true);
-    expect(rejection).toMatchObject({ name: 'AbortError' });
-    expect(releaseSlot).toHaveBeenCalledTimes(1);
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(queueSignal?.aborted).toBe(true);
+    expect(releaseSlot).not.toHaveBeenCalled();
     expect(global.fetch).not.toHaveBeenCalled();
   });
 });

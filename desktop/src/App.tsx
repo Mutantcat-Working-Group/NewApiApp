@@ -324,8 +324,9 @@ function MainApp() {
         setDataSavedAt(cached.savedAt);
       }
     }
+    let activeClient: NewApiClient | null = null;
     try {
-      const activeClient = new NewApiClient(session.baseUrl, activeAccountId, signal);
+      activeClient = new NewApiClient(session.baseUrl, activeAccountId, signal);
       const [nextStatus, nextUser, nextTokens, nextStat] = await Promise.all([
         activeClient.getStatus(),
         activeClient.getSelf(),
@@ -361,7 +362,11 @@ function MainApp() {
       // 记号推进后，下面的 effect 会把这个账号的新快照写进磁盘缓存。
       setPersistTick((t) => t + 1);
     } catch (loadError) {
-      if (!requestGate.isCurrent(ticket) || isAbortError(loadError)) {
+      if (!requestGate.isCurrent(ticket)) {
+        return;
+      }
+      activeClient?.cancelPendingRequests();
+      if (isAbortError(loadError)) {
         return;
       }
       if (loadError instanceof SessionExpiredError) {
@@ -555,7 +560,17 @@ function MainApp() {
       setSession(next);
       setAccounts(listAccounts());
     } catch (removeError) {
-      if (requestGate.isCurrent(ticket) && !isAbortError(removeError)) {
+      if (!requestGate.isCurrent(ticket)) {
+        return;
+      }
+      resetLoadingAfterFailedAccountSwitch(
+        requestGate,
+        refreshingRef,
+        refreshQueuedRef,
+        setLoading,
+        setLoadingExtras,
+      );
+      if (!isAbortError(removeError)) {
         setError(removeError instanceof Error ? removeError.message : String(removeError));
       }
     }

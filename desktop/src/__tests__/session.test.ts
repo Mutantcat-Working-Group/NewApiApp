@@ -1,15 +1,28 @@
+import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  __resetRefreshCoordinatorForTests,
+  NewApiClient,
+  SessionNetworkError,
   accountIdOf,
   isSameAccount,
   listAccounts,
   loadSession,
   loadSessionById,
+  refreshAccountSecret,
   removeAccount,
   setActiveAccount,
   storeSession,
   type StoredSession,
 } from '../api';
+
+vi.mock('@tauri-apps/plugin-http', () => ({ fetch: vi.fn() }));
+vi.mock('../rate-limit', () => ({
+  acquireSlot: vi.fn().mockResolvedValue(undefined),
+  noteLimited: vi.fn(),
+  noteServed: vi.fn(),
+  releaseSlot: vi.fn(),
+}));
 import type { SelfUser } from '../types';
 
 const ACCOUNTS_KEY = 'newapi.accounts.v2';
@@ -49,6 +62,15 @@ function makeSession(overrides: Partial<StoredSession> = {}): StoredSession {
   };
 }
 
+function makeResponse(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers,
+    json: async () => body,
+  } as unknown as Response;
+}
+
 function withoutUserId(session: StoredSession): StoredSession {
   if (session.user) {
     Reflect.deleteProperty(session.user, 'id');
@@ -83,6 +105,15 @@ afterEach(() => {
 
 function seedAccountStore(store: AccountStoreFixture): void {
   storage.values.set(ACCOUNTS_KEY, JSON.stringify(store));
+}
+
+function seedActiveSession(session: StoredSession): void {
+  const accountId = accountIdOf(session);
+  seedAccountStore({
+    version: 2,
+    activeAccountId: accountId,
+    accounts: { [accountId]: session },
+  });
 }
 
 function readStoredAccountStore(): AccountStoreFixture {
@@ -274,5 +305,103 @@ describe('account store compatibility', () => {
       activeAccountId: `${SITE}|alice-old`,
       accounts: { [`${SITE}|alice-old`]: preserved },
     });
+  });
+});
+
+describe('refresh coordination', () => {
+  const refreshFailures = [
+    {
+      name: 'network error',
+      respond: () => Promise.reject(new Error('offline')),
+    },
+    {
+      name: '5xx response',
+      respond: () => Promise.resolve(makeResponse(503, { success: false, message: 'Unavailable' })),
+    },
+    {
+      name: 'timeout response',
+      respond: () => Promise.resolve(makeResponse(408, { success: false, message: 'Request Timeout' })),
+    },
+  ];
+
+  beforeEach(() => {
+    __resetRefreshCoordinatorForTests();
+    vi.mocked(tauriFetch).mockReset();
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+  });
+
+  it('shares one refresh promise for the same account', async () => {
+    let calls = 0;
+    const refresh = async () => {
+      calls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return 'new-token';
+    };
+
+    const [a, b] = await Promise.all([
+      refreshAccountSecret('https://a.example|1', refresh),
+      refreshAccountSecret('https://a.example|1', refresh),
+    ]);
+
+    expect(a).toBe('new-token');
+    expect(b).toBe('new-token');
+    expect(calls).toBe(1);
+  });
+
+  it.each(refreshFailures)(
+    'preserves the account and surfaces SessionNetworkError for a $name during proactive refresh',
+    async ({ respond }) => {
+      const session = makeSession({
+        access_token: 'expired-token',
+        access_expires_at: 1,
+        refresh_token: 'refresh-token',
+      });
+      seedActiveSession(session);
+      vi.mocked(tauriFetch).mockImplementationOnce(respond);
+      const client = new NewApiClient(SITE, CANONICAL_ID);
+
+      await expect(client.getSelf()).rejects.toBeInstanceOf(SessionNetworkError);
+
+      expect(storage.setItem).not.toHaveBeenCalled();
+      expect(loadSession()).toEqual(session);
+      expect(tauriFetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(refreshFailures)(
+    'preserves the account and surfaces SessionNetworkError for a $name after a 401',
+    async ({ respond }) => {
+      const session = makeSession({
+        access_token: 'active-token',
+        access_expires_at: Math.floor(Date.now() / 1000) + 3600,
+        refresh_token: 'refresh-token',
+      });
+      seedActiveSession(session);
+      vi.mocked(tauriFetch)
+        .mockResolvedValueOnce(makeResponse(401, { success: false, message: 'Unauthorized' }))
+        .mockImplementationOnce(respond);
+      const client = new NewApiClient(SITE, CANONICAL_ID);
+
+      await expect(client.getSelf()).rejects.toBeInstanceOf(SessionNetworkError);
+
+      expect(loadSession()).toEqual(session);
+      expect(tauriFetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('classifies a malformed refresh success as SessionNetworkError without dropping the account', async () => {
+    const session = makeSession({
+      access_token: 'expired-token',
+      access_expires_at: 1,
+      refresh_token: 'refresh-token',
+    });
+    seedActiveSession(session);
+    vi.mocked(tauriFetch).mockResolvedValueOnce(makeResponse(200, { success: true, data: {} }));
+    const client = new NewApiClient(SITE, CANONICAL_ID);
+
+    await expect(client.getSelf()).rejects.toBeInstanceOf(SessionNetworkError);
+
+    expect(loadSession()).toEqual(session);
+    expect(tauriFetch).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { encryptLoginPassword } from './crypto/login-crypto';
+import { SessionExpiredError, SessionNetworkError } from './session-errors';
 import {
   acquireSlot,
   noteLimited,
@@ -20,6 +21,8 @@ import type {
   TokenItem,
 } from './types';
 
+export { SessionExpiredError, SessionNetworkError } from './session-errors';
+
 export type StoredSession = {
   baseUrl: string;
   access_token: string;
@@ -39,14 +42,6 @@ const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const ACCOUNTS_KEY = 'newapi.accounts.v2';
 const PAGE_SIZE = 100;
 const MAX_TOKEN_PAGES = 20;
-
-/** 刷新令牌失效时抛出，界面据此回到登录页。 */
-export class SessionExpiredError extends Error {
-  constructor(message = '会话已过期，请重新登录') {
-    super(message);
-    this.name = 'SessionExpiredError';
-  }
-}
 
 /** 站点在密码步骤后要求 2FA 验证码时抛出，登录页据此切换到验证码步骤。 */
 export class LoginVerificationRequiredError extends Error {
@@ -157,6 +152,25 @@ export function accountIdOf(session: StoredSession): string {
   const site = normalizeBaseUrl(session.baseUrl);
   const identity = session.user?.id ?? session.user?.username ?? '';
   return `${site}|${identity}`;
+}
+
+const refreshFlights = new Map<string, Promise<unknown>>();
+
+export function refreshAccountSecret<T>(
+  accountId: string,
+  refresh: () => Promise<T>,
+): Promise<T> {
+  const existing = refreshFlights.get(accountId);
+  if (existing) return existing as Promise<T>;
+  const flight = refresh().finally(() => {
+    if (refreshFlights.get(accountId) === flight) refreshFlights.delete(accountId);
+  });
+  refreshFlights.set(accountId, flight);
+  return flight;
+}
+
+export function __resetRefreshCoordinatorForTests(): void {
+  refreshFlights.clear();
 }
 
 export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
@@ -486,9 +500,6 @@ export function formatQuota(quota: number, status: NewApiStatus | null): string 
 }
 
 export class NewApiClient {
-  /** In-flight refresh, shared by every request that hits a 401 at the same time. */
-  private refreshInFlight: Promise<StoredSession | null> | null = null;
-
   /** When the token was last refreshed ahead of time, to keep a skewed clock in check. */
   private lastProactiveRefreshAt = 0;
 
@@ -615,10 +626,17 @@ export class NewApiClient {
           current = refreshed;
         }
       } catch (refreshError) {
-        // 关键路由预算已用完：直接把限流抛出去，别用必将被拒的令牌再发一次。
-        if (refreshError instanceof RateLimitError) {
+        // 限流和传输失败不代表会话失效，只有明确的过期才能删除账号。
+        if (
+          refreshError instanceof RateLimitError ||
+          refreshError instanceof SessionNetworkError
+        ) {
           throw refreshError;
         }
+        if (refreshError instanceof SessionExpiredError) {
+          await this.dropSession(current ?? session);
+        }
+        throw refreshError;
       }
     }
     if (current?.access_token) {
@@ -634,10 +652,17 @@ export class NewApiClient {
       try {
         refreshed = current?.refresh_token ? await this.tryRefresh(current) : null;
       } catch (refreshError) {
-        // 刷新被限流不代表会话失效，别把账号丢掉。
-        if (refreshError instanceof RateLimitError) {
+        // 刷新被限流或站点不可达不代表会话失效，别把账号丢掉。
+        if (
+          refreshError instanceof RateLimitError ||
+          refreshError instanceof SessionNetworkError
+        ) {
           throw refreshError;
         }
+        if (refreshError instanceof SessionExpiredError) {
+          await this.dropSession(current ?? session);
+        }
+        throw refreshError;
       }
       if (refreshed?.access_token) {
         // 用刷新刚拿到的令牌重试：重新读存储可能取不到，请求就光着出去了。
@@ -660,23 +685,10 @@ export class NewApiClient {
     return response.data.data as T;
   }
 
-  private async tryRefresh(session: StoredSession): Promise<StoredSession | null> {
+  private tryRefresh(session: StoredSession): Promise<StoredSession> {
     // new-api rotates the refresh cookie on every use, so parallel 401s must
     // not each redeem the same token; the losers would look like a dead session.
-    if (!this.refreshInFlight) {
-      this.refreshInFlight = this.refresh(session)
-        .catch((error: unknown) => {
-          // 限流不是会话失效：吞掉它会让调用方误删账号。
-          if (error instanceof RateLimitError) {
-            throw error;
-          }
-          return null;
-        })
-        .finally(() => {
-          this.refreshInFlight = null;
-        });
-    }
-    return this.refreshInFlight;
+    return refreshAccountSecret(accountIdOf(session), () => this.refresh(session));
   }
 
   getStatus(): Promise<NewApiStatus> {
@@ -805,26 +817,56 @@ export class NewApiClient {
     if (!session?.refresh_token) {
       throw new SessionExpiredError('缺少刷新令牌，请重新登录');
     }
-    const response = await this.rawRequest('/api/user/auth/refresh', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Cookie: `new_api_refresh=${encodeURIComponent(session.refresh_token)}`,
-        'X-Auth-Session': session.session_id ?? '',
-        Origin: originOf(this.baseUrl),
-      },
-      body: '{}',
-    });
+    let response: RawResponse;
+    try {
+      response = await this.rawRequest('/api/user/auth/refresh', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `new_api_refresh=${encodeURIComponent(session.refresh_token)}`,
+          'X-Auth-Session': session.session_id ?? '',
+          Origin: originOf(this.baseUrl),
+        },
+        body: '{}',
+      });
+    } catch (error) {
+      if (
+        error instanceof RateLimitError ||
+        error instanceof SessionExpiredError ||
+        error instanceof SessionNetworkError
+      ) {
+        throw error;
+      }
+      throw new SessionNetworkError(error instanceof Error ? error.message : String(error));
+    }
     if (response.status === 429) {
       // 会话本身没问题，只是关键路由的预算用完了。
       throw new RateLimitError(retryAfterMsOf(response.headers));
     }
+    if (response.status === 408 || response.status >= 500) {
+      throw new SessionNetworkError(response.data?.message || undefined);
+    }
+    if (!response.ok) {
+      throw new SessionExpiredError(response.data?.message || '刷新会话失败');
+    }
+    if (!response.data || typeof response.data.success !== 'boolean') {
+      throw new SessionNetworkError('刷新响应格式异常');
+    }
     if (!response.data.success) {
-      throw new SessionExpiredError(response.data.message || '刷新会话失败');
+      if (isAuthFailure(response)) {
+        throw new SessionExpiredError(response.data.message || '刷新会话失败');
+      }
+      throw new SessionNetworkError(response.data.message || undefined);
     }
 
-    const data = response.data.data as LoginResult | undefined;    if (!data?.access_token) {
-      throw new SessionExpiredError('刷新响应缺少访问令牌');
+    const data = response.data.data as LoginResult | undefined;
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      typeof data.access_token !== 'string' ||
+      !data.access_token
+    ) {
+      throw new SessionNetworkError('刷新响应缺少访问令牌');
     }
     const nextRefreshToken = getRefreshCookie(response.headers) ?? session.refresh_token;
     const next: StoredSession = {

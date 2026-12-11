@@ -1,6 +1,7 @@
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { emit } from '@tauri-apps/api/event';
 import { encryptLoginPassword } from './crypto/login-crypto';
+import { SessionExpiredError, SessionNetworkError } from './session-errors';
 import {
   acquireSlot,
   noteLimited,
@@ -30,6 +31,8 @@ import type {
   TopUpItem,
 } from './types';
 
+export { SessionExpiredError, SessionNetworkError } from './session-errors';
+
 export type StoredSession = {
   baseUrl: string;
   access_token: string;
@@ -50,17 +53,6 @@ const ACCOUNTS_KEY = 'newapi.accounts.v2';
 const PAGE_SIZE = 100;
 const MAX_TOKEN_PAGES = 20;
 const REQUEST_TIMEOUT_MS = 20_000;
-
-/** Shown in place of new-api's raw "无权进行此操作，未登录且未提供 access token" reply. */
-const SESSION_EXPIRED_MESSAGE = '登录状态已失效，请重新登录';
-
-/** Thrown when the refresh token is no longer accepted; the UI returns to the login screen. */
-export class SessionExpiredError extends Error {
-  constructor(message = SESSION_EXPIRED_MESSAGE) {
-    super(message);
-    this.name = 'SessionExpiredError';
-  }
-}
 
 /** Thrown when the site asks for a 2FA code after the password step. */
 export class LoginVerificationRequiredError extends Error {
@@ -104,6 +96,25 @@ export function accountIdOf(session: StoredSession): string {
   const site = normalizeBaseUrl(session.baseUrl);
   const identity = session.user?.id ?? session.user?.username ?? '';
   return `${site}|${identity}`;
+}
+
+const refreshFlights = new Map<string, Promise<unknown>>();
+
+export function refreshAccountSecret<T>(
+  accountId: string,
+  refresh: () => Promise<T>,
+): Promise<T> {
+  const existing = refreshFlights.get(accountId);
+  if (existing) return existing as Promise<T>;
+  const flight = refresh().finally(() => {
+    if (refreshFlights.get(accountId) === flight) refreshFlights.delete(accountId);
+  });
+  refreshFlights.set(accountId, flight);
+  return flight;
+}
+
+export function __resetRefreshCoordinatorForTests(): void {
+  refreshFlights.clear();
 }
 
 export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
@@ -543,9 +554,6 @@ export function formatQuota(quota: number, status: NewApiStatus | null): string 
 }
 
 export class NewApiClient {
-  /** In-flight refresh, shared by every request that hits a 401 at the same time. */
-  private refreshInFlight: Promise<StoredSession | null> | null = null;
-
   /** When the token was last refreshed ahead of time, to keep a skewed clock in check. */
   private lastProactiveRefreshAt = 0;
 
@@ -711,11 +719,18 @@ export class NewApiClient {
           current = refreshed;
         }
       } catch (refreshError) {
-        // The critical budget is spent: surface the limit instead of sending
-        // the request with a token the server is about to reject anyway.
-        if (refreshError instanceof RateLimitError) {
+        // Rate limits and transport failures say nothing about the stored
+        // session. Only an explicit expiry may remove it.
+        if (
+          refreshError instanceof RateLimitError ||
+          refreshError instanceof SessionNetworkError
+        ) {
           throw refreshError;
         }
+        if (refreshError instanceof SessionExpiredError) {
+          this.dropSession(current ?? session);
+        }
+        throw refreshError;
       }
     }
     if (current?.access_token) {
@@ -731,10 +746,17 @@ export class NewApiClient {
       try {
         refreshed = current?.refresh_token ? await this.tryRefresh(current) : null;
       } catch (refreshError) {
-        // Rate-limited refresh: the session is still alive, just throttled.
-        if (refreshError instanceof RateLimitError) {
+        // Rate-limited or unreachable refresh: the session is still alive.
+        if (
+          refreshError instanceof RateLimitError ||
+          refreshError instanceof SessionNetworkError
+        ) {
           throw refreshError;
         }
+        if (refreshError instanceof SessionExpiredError) {
+          this.dropSession(current ?? session);
+        }
+        throw refreshError;
       }
       if (refreshed?.access_token) {
         // Retry with the token the refresh just produced: re-reading the store
@@ -758,24 +780,10 @@ export class NewApiClient {
     return response.data.data as T;
   }
 
-  private async tryRefresh(session: StoredSession): Promise<StoredSession | null> {
+  private tryRefresh(session: StoredSession): Promise<StoredSession> {
     // new-api rotates the refresh cookie on every use, so parallel 401s must
     // not each redeem the same token; the losers would look like a dead session.
-    if (!this.refreshInFlight) {
-      this.refreshInFlight = this.refresh(session)
-        .catch((error: unknown) => {
-          // A rate limit is not a dead session. Swallowing it here would make
-          // the caller drop the account, so let it propagate instead.
-          if (error instanceof RateLimitError) {
-            throw error;
-          }
-          return null;
-        })
-        .finally(() => {
-          this.refreshInFlight = null;
-        });
-    }
-    return this.refreshInFlight;
+    return refreshAccountSecret(accountIdOf(session), () => this.refresh(session));
   }
 
   getStatus(): Promise<NewApiStatus> {
@@ -908,27 +916,56 @@ export class NewApiClient {
     if (!session?.refresh_token) {
       throw new SessionExpiredError('Missing refresh token, please sign in again');
     }
-    const response = await this.rawRequest('/api/user/auth/refresh', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Cookie: `new_api_refresh=${encodeURIComponent(session.refresh_token)}`,
-        'X-Auth-Session': session.session_id ?? '',
-        Origin: originOf(this.baseUrl),
-      },
-      body: '{}',
-    });
+    let response: RawResponse;
+    try {
+      response = await this.rawRequest('/api/user/auth/refresh', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `new_api_refresh=${encodeURIComponent(session.refresh_token)}`,
+          'X-Auth-Session': session.session_id ?? '',
+          Origin: originOf(this.baseUrl),
+        },
+        body: '{}',
+      });
+    } catch (error) {
+      if (
+        error instanceof RateLimitError ||
+        error instanceof SessionExpiredError ||
+        error instanceof SessionNetworkError
+      ) {
+        throw error;
+      }
+      throw new SessionNetworkError(error instanceof Error ? error.message : String(error));
+    }
     if (response.status === 429) {
       // The session is fine; the client just hit the critical-route budget.
       throw new RateLimitError(retryAfterMsOf(response.headers));
     }
+    if (response.status === 408 || response.status >= 500) {
+      throw new SessionNetworkError(response.data?.message || undefined);
+    }
+    if (!response.ok) {
+      throw new SessionExpiredError(response.data?.message || 'Refresh failed');
+    }
+    if (!response.data || typeof response.data.success !== 'boolean') {
+      throw new SessionNetworkError('Malformed refresh response');
+    }
     if (!response.data.success) {
-      throw new SessionExpiredError(response.data.message || 'Refresh failed');
+      if (isAuthFailure(response)) {
+        throw new SessionExpiredError(response.data.message || 'Refresh failed');
+      }
+      throw new SessionNetworkError(response.data.message || undefined);
     }
 
     const data = response.data.data as LoginResult | undefined;
-    if (!data?.access_token) {
-      throw new SessionExpiredError('Refresh response is missing an access token');
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      typeof data.access_token !== 'string' ||
+      !data.access_token
+    ) {
+      throw new SessionNetworkError('Refresh response is missing an access token');
     }
     const nextRefreshToken = getRefreshCookie(response.headers) ?? session.refresh_token;
     const next: StoredSession = {

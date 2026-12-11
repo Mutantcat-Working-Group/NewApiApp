@@ -111,4 +111,23 @@ describe('login-crypto', () => {
     const second = encryptLoginPassword('same-password', key);
     expect(first.password_encrypted).not.toBe(second.password_encrypted);
   });
+
+  it('refuses to encrypt when no CSPRNG is available', () => {
+    const key = createTestKey();
+    const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    Object.defineProperty(globalThis, 'crypto', {
+      configurable: true,
+      value: undefined,
+    });
+
+    try {
+      expect(() => encryptLoginPassword('password', key)).toThrow(/secure random/i);
+    } finally {
+      if (cryptoDescriptor) {
+        Object.defineProperty(globalThis, 'crypto', cryptoDescriptor);
+      } else {
+        Reflect.deleteProperty(globalThis, 'crypto');
+      }
+    }
+  });
 });

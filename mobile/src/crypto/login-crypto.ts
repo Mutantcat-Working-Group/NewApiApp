@@ -99,47 +99,15 @@ export function utf8Encode(text: string): Uint8Array {
 
 // ---------------------------------------------------------------- random
 
-/**
- * 优先使用平台 CSPRNG（桌面 WebView 的 crypto.getRandomValues）。
- * React Native 的 Hermes 不暴露 crypto.getRandomValues，此时退化为
- * Math.random 播种的 xorshift128，仅用于 v2 混合加密的 AES 密钥与 nonce，
- * 属于尽力而为的方案；安装 react-native-get-random-values 等 polyfill 后
- * 会自动改用安全随机源。
- */
+/** 使用平台 CSPRNG；入口处由 react-native-get-random-values 提供实现。 */
 function randomBytes(length: number): Uint8Array {
-  const webCrypto = (
-    globalThis as {
-      crypto?: { getRandomValues?: (array: Uint8Array) => Uint8Array };
-    }
-  ).crypto;
-  if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
-    const bytes = new Uint8Array(length);
-    webCrypto.getRandomValues(bytes);
-    return bytes;
+  const cryptoApi = (globalThis as { crypto?: Crypto }).crypto;
+  if (!cryptoApi?.getRandomValues) {
+    throw new Error('Secure random source is unavailable');
   }
-  const state = new Uint32Array(4);
-  for (let i = 0; i < 4; i += 1) {
-    state[i] = Math.floor(Math.random() * 0x100000000) >>> 0;
-  }
-  const out = new Uint8Array(length);
-  let index = 0;
-  while (index < length) {
-    let t = state[3];
-    const u = state[1];
-    state[3] = state[2];
-    state[2] = state[1];
-    state[1] = state[0];
-    t = (t ^ ((t << 11) >>> 0)) >>> 0;
-    t = (t ^ (t >>> 8)) >>> 0;
-    state[0] = (t ^ u ^ (u >>> 19)) >>> 0;
-    const word = state[0];
-    const take = Math.min(4, length - index);
-    for (let i = 0; i < take; i += 1) {
-      out[index + i] = (word >>> (8 * (3 - i))) & 0xff;
-    }
-    index += take;
-  }
-  return out;
+  const bytes = new Uint8Array(length);
+  cryptoApi.getRandomValues(bytes);
+  return bytes;
 }
 
 // ---------------------------------------------------------------- sha256

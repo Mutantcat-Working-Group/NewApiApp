@@ -69,9 +69,25 @@ fn read_secret_with(
     get_password: impl FnOnce() -> keyring_core::Result<String>,
 ) -> Result<Option<String>, String> {
     match get_secret() {
-        Ok(secret) => String::from_utf8(secret)
-            .map(Some)
-            .map_err(|error| format!("secret is not valid UTF-8: {error}")),
+        Ok(secret) => match std::str::from_utf8(&secret) {
+            Ok(value) if !value.contains('\0') => Ok(Some(value.to_string())),
+            _ => {
+                if secret.len() % 2 != 0 {
+                    return Err(
+                        "secret is not valid UTF-8 without NUL or UTF-16LE with an odd byte length"
+                            .to_string(),
+                    );
+                }
+
+                let utf16: Vec<u16> = secret
+                    .chunks_exact(2)
+                    .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+                    .collect();
+                String::from_utf16(&utf16).map(Some).map_err(|error| {
+                    format!("secret is not valid UTF-8 without NUL or UTF-16LE: {error}")
+                })
+            }
+        },
         Err(keyring_core::Error::NoEntry) => match get_password() {
             Ok(value) => Ok(Some(value)),
             Err(keyring_core::Error::NoEntry) => Ok(None),
@@ -205,13 +221,39 @@ mod tests {
     }
 
     #[test]
-    fn secret_read_rejects_invalid_utf8_bytes() {
+    fn secret_read_decodes_utf16le_bytes_with_embedded_nuls() {
+        let secret = r#"{"token":"secret-value","user":"account-1"}"#;
+        let encoded: Vec<u8> = secret.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(encoded.contains(&0));
+
+        let result = read_secret_with(
+            || Ok(encoded),
+            || panic!("password fallback must not run when byte secret exists"),
+        );
+
+        assert_eq!(result.unwrap(), Some(secret.to_string()));
+    }
+
+    #[test]
+    fn secret_read_rejects_odd_length_bytes_that_are_not_utf8() {
         let result = read_secret_with(
             || Ok(vec![0xff]),
             || panic!("password fallback must not run for invalid byte secret"),
         );
 
-        assert!(result.unwrap_err().contains("secret is not valid UTF-8"));
+        assert!(result.unwrap_err().contains("odd byte length"));
+    }
+
+    #[test]
+    fn secret_read_rejects_bytes_that_are_neither_utf8_nor_utf16le() {
+        let result = read_secret_with(
+            || Ok(vec![0x00, 0xd8]),
+            || panic!("password fallback must not run for invalid byte secret"),
+        );
+
+        let error = result.unwrap_err();
+        assert!(error.contains("UTF-8"));
+        assert!(error.contains("UTF-16LE"));
     }
 
     #[test]

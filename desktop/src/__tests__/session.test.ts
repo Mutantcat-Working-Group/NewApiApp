@@ -71,6 +71,33 @@ function makeResponse(status: number, body: unknown, headers: Record<string, str
   } as unknown as Response;
 }
 
+function createMockLockManager() {
+  let tail = Promise.resolve();
+  return {
+    request: vi.fn(async <T>(_name: string, callback: () => Promise<T>): Promise<T> => {
+      const previous = tail;
+      let release!: () => void;
+      tail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
+      try {
+        return await callback();
+      } finally {
+        release();
+      }
+    }),
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 function withoutUserId(session: StoredSession): StoredSession {
   if (session.user) {
     Reflect.deleteProperty(session.user, 'id');
@@ -328,6 +355,7 @@ describe('refresh coordination', () => {
     __resetRefreshCoordinatorForTests();
     vi.mocked(tauriFetch).mockReset();
     vi.stubGlobal('window', { setTimeout, clearTimeout });
+    vi.stubGlobal('navigator', {});
   });
 
   it('shares one refresh promise for the same account', async () => {
@@ -346,6 +374,123 @@ describe('refresh coordination', () => {
     expect(a).toBe('new-token');
     expect(b).toBe('new-token');
     expect(calls).toBe(1);
+  });
+
+  it.each(['access token', 'expiry'] as const)(
+    'reuses the session after another desktop realm advances its %s',
+    async (changedField) => {
+      const previous = makeSession({
+        access_token: 'old-token',
+        access_expires_at: Math.floor(Date.now() / 1000) - 60,
+        refresh_token: 'old-refresh-token',
+        session_id: 'old-session',
+      });
+      const refreshed = makeSession({
+        access_token: changedField === 'access token' ? 'new-token' : previous.access_token,
+        access_expires_at: previous.access_expires_at + 3600,
+        refresh_token: 'new-refresh-token',
+        session_id: 'new-session',
+      });
+      seedActiveSession(previous);
+      const locks = createMockLockManager();
+      vi.stubGlobal('navigator', { locks });
+      const firstRefreshResponse = deferred<Response>();
+      const refreshResponse = makeResponse(
+        200,
+        {
+          success: true,
+          data: {
+            access_token: refreshed.access_token,
+            access_expires_at: refreshed.access_expires_at,
+            user: refreshed.user,
+            session: { sid: refreshed.session_id },
+          },
+        },
+        { 'set-cookie': `new_api_refresh=${refreshed.refresh_token}` },
+      );
+      let refreshCalls = 0;
+      vi.mocked(tauriFetch).mockImplementation(async (url) => {
+        if (String(url).endsWith('/api/user/auth/refresh')) {
+          refreshCalls += 1;
+          return refreshCalls === 1 ? firstRefreshResponse.promise : refreshResponse;
+        }
+        if (String(url).endsWith('/api/user/self')) {
+          return makeResponse(200, { success: true, data: makeUser() });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      const firstRequest = new NewApiClient(SITE, CANONICAL_ID).getSelf();
+      await vi.waitFor(() => expect(refreshCalls).toBe(1));
+
+      // A fresh module instance models the floating window's separate JS realm.
+      vi.resetModules();
+      const secondApi = await import('../api');
+      const secondRequest = new secondApi.NewApiClient(SITE, CANONICAL_ID).getSelf();
+      await vi.waitFor(() => {
+        expect(Math.max(refreshCalls, locks.request.mock.calls.length)).toBe(2);
+      });
+      firstRefreshResponse.resolve(refreshResponse);
+
+      await expect(Promise.all([firstRequest, secondRequest])).resolves.toEqual([
+        makeUser(),
+        makeUser(),
+      ]);
+      expect(refreshCalls).toBe(1);
+      expect(locks.request).toHaveBeenCalledTimes(2);
+      expect(locks.request).toHaveBeenNthCalledWith(
+        1,
+        `newapi-refresh:${CANONICAL_ID}`,
+        expect.any(Function),
+      );
+      expect(locks.request).toHaveBeenNthCalledWith(
+        2,
+        `newapi-refresh:${CANONICAL_ID}`,
+        expect.any(Function),
+      );
+      expect(loadSession()).toEqual(refreshed);
+    },
+  );
+
+  it('releases the desktop lock after a classified refresh failure', async () => {
+    const session = makeSession({
+      access_token: 'expired-token',
+      access_expires_at: 1,
+      refresh_token: 'refresh-token',
+    });
+    const refreshed = makeSession({
+      access_token: 'new-token',
+      access_expires_at: Math.floor(Date.now() / 1000) + 3600,
+      refresh_token: 'new-refresh-token',
+    });
+    seedActiveSession(session);
+    const locks = createMockLockManager();
+    vi.stubGlobal('navigator', { locks });
+    vi.mocked(tauriFetch)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(
+        makeResponse(
+          200,
+          {
+            success: true,
+            data: {
+              access_token: refreshed.access_token,
+              access_expires_at: refreshed.access_expires_at,
+              user: refreshed.user,
+            },
+          },
+          { 'set-cookie': `new_api_refresh=${refreshed.refresh_token}` },
+        ),
+      )
+      .mockResolvedValueOnce(makeResponse(200, { success: true, data: makeUser() }));
+    const client = new NewApiClient(SITE, CANONICAL_ID);
+
+    await expect(client.getSelf()).rejects.toBeInstanceOf(SessionNetworkError);
+    await expect(client.getSelf()).resolves.toEqual(makeUser());
+
+    expect(locks.request).toHaveBeenCalledTimes(2);
+    expect(tauriFetch).toHaveBeenCalledTimes(3);
+    expect(loadSession()).toEqual(refreshed);
   });
 
   it.each(refreshFailures)(

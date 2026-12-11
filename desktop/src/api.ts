@@ -113,6 +113,37 @@ export function refreshAccountSecret<T>(
   return flight;
 }
 
+function sessionWasRefreshed(previous: StoredSession, latest: StoredSession): boolean {
+  return (
+    latest.access_token !== previous.access_token ||
+    latest.access_expires_at > previous.access_expires_at
+  );
+}
+
+/**
+ * Desktop windows have separate JS realms, so the module-level flight map is
+ * not enough. Web Locks serializes refresh per account across same-origin
+ * windows; the session store tells the next caller whether it can reuse the
+ * result without persisting tokens in lock metadata.
+ */
+function refreshAccountSession(
+  accountId: string,
+  previousSession: StoredSession,
+  refresh: () => Promise<StoredSession>,
+): Promise<StoredSession> {
+  const refreshInThisRealm = () => refreshAccountSecret(accountId, refresh);
+  if (typeof navigator === 'undefined' || !navigator.locks) {
+    return refreshInThisRealm();
+  }
+  return navigator.locks.request(`newapi-refresh:${accountId}`, async () => {
+    const latest = loadSessionById(accountId);
+    if (latest && sessionWasRefreshed(previousSession, latest)) {
+      return latest;
+    }
+    return refreshInThisRealm();
+  });
+}
+
 export function __resetRefreshCoordinatorForTests(): void {
   refreshFlights.clear();
 }
@@ -783,7 +814,7 @@ export class NewApiClient {
   private tryRefresh(session: StoredSession): Promise<StoredSession> {
     // new-api rotates the refresh cookie on every use, so parallel 401s must
     // not each redeem the same token; the losers would look like a dead session.
-    return refreshAccountSecret(accountIdOf(session), () => this.refresh(session));
+    return refreshAccountSession(accountIdOf(session), session, () => this.refresh(session));
   }
 
   getStatus(): Promise<NewApiStatus> {

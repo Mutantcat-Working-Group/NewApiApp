@@ -107,7 +107,17 @@ export function accountIdOf(session: StoredSession): string {
 }
 
 export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
-  return accountIdOf(a) === accountIdOf(b);
+  if (normalizeBaseUrl(a.baseUrl) !== normalizeBaseUrl(b.baseUrl)) {
+    return false;
+  }
+  const aId = a.user?.id;
+  const bId = b.user?.id;
+  if (aId != null && bId != null) {
+    return aId === bId;
+  }
+  const aUsername = a.user?.username;
+  const bUsername = b.user?.username;
+  return Boolean(aUsername && bUsername && aUsername === bUsername);
 }
 
 /**
@@ -281,52 +291,133 @@ function emptyAccountStore(): AccountStore {
 }
 
 function migrateAccountKeys(store: AccountStore): { store: AccountStore; changed: boolean } {
-  const oldAccounts = store.accounts;
-  const accounts: AccountStore['accounts'] = {};
-  for (const session of Object.values(oldAccounts)) {
-    accounts[accountIdOf(session)] = session;
+  const groups = new Map<string, Array<{ key: string; session: StoredSession }>>();
+  for (const [key, session] of Object.entries(store.accounts)) {
+    const id = accountIdOf(session);
+    const group = groups.get(id);
+    if (group) {
+      group.push({ key, session });
+    } else {
+      groups.set(id, [{ key, session }]);
+    }
   }
-  const oldActive = store.activeAccountId ? oldAccounts[store.activeAccountId] : undefined;
+
+  const accounts: AccountStore['accounts'] = {};
+  for (const [id, entries] of groups) {
+    const first = entries[0];
+    if (entries.some((entry) => !sessionsEqual(first.session, entry.session))) {
+      // A canonical key cannot represent two different logins. Leave the
+      // entire store untouched so no session is partially overwritten.
+      return { store, changed: false };
+    }
+    const selected = entries.find((entry) => entry.key === store.activeAccountId) ?? first;
+    accounts[id] = selected.session;
+  }
+
+  const oldActive = store.activeAccountId ? store.accounts[store.activeAccountId] : undefined;
   const activeAccountId = oldActive ? accountIdOf(oldActive) : null;
+  const oldKeys = Object.keys(store.accounts);
   const changed =
-    Object.keys(oldAccounts).length !== Object.keys(accounts).length ||
-    Object.keys(oldAccounts).some((key) => !accounts[key]) ||
+    oldKeys.length !== Object.keys(accounts).length ||
+    oldKeys.some((key) => !Object.prototype.hasOwnProperty.call(accounts, key)) ||
     store.activeAccountId !== activeAccountId;
-  return { store: { ...store, accounts, activeAccountId }, changed };
+  return {
+    store: changed ? { ...store, accounts, activeAccountId } : store,
+    changed,
+  };
+}
+
+function isStoredSession(value: unknown): value is StoredSession {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const session = value as Partial<StoredSession>;
+  return typeof session.baseUrl === 'string' && typeof session.access_token === 'string';
+}
+
+function parseAccountStore(raw: string | null): AccountStore | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<AccountStore> | null;
+    if (
+      !parsed ||
+      parsed.version !== 2 ||
+      !parsed.accounts ||
+      typeof parsed.accounts !== 'object' ||
+      Array.isArray(parsed.accounts) ||
+      !Object.values(parsed.accounts).every(isStoredSession) ||
+      (parsed.activeAccountId != null && typeof parsed.activeAccountId !== 'string')
+    ) {
+      return null;
+    }
+    return {
+      version: 2,
+      activeAccountId: parsed.activeAccountId ?? null,
+      accounts: parsed.accounts,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseLegacySession(raw: string | null): StoredSession | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isStoredSession(parsed) && parsed.baseUrl && parsed.access_token ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function findAccountKey(store: AccountStore, accountId: string): string | null {
+  if (Object.prototype.hasOwnProperty.call(store.accounts, accountId)) {
+    return accountId;
+  }
+  const matches = Object.keys(store.accounts).filter(
+    (key) => accountIdOf(store.accounts[key]) === accountId,
+  );
+  if (matches.length === 0) {
+    return null;
+  }
+  return store.activeAccountId && matches.includes(store.activeAccountId)
+    ? store.activeAccountId
+    : matches[0];
 }
 
 function readAccountStore(): AccountStore {
   const raw = localStorage.getItem(ACCOUNTS_KEY);
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw) as AccountStore;
-      if (parsed?.version === 2 && parsed.accounts && typeof parsed.accounts === 'object') {
-        const migration = migrateAccountKeys(parsed);
-        if (migration.changed) {
-          localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
-        }
-        return migration.store;
+  const parsed = parseAccountStore(raw);
+  if (parsed) {
+    const migration = migrateAccountKeys(parsed);
+    if (migration.changed) {
+      try {
+        localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
+      } catch {
+        // Keep using the migrated in-memory store. A failed write must not be
+        // mistaken for malformed storage and fall back to the single session.
       }
-    } catch {
-      // Fall through to the legacy session below.
     }
+    return migration.store;
   }
-  const legacyRaw = localStorage.getItem(LEGACY_SESSION_KEY);
-  if (legacyRaw) {
+
+  const legacy = parseLegacySession(localStorage.getItem(LEGACY_SESSION_KEY));
+  if (legacy) {
+    const store = emptyAccountStore();
+    const id = accountIdOf(legacy);
+    store.accounts[id] = legacy;
+    store.activeAccountId = id;
     try {
-      const legacy = JSON.parse(legacyRaw) as StoredSession;
-      if (legacy?.baseUrl && legacy.access_token) {
-        const store = emptyAccountStore();
-        const id = accountIdOf(legacy);
-        store.accounts[id] = legacy;
-        store.activeAccountId = id;
-        localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(store));
-        localStorage.removeItem(LEGACY_SESSION_KEY);
-        return store;
-      }
+      localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(store));
+      localStorage.removeItem(LEGACY_SESSION_KEY);
     } catch {
-      // Ignore malformed legacy data.
+      // The legacy value remains available if the new store could not be saved.
     }
+    return store;
   }
   return emptyAccountStore();
 }
@@ -346,7 +437,9 @@ export function loadSession(): StoredSession | null {
 }
 
 export function loadSessionById(accountId: string): StoredSession | null {
-  return readAccountStore().accounts[accountId] ?? null;
+  const store = readAccountStore();
+  const key = findAccountKey(store, accountId);
+  return key ? store.accounts[key] : null;
 }
 
 /** Upserts a session without changing which account is active (background refresh). */
@@ -398,21 +491,25 @@ export function saveSession(session: StoredSession | null): void {
 
 export function setActiveAccount(accountId: string): StoredSession | null {
   const store = readAccountStore();
-  if (!store.accounts[accountId]) {
+  const key = findAccountKey(store, accountId);
+  if (!key) {
     return null;
   }
-  store.activeAccountId = accountId;
-  writeAccountStore(store);
-  return store.accounts[accountId];
+  if (store.activeAccountId !== key) {
+    store.activeAccountId = key;
+    writeAccountStore(store);
+  }
+  return store.accounts[key];
 }
 
 export function removeAccount(accountId: string): void {
   const store = readAccountStore();
-  if (!store.accounts[accountId]) {
+  const key = findAccountKey(store, accountId);
+  if (!key) {
     return;
   }
-  delete store.accounts[accountId];
-  if (store.activeAccountId === accountId) {
+  delete store.accounts[key];
+  if (store.activeAccountId === key) {
     const remaining = Object.keys(store.accounts);
     store.activeAccountId = remaining[0] ?? null;
   }

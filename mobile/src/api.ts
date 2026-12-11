@@ -160,7 +160,17 @@ export function accountIdOf(session: StoredSession): string {
 }
 
 export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
-  return accountIdOf(a) === accountIdOf(b);
+  if (normalizeBaseUrl(a.baseUrl) !== normalizeBaseUrl(b.baseUrl)) {
+    return false;
+  }
+  const aId = a.user?.id;
+  const bId = b.user?.id;
+  if (aId != null && bId != null) {
+    return aId === bId;
+  }
+  const aUsername = a.user?.username;
+  const bUsername = b.user?.username;
+  return Boolean(aUsername && bUsername && aUsername === bUsername);
 }
 
 /** Field-level comparison, so a no-op refresh does not rewrite the store. */
@@ -233,52 +243,131 @@ function emptyAccountStore(): AccountStore {
 }
 
 function migrateAccountKeys(store: AccountStore): { store: AccountStore; changed: boolean } {
-  const oldAccounts = store.accounts;
-  const accounts: AccountStore['accounts'] = {};
-  for (const session of Object.values(oldAccounts)) {
-    accounts[accountIdOf(session)] = session;
+  const groups = new Map<string, Array<{ key: string; session: StoredSession }>>();
+  for (const [key, session] of Object.entries(store.accounts)) {
+    const id = accountIdOf(session);
+    const group = groups.get(id);
+    if (group) {
+      group.push({ key, session });
+    } else {
+      groups.set(id, [{ key, session }]);
+    }
   }
-  const oldActive = store.activeAccountId ? oldAccounts[store.activeAccountId] : undefined;
+
+  const accounts: AccountStore['accounts'] = {};
+  for (const [id, entries] of groups) {
+    const first = entries[0];
+    if (entries.some((entry) => !sessionsEqual(first.session, entry.session))) {
+      // 一个规范 key 不能代表两个不同登录；整个 store 保持原样，避免部分覆盖。
+      return { store, changed: false };
+    }
+    const selected = entries.find((entry) => entry.key === store.activeAccountId) ?? first;
+    accounts[id] = selected.session;
+  }
+
+  const oldActive = store.activeAccountId ? store.accounts[store.activeAccountId] : undefined;
   const activeAccountId = oldActive ? accountIdOf(oldActive) : null;
+  const oldKeys = Object.keys(store.accounts);
   const changed =
-    Object.keys(oldAccounts).length !== Object.keys(accounts).length ||
-    Object.keys(oldAccounts).some((key) => !accounts[key]) ||
+    oldKeys.length !== Object.keys(accounts).length ||
+    oldKeys.some((key) => !Object.prototype.hasOwnProperty.call(accounts, key)) ||
     store.activeAccountId !== activeAccountId;
-  return { store: { ...store, accounts, activeAccountId }, changed };
+  return {
+    store: changed ? { ...store, accounts, activeAccountId } : store,
+    changed,
+  };
+}
+
+function isStoredSession(value: unknown): value is StoredSession {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const session = value as Partial<StoredSession>;
+  return typeof session.baseUrl === 'string' && typeof session.access_token === 'string';
+}
+
+function parseAccountStore(raw: string | null): AccountStore | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<AccountStore> | null;
+    if (
+      !parsed ||
+      parsed.version !== 2 ||
+      !parsed.accounts ||
+      typeof parsed.accounts !== 'object' ||
+      Array.isArray(parsed.accounts) ||
+      !Object.values(parsed.accounts).every(isStoredSession) ||
+      (parsed.activeAccountId != null && typeof parsed.activeAccountId !== 'string')
+    ) {
+      return null;
+    }
+    return {
+      version: 2,
+      activeAccountId: parsed.activeAccountId ?? null,
+      accounts: parsed.accounts,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseLegacySession(raw: string | null): StoredSession | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isStoredSession(parsed) && parsed.baseUrl && parsed.access_token ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function findAccountKey(store: AccountStore, accountId: string): string | null {
+  if (Object.prototype.hasOwnProperty.call(store.accounts, accountId)) {
+    return accountId;
+  }
+  const matches = Object.keys(store.accounts).filter(
+    (key) => accountIdOf(store.accounts[key]) === accountId,
+  );
+  if (matches.length === 0) {
+    return null;
+  }
+  return store.activeAccountId && matches.includes(store.activeAccountId)
+    ? store.activeAccountId
+    : matches[0];
 }
 
 async function readAccountStore(): Promise<AccountStore> {
   const raw = await AsyncStorage.getItem(ACCOUNTS_KEY);
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw) as AccountStore;
-      if (parsed?.version === 2 && parsed.accounts && typeof parsed.accounts === 'object') {
-        const migration = migrateAccountKeys(parsed);
-        if (migration.changed) {
-          await AsyncStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
-        }
-        return migration.store;
+  const parsed = parseAccountStore(raw);
+  if (parsed) {
+    const migration = migrateAccountKeys(parsed);
+    if (migration.changed) {
+      try {
+        await AsyncStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
+      } catch {
+        // 继续使用内存中的迁移结果；写入失败不能当成存储损坏并回退到单会话。
       }
-    } catch {
-      // 新格式损坏时回退到旧版会话迁移。
     }
+    return migration.store;
   }
-  const legacyRaw = await AsyncStorage.getItem(LEGACY_SESSION_KEY);
-  if (legacyRaw) {
+
+  const legacy = parseLegacySession(await AsyncStorage.getItem(LEGACY_SESSION_KEY));
+  if (legacy) {
+    const store = emptyAccountStore();
+    const id = accountIdOf(legacy);
+    store.accounts[id] = legacy;
+    store.activeAccountId = id;
     try {
-      const legacy = JSON.parse(legacyRaw) as StoredSession;
-      if (legacy?.baseUrl && legacy.access_token) {
-        const store = emptyAccountStore();
-        const id = accountIdOf(legacy);
-        store.accounts[id] = legacy;
-        store.activeAccountId = id;
-        await AsyncStorage.setItem(ACCOUNTS_KEY, JSON.stringify(store));
-        await AsyncStorage.removeItem(LEGACY_SESSION_KEY);
-        return store;
-      }
+      await AsyncStorage.setItem(ACCOUNTS_KEY, JSON.stringify(store));
+      await AsyncStorage.removeItem(LEGACY_SESSION_KEY);
     } catch {
-      // 旧版数据无法解析时直接忽略。
+      // 新 store 保存失败时保留旧值，后续仍可重试。
     }
+    return store;
   }
   return emptyAccountStore();
 }
@@ -297,7 +386,9 @@ export async function loadSession(): Promise<StoredSession | null> {
 }
 
 export async function loadSessionById(accountId: string): Promise<StoredSession | null> {
-  return (await readAccountStore()).accounts[accountId] ?? null;
+  const store = await readAccountStore();
+  const key = findAccountKey(store, accountId);
+  return key ? store.accounts[key] : null;
 }
 
 /** 更新账号数据但不改变当前活跃账号（后台刷新时使用）。 */
@@ -344,21 +435,25 @@ export async function saveSession(session: StoredSession | null): Promise<void> 
 
 export async function setActiveAccount(accountId: string): Promise<StoredSession | null> {
   const store = await readAccountStore();
-  if (!store.accounts[accountId]) {
+  const key = findAccountKey(store, accountId);
+  if (!key) {
     return null;
   }
-  store.activeAccountId = accountId;
-  await writeAccountStore(store);
-  return store.accounts[accountId];
+  if (store.activeAccountId !== key) {
+    store.activeAccountId = key;
+    await writeAccountStore(store);
+  }
+  return store.accounts[key];
 }
 
 export async function removeAccount(accountId: string): Promise<void> {
   const store = await readAccountStore();
-  if (!store.accounts[accountId]) {
+  const key = findAccountKey(store, accountId);
+  if (!key) {
     return;
   }
-  delete store.accounts[accountId];
-  if (store.activeAccountId === accountId) {
+  delete store.accounts[key];
+  if (store.activeAccountId === key) {
     const remaining = Object.keys(store.accounts);
     store.activeAccountId = remaining[0] ?? null;
   }

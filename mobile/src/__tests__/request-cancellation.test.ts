@@ -14,7 +14,7 @@ jest.mock('../rate-limit', () => ({
   releaseSlot: jest.fn(),
 }));
 
-import { NewApiClient, SessionNetworkError } from '../api';
+import { NewApiClient } from '../api';
 import { acquireSlot, releaseSlot } from '../rate-limit';
 
 const SITE = 'https://relay.example';

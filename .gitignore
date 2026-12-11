@@ -1,6 +1,7 @@
 # Local tool artifacts
 .playwright-cli/
 .superpowers/
+.worktrees/
 .DS_Store
 
 # Dependencies and build output (per-project .gitignore covers the rest)

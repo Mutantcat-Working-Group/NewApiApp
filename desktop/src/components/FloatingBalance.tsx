@@ -184,13 +184,17 @@ export default function FloatingBalance() {
     };
   });
 
-  function handleAccountSwitch(accountId: string) {
-    setActiveAccount(accountId);
-    hasDataRef.current = false;
-    setAccounts(listAccounts());
-    setSession(loadSession());
-    setUser(loadSession()?.user ?? null);
-    setDataSavedAt(null);
+  async function handleAccountSwitch(accountId: string) {
+    try {
+      await setActiveAccount(accountId);
+      hasDataRef.current = false;
+      setAccounts(listAccounts());
+      setSession(loadSession());
+      setUser(loadSession()?.user ?? null);
+      setDataSavedAt(null);
+    } catch (switchError) {
+      setError(switchError instanceof Error ? switchError.message : String(switchError));
+    }
   }
 
   if (!session) {
@@ -208,7 +212,7 @@ export default function FloatingBalance() {
     <div className="floating-root" data-tauri-drag-region>
       <div className="floating-head">
         <Dropdown
-          menu={{ items: accountItems, onClick: ({ key }) => handleAccountSwitch(key) }}
+          menu={{ items: accountItems, onClick: ({ key }) => void handleAccountSwitch(key) }}
           trigger={['click']}
         >
           <Button size="small" type="text" icon={<UserOutlined />} className="floating-account-button">

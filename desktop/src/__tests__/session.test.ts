@@ -129,6 +129,7 @@ let storage: ReturnType<typeof createStorage>;
 beforeEach(() => {
   storage = createStorage();
   vi.stubGlobal('localStorage', storage);
+  vi.stubGlobal('navigator', { locks: createMockLockManager() });
 });
 
 afterEach(() => {
@@ -181,7 +182,7 @@ describe('account identity', () => {
 });
 
 describe('account store migration', () => {
-  it('preserves non-equivalent legacy sessions that collide on canonical identity', () => {
+  it('preserves non-equivalent legacy sessions that collide on canonical identity', async () => {
     const first = makeSession({ access_token: 'first-token', user: makeUser({ username: 'alice' }) });
     const second = makeSession({ access_token: 'second-token', user: makeUser({ username: 'alice-old' }) });
     const original: AccountStoreFixture = {
@@ -200,7 +201,7 @@ describe('account store migration', () => {
     expect(readStoredAccountStore()).toEqual(original);
     expect(storage.setItem).not.toHaveBeenCalled();
     expect(loadSessionById(CANONICAL_ID)?.access_token).toBe('first-token');
-    expect(setActiveAccount(CANONICAL_ID)).toEqual(first);
+    await expect(setActiveAccount(CANONICAL_ID)).resolves.toEqual(first);
     expect(storage.setItem).not.toHaveBeenCalled();
   });
 
@@ -255,7 +256,7 @@ describe('account store migration', () => {
 });
 
 describe('account store compatibility', () => {
-  it('remaps an active legacy entry when a refresh gains a user id', () => {
+  it('remaps an active legacy entry when a refresh gains a user id', async () => {
     const legacy = withoutUserId(makeSession({ access_token: 'old-token' }));
     seedAccountStore({
       version: 2,
@@ -264,7 +265,7 @@ describe('account store compatibility', () => {
     });
     const refreshed = makeSession({ access_token: 'new-token' });
 
-    storeSession(refreshed);
+    await storeSession(refreshed);
 
     expect(listAccounts()).toEqual([refreshed]);
     expect(loadSession()).toEqual(refreshed);
@@ -275,7 +276,7 @@ describe('account store compatibility', () => {
     });
   });
 
-  it('remaps only the active entry in an ambiguous preserved store', () => {
+  it('remaps only the active entry in an ambiguous preserved store', async () => {
     const active = makeSession({ access_token: 'active-token', user: makeUser({ username: 'alice' }) });
     const preserved = makeSession({ access_token: 'preserved-token', user: makeUser({ username: 'alice-old' }) });
     seedAccountStore({
@@ -288,7 +289,7 @@ describe('account store compatibility', () => {
     });
     const refreshed = makeSession({ access_token: 'refreshed-token', user: makeUser({ username: 'alice' }) });
 
-    storeSession(refreshed);
+    await storeSession(refreshed);
 
     expect(loadSession()).toEqual(refreshed);
     expect(listAccounts().map((session) => session.access_token).sort()).toEqual(['preserved-token', 'refreshed-token']);
@@ -298,7 +299,7 @@ describe('account store compatibility', () => {
     });
   });
 
-  it('finds a preserved legacy entry by canonical identity when activating it', () => {
+  it('finds a preserved legacy entry by canonical identity when activating it', async () => {
     const first = makeSession({ access_token: 'first-token', user: makeUser({ username: 'alice' }) });
     const second = makeSession({ access_token: 'second-token', user: makeUser({ username: 'alice-old' }) });
     const other = makeSession({ baseUrl: 'https://b.example', access_token: 'other-token' });
@@ -312,13 +313,13 @@ describe('account store compatibility', () => {
       },
     });
 
-    expect(setActiveAccount(CANONICAL_ID)).toEqual(first);
+    await expect(setActiveAccount(CANONICAL_ID)).resolves.toEqual(first);
     expect(loadSession()).toEqual(first);
     expect(readStoredAccountStore().activeAccountId).toBe(`${SITE}|alice`);
     expect(Object.keys(readStoredAccountStore().accounts)).toHaveLength(3);
   });
 
-  it('removes one preserved legacy entry by canonical identity without discarding its collision', () => {
+  it('removes one preserved legacy entry by canonical identity without discarding its collision', async () => {
     const active = makeSession({ access_token: 'active-token', user: makeUser({ username: 'alice' }) });
     const preserved = makeSession({ access_token: 'preserved-token', user: makeUser({ username: 'alice-old' }) });
     seedAccountStore({
@@ -330,7 +331,7 @@ describe('account store compatibility', () => {
       },
     });
 
-    removeAccount(CANONICAL_ID);
+    await removeAccount(CANONICAL_ID);
 
     expect(readStoredAccountStore()).toEqual({
       version: 2,
@@ -338,6 +339,105 @@ describe('account store compatibility', () => {
       accounts: { [`${SITE}|alice-old`]: preserved },
     });
   });
+});
+
+describe('account store locking', () => {
+  it('serializes every account mutation through the shared Web Lock', async () => {
+    const first = makeSession({ access_token: 'first-token' });
+    const second = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'second-token',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const third = makeSession({
+      baseUrl: 'https://c.example',
+      access_token: 'third-token',
+      user: makeUser({ id: 10, username: 'carol' }),
+    });
+    const fourth = makeSession({
+      baseUrl: 'https://d.example',
+      access_token: 'fourth-token',
+      user: makeUser({ id: 11, username: 'dave' }),
+    });
+    seedAccountStore({
+      version: 2,
+      activeAccountId: CANONICAL_ID,
+      accounts: {
+        [CANONICAL_ID]: first,
+        [accountIdOf(second)]: second,
+      },
+    });
+    const locks = createMockLockManager();
+    vi.stubGlobal('navigator', { locks });
+    const blockerEntered = deferred<void>();
+    const releaseBlocker = deferred<void>();
+    const blocker = locks.request('newapi-account-store', async () => {
+      blockerEntered.resolve();
+      await releaseBlocker.promise;
+    });
+    await blockerEntered.promise;
+
+    const mutations = [
+      saveSession(third),
+      storeSession(fourth),
+      setActiveAccount(CANONICAL_ID),
+      removeAccount(accountIdOf(second)),
+    ];
+
+    try {
+      await vi.waitFor(() => expect(locks.request).toHaveBeenCalledTimes(5));
+      expect(locks.request.mock.calls.map(([name]) => name)).toEqual(
+        Array(5).fill('newapi-account-store'),
+      );
+      expect(storage.setItem).not.toHaveBeenCalled();
+      expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(first);
+    } finally {
+      releaseBlocker.resolve();
+      await blocker;
+    }
+
+    await Promise.all(mutations);
+
+    expect(readStoredAccountStore()).toEqual({
+      version: 2,
+      activeAccountId: CANONICAL_ID,
+      accounts: {
+        [CANONICAL_ID]: first,
+        [accountIdOf(third)]: third,
+        [accountIdOf(fourth)]: fourth,
+      },
+    });
+  });
+
+  it.each(['is unavailable', 'rejects before entry'] as const)(
+    'fails closed without writing when the account-store Web Lock %s',
+    async (lockFailure) => {
+      const session = makeSession();
+      seedActiveSession(session);
+      const locks = createMockLockManager();
+      if (lockFailure === 'is unavailable') {
+        vi.stubGlobal('navigator', {});
+      } else {
+        locks.request.mockRejectedValue(new Error('Web Locks unavailable'));
+        vi.stubGlobal('navigator', { locks });
+      }
+      const mutations: Array<() => Promise<unknown>> = [
+        () => storeSession(makeSession({ access_token: 'new-token' })),
+        () => saveSession(makeSession({ access_token: 'new-token' })),
+        () => setActiveAccount(CANONICAL_ID),
+        () => removeAccount(CANONICAL_ID),
+      ];
+
+      for (const mutate of mutations) {
+        const result = Promise.resolve().then(mutate);
+        await expect(result).rejects.toBeInstanceOf(SessionNetworkError);
+        await expect(result).rejects.toThrow(/Web Locks/i);
+      }
+
+      expect(storage.setItem).not.toHaveBeenCalled();
+      expect(loadSession()).toEqual(session);
+    },
+  );
 });
 
 describe('refresh coordination', () => {
@@ -376,7 +476,7 @@ describe('refresh coordination', () => {
     __resetRefreshCoordinatorForTests();
     vi.mocked(tauriFetch).mockReset();
     vi.stubGlobal('window', { setTimeout, clearTimeout });
-    vi.stubGlobal('navigator', {});
+    vi.stubGlobal('navigator', { locks: createMockLockManager() });
   });
 
   it('shares one refresh promise for the same account', async () => {
@@ -483,7 +583,13 @@ describe('refresh coordination', () => {
       second.user,
     ]);
     expect(refreshCalls).toEqual(['refresh-a', 'refresh-b']);
-    expect(locks.request).toHaveBeenCalledTimes(3);
+    expect(locks.request.mock.calls.map(([name]) => name)).toEqual([
+      `newapi-refresh:${CANONICAL_ID}`,
+      `newapi-refresh:${CANONICAL_ID}`,
+      `newapi-refresh:${accountIdOf(second)}`,
+      'newapi-account-store',
+      'newapi-account-store',
+    ]);
   });
 
   it.each(['access token', 'expiry', 'refresh token', 'session id'] as const)(
@@ -548,17 +654,11 @@ describe('refresh coordination', () => {
         makeUser(),
       ]);
       expect(refreshCalls).toBe(1);
-      expect(locks.request).toHaveBeenCalledTimes(2);
-      expect(locks.request).toHaveBeenNthCalledWith(
-        1,
+      expect(locks.request.mock.calls.map(([name]) => name)).toEqual([
         `newapi-refresh:${CANONICAL_ID}`,
-        expect.any(Function),
-      );
-      expect(locks.request).toHaveBeenNthCalledWith(
-        2,
         `newapi-refresh:${CANONICAL_ID}`,
-        expect.any(Function),
-      );
+        'newapi-account-store',
+      ]);
       expect(loadSession()).toEqual(refreshed);
     },
   );
@@ -618,7 +718,7 @@ describe('refresh coordination', () => {
 
     const request = client.getSelf();
     await vi.waitFor(() => expect(locks.request).toHaveBeenCalledTimes(2));
-    removeAccount(CANONICAL_ID);
+    await removeAccount(CANONICAL_ID);
     const afterRemoval = readStoredAccountStore();
     releaseBlocker.resolve();
     await blocker;
@@ -638,13 +738,22 @@ describe('refresh coordination', () => {
       session_id: 'session-id',
     });
     seedActiveSession(session);
+    const locks = createMockLockManager();
+    vi.stubGlobal('navigator', { locks });
     const response = deferred<Response>();
     vi.mocked(tauriFetch).mockReturnValueOnce(response.promise);
 
     const pending = new NewApiClient(SITE, CANONICAL_ID).refresh(session);
     await vi.waitFor(() => expect(tauriFetch).toHaveBeenCalledTimes(1));
-    removeAccount(CANONICAL_ID);
-    const afterRemoval = readStoredAccountStore();
+    const blockerEntered = deferred<void>();
+    const releaseBlocker = deferred<void>();
+    const blocker = locks.request('newapi-account-store', async () => {
+      blockerEntered.resolve();
+      await releaseBlocker.promise;
+    });
+    await blockerEntered.promise;
+    const removal = removeAccount(CANONICAL_ID);
+    const pendingRejection = expect(pending).rejects.toBeInstanceOf(SessionExpiredError);
     response.resolve(
       makeResponse(
         200,
@@ -661,9 +770,23 @@ describe('refresh coordination', () => {
       ),
     );
 
-    await expect(pending).rejects.toBeInstanceOf(SessionExpiredError);
+    try {
+      await vi.waitFor(() => expect(locks.request).toHaveBeenCalledTimes(3));
+      expect(locks.request.mock.calls.map(([name]) => name)).toEqual([
+        'newapi-account-store',
+        'newapi-account-store',
+        'newapi-account-store',
+      ]);
+      expect(loadSessionById(CANONICAL_ID)).toEqual(session);
+    } finally {
+      releaseBlocker.resolve();
+      await blocker;
+    }
+
+    await removal;
+    await pendingRejection;
     expect(loadSessionById(CANONICAL_ID)).toBeNull();
-    expect(readStoredAccountStore()).toEqual(afterRemoval);
+    expect(listAccounts()).toEqual([]);
   });
 
   it('returns a concurrent re-login instead of overwriting it with an older refresh', async () => {
@@ -681,13 +804,21 @@ describe('refresh coordination', () => {
       user: makeUser({ username: 'alice-relogin' }),
     });
     seedActiveSession(session);
+    const locks = createMockLockManager();
+    vi.stubGlobal('navigator', { locks });
     const response = deferred<Response>();
     vi.mocked(tauriFetch).mockReturnValueOnce(response.promise);
 
     const pending = new NewApiClient(SITE, CANONICAL_ID).refresh(session);
     await vi.waitFor(() => expect(tauriFetch).toHaveBeenCalledTimes(1));
-    saveSession(reloggedIn);
-    const afterRelogin = readStoredAccountStore();
+    const blockerEntered = deferred<void>();
+    const releaseBlocker = deferred<void>();
+    const blocker = locks.request('newapi-account-store', async () => {
+      blockerEntered.resolve();
+      await releaseBlocker.promise;
+    });
+    await blockerEntered.promise;
+    const relogin = saveSession(reloggedIn);
     response.resolve(
       makeResponse(
         200,
@@ -704,9 +835,23 @@ describe('refresh coordination', () => {
       ),
     );
 
+    try {
+      await vi.waitFor(() => expect(locks.request).toHaveBeenCalledTimes(3));
+      expect(locks.request.mock.calls.map(([name]) => name)).toEqual([
+        'newapi-account-store',
+        'newapi-account-store',
+        'newapi-account-store',
+      ]);
+      expect(loadSession()).toEqual(session);
+    } finally {
+      releaseBlocker.resolve();
+      await blocker;
+    }
+
+    await relogin;
     await expect(pending).resolves.toEqual(reloggedIn);
     expect(loadSession()).toEqual(reloggedIn);
-    expect(readStoredAccountStore()).toEqual(afterRelogin);
+    expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(reloggedIn);
   });
 
   it('does not delete a concurrent re-login when an older refresh is rejected', async () => {
@@ -728,82 +873,42 @@ describe('refresh coordination', () => {
 
     const pending = new NewApiClient(SITE, CANONICAL_ID).getSelf();
     await vi.waitFor(() => expect(tauriFetch).toHaveBeenCalledTimes(1));
-    saveSession(reloggedIn);
+    await saveSession(reloggedIn);
     response.resolve(makeResponse(401, { success: false, message: 'invalid refresh token' }));
 
     await expect(pending).rejects.toBeInstanceOf(SessionExpiredError);
     expect(loadSession()).toEqual(reloggedIn);
   });
 
-  it('falls back to an in-realm refresh when Web Locks rejects before entry', async () => {
-    const session = makeSession({
-      access_token: 'expired-token',
-      access_expires_at: 1,
-      refresh_token: 'refresh-token',
-    });
-    const refreshed = makeSession({
-      access_token: 'new-token',
-      access_expires_at: Math.floor(Date.now() / 1000) + 3600,
-      refresh_token: 'new-refresh-token',
-    });
-    seedActiveSession(session);
-    const locks = createMockLockManager();
-    locks.request.mockRejectedValueOnce(new Error('Web Locks unavailable'));
-    vi.stubGlobal('navigator', { locks });
-    vi.mocked(tauriFetch)
-      .mockResolvedValueOnce(
-        makeResponse(
-          200,
-          {
-            success: true,
-            data: {
-              access_token: refreshed.access_token,
-              access_expires_at: refreshed.access_expires_at,
-              user: refreshed.user,
-            },
-          },
-          { 'set-cookie': `new_api_refresh=${refreshed.refresh_token}` },
-        ),
-      )
-      .mockResolvedValueOnce(makeResponse(200, { success: true, data: makeUser() }));
+  it.each(['is unavailable', 'rejects before entry'] as const)(
+    'does not fetch and fails closed when Web Locks %s',
+    async (lockFailure) => {
+      const session = makeSession({
+        access_token: 'expired-token',
+        access_expires_at: 1,
+        refresh_token: 'refresh-token',
+      });
+      seedActiveSession(session);
+      const locks = createMockLockManager();
+      if (lockFailure === 'is unavailable') {
+        vi.stubGlobal('navigator', {});
+      } else {
+        locks.request.mockRejectedValueOnce(new Error('Web Locks unavailable'));
+        vi.stubGlobal('navigator', { locks });
+      }
 
-    await expect(new NewApiClient(SITE, CANONICAL_ID).getSelf()).resolves.toEqual(makeUser());
+      await expect(new NewApiClient(SITE, CANONICAL_ID).getSelf()).rejects.toThrow(
+        /cannot safely coordinate token refresh/i,
+      );
 
-    expect(locks.request).toHaveBeenCalledTimes(1);
-    expect(tauriFetch).toHaveBeenCalledTimes(2);
-    expect(loadSession()).toEqual(refreshed);
-  });
-
-  it('reuses a session stored while Web Locks acquisition was rejecting', async () => {
-    const session = makeSession({
-      access_token: 'expired-token',
-      access_expires_at: 1,
-      refresh_token: 'refresh-token',
-    });
-    const refreshed = makeSession({
-      access_token: 'new-token',
-      access_expires_at: Math.floor(Date.now() / 1000) + 3600,
-      refresh_token: 'new-refresh-token',
-    });
-    seedActiveSession(session);
-    const locks = createMockLockManager();
-    locks.request.mockImplementationOnce(async () => {
-      saveSession(refreshed);
-      throw new Error('Web Locks unavailable');
-    });
-    vi.stubGlobal('navigator', { locks });
-    vi.mocked(tauriFetch).mockResolvedValueOnce(makeResponse(200, { success: true, data: makeUser() }));
-
-    await expect(new NewApiClient(SITE, CANONICAL_ID).getSelf()).resolves.toEqual(makeUser());
-
-    expect(locks.request).toHaveBeenCalledTimes(1);
-    expect(tauriFetch).toHaveBeenCalledTimes(1);
-    expect(tauriFetch).toHaveBeenCalledWith(
-      `${SITE}/api/user/self`,
-      expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer new-token' }) }),
-    );
-    expect(loadSession()).toEqual(refreshed);
-  });
+      expect(tauriFetch).not.toHaveBeenCalled();
+      expect(storage.setItem).not.toHaveBeenCalled();
+      expect(loadSession()).toEqual(session);
+      if (lockFailure === 'rejects before entry') {
+        expect(locks.request).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
 
   it('does not retry when the Web Locks callback ran and threw', async () => {
     const session = makeSession({
@@ -861,7 +966,11 @@ describe('refresh coordination', () => {
     await expect(client.getSelf()).rejects.toBeInstanceOf(SessionNetworkError);
     await expect(client.getSelf()).resolves.toEqual(makeUser());
 
-    expect(locks.request).toHaveBeenCalledTimes(2);
+    expect(locks.request.mock.calls.map(([name]) => name)).toEqual([
+      `newapi-refresh:${CANONICAL_ID}`,
+      `newapi-refresh:${CANONICAL_ID}`,
+      'newapi-account-store',
+    ]);
     expect(tauriFetch).toHaveBeenCalledTimes(3);
     expect(loadSession()).toEqual(refreshed);
   });

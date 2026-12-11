@@ -50,6 +50,7 @@ type AccountStore = {
 
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const ACCOUNTS_KEY = 'newapi.accounts.v2';
+const ACCOUNT_STORE_LOCK_NAME = 'newapi-account-store';
 const PAGE_SIZE = 100;
 const MAX_TOKEN_PAGES = 20;
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -135,8 +136,10 @@ async function refreshAccountSession(
       }
       return refresh();
     });
-  if (typeof navigator === 'undefined' || !navigator.locks) {
-    return refreshInThisRealm();
+  if (typeof navigator === 'undefined' || !navigator.locks?.request) {
+    throw new SessionNetworkError(
+      'This WebView cannot safely coordinate token refresh because Web Locks is unavailable',
+    );
   }
   let callbackEntered = false;
   try {
@@ -148,7 +151,9 @@ async function refreshAccountSession(
     if (callbackEntered) {
       throw error;
     }
-    return refreshInThisRealm();
+    throw new SessionNetworkError(
+      'This WebView cannot safely coordinate token refresh because Web Locks could not be entered',
+    );
   }
 }
 
@@ -486,6 +491,34 @@ function writeAccountStore(store: AccountStore): void {
   notifyAccountsChanged();
 }
 
+/**
+ * Every runtime account-store mutation must use this same cross-window lock.
+ * Reads stay synchronous; their one-time legacy migration is handled by
+ * readAccountStore. A missing or rejected lock must never permit an unlocked
+ * write, since another WebView could then overwrite or resurrect an account.
+ */
+async function withAccountStoreLock<T>(mutation: () => T): Promise<T> {
+  if (typeof navigator === 'undefined' || !navigator.locks?.request) {
+    throw new SessionNetworkError(
+      'This WebView cannot safely coordinate account-store mutations because Web Locks is unavailable',
+    );
+  }
+  let callbackEntered = false;
+  try {
+    return await navigator.locks.request(ACCOUNT_STORE_LOCK_NAME, async () => {
+      callbackEntered = true;
+      return mutation();
+    });
+  } catch (error) {
+    if (callbackEntered) {
+      throw error;
+    }
+    throw new SessionNetworkError(
+      'This WebView cannot safely coordinate account-store mutations because Web Locks could not be entered',
+    );
+  }
+}
+
 export function listAccounts(): StoredSession[] {
   return Object.values(readAccountStore().accounts);
 }
@@ -507,95 +540,106 @@ export function loadSessionById(accountId: string): StoredSession | null {
  * missing account returns null and a concurrently changed account is returned
  * unchanged instead of being overwritten.
  */
-export function storeSession(session: StoredSession, expected?: StoredSession): StoredSession | null {
-  const store = readAccountStore();
-  if (expected) {
-    const expectedId = accountIdOf(expected);
-    const key = findAccountKey(store, expectedId);
-    if (!key) {
-      return (
-        Object.values(store.accounts).find((candidate) => isSameAccount(candidate, expected)) ??
-        null
-      );
+export async function storeSession(
+  session: StoredSession,
+  expected?: StoredSession,
+): Promise<StoredSession | null> {
+  return withAccountStoreLock(() => {
+    const store = readAccountStore();
+    if (expected) {
+      const expectedId = accountIdOf(expected);
+      const key = findAccountKey(store, expectedId);
+      if (!key) {
+        return (
+          Object.values(store.accounts).find((candidate) => isSameAccount(candidate, expected)) ??
+          null
+        );
+      }
+      const latest = store.accounts[key];
+      if (!sessionsEqual(expected, latest)) {
+        return latest;
+      }
     }
-    const latest = store.accounts[key];
-    if (!sessionsEqual(expected, latest)) {
-      return latest;
-    }
-  }
-  const id = accountIdOf(session);
-  const existing = store.accounts[id];
-  // The account id prefers the user id, so a refresh can land the same login
-  // under a different key. Follow it, otherwise the active account keeps
-  // pointing at the stale entry and the dashboard stops finding its token.
-  const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
-  const needsMigration = Boolean(
-    activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, session),
-  );
-  // The dashboard's own success path writes the fresh user back. Broadcasting
-  // that write makes the window reload the very request that produced it,
-  // forever, and the site answers the loop with 429s. Nothing changed here,
-  // so skip the store, the event, and the reload it causes.
-  if (existing && sessionsEqual(existing, session) && !needsMigration) {
-    return existing;
-  }
-  store.accounts[id] = session;
-  const activeId = store.activeAccountId;
-  if (activeId && activeId !== id) {
-    const active = store.accounts[activeId];
-    if (active && isSameAccount(active, session)) {
-      delete store.accounts[activeId];
-      store.activeAccountId = id;
-    }
-  }
-  writeAccountStore(store);
-  return session;
-}
-
-export function saveSession(session: StoredSession | null): void {
-  const store = readAccountStore();
-  if (session) {
     const id = accountIdOf(session);
-    store.accounts[id] = session;
-    store.activeAccountId = id;
-  } else {
-    if (store.activeAccountId) {
-      delete store.accounts[store.activeAccountId];
+    const existing = store.accounts[id];
+    // The account id prefers the user id, so a refresh can land the same login
+    // under a different key. Follow it, otherwise the active account keeps
+    // pointing at the stale entry and the dashboard stops finding its token.
+    const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
+    const needsMigration = Boolean(
+      activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, session),
+    );
+    // The dashboard's own success path writes the fresh user back. Broadcasting
+    // that write makes the window reload the very request that produced it,
+    // forever, and the site answers the loop with 429s. Nothing changed here,
+    // so skip the store, the event, and the reload it causes.
+    if (existing && sessionsEqual(existing, session) && !needsMigration) {
+      return existing;
     }
-    const remaining = Object.keys(store.accounts);
-    store.activeAccountId = remaining[0] ?? null;
-  }
-  writeAccountStore(store);
-}
-
-export function setActiveAccount(accountId: string): StoredSession | null {
-  const store = readAccountStore();
-  const key = findAccountKey(store, accountId);
-  if (!key) {
-    return null;
-  }
-  if (store.activeAccountId !== key) {
-    store.activeAccountId = key;
+    store.accounts[id] = session;
+    const activeId = store.activeAccountId;
+    if (activeId && activeId !== id) {
+      const active = store.accounts[activeId];
+      if (active && isSameAccount(active, session)) {
+        delete store.accounts[activeId];
+        store.activeAccountId = id;
+      }
+    }
     writeAccountStore(store);
-  }
-  return store.accounts[key];
+    return session;
+  });
 }
 
-export function removeAccount(accountId: string, expected?: StoredSession): void {
-  const store = readAccountStore();
-  const key = findAccountKey(store, accountId);
-  if (!key) {
-    return;
-  }
-  if (expected && !sessionsEqual(expected, store.accounts[key])) {
-    return;
-  }
-  delete store.accounts[key];
-  if (store.activeAccountId === key) {
-    const remaining = Object.keys(store.accounts);
-    store.activeAccountId = remaining[0] ?? null;
-  }
-  writeAccountStore(store);
+export async function saveSession(session: StoredSession | null): Promise<void> {
+  return withAccountStoreLock(() => {
+    const store = readAccountStore();
+    if (session) {
+      const id = accountIdOf(session);
+      store.accounts[id] = session;
+      store.activeAccountId = id;
+    } else {
+      if (store.activeAccountId) {
+        delete store.accounts[store.activeAccountId];
+      }
+      const remaining = Object.keys(store.accounts);
+      store.activeAccountId = remaining[0] ?? null;
+    }
+    writeAccountStore(store);
+  });
+}
+
+export async function setActiveAccount(accountId: string): Promise<StoredSession | null> {
+  return withAccountStoreLock(() => {
+    const store = readAccountStore();
+    const key = findAccountKey(store, accountId);
+    if (!key) {
+      return null;
+    }
+    if (store.activeAccountId !== key) {
+      store.activeAccountId = key;
+      writeAccountStore(store);
+    }
+    return store.accounts[key];
+  });
+}
+
+export async function removeAccount(accountId: string, expected?: StoredSession): Promise<void> {
+  return withAccountStoreLock(() => {
+    const store = readAccountStore();
+    const key = findAccountKey(store, accountId);
+    if (!key) {
+      return;
+    }
+    if (expected && !sessionsEqual(expected, store.accounts[key])) {
+      return;
+    }
+    delete store.accounts[key];
+    if (store.activeAccountId === key) {
+      const remaining = Object.keys(store.accounts);
+      store.activeAccountId = remaining[0] ?? null;
+    }
+    writeAccountStore(store);
+  });
 }
 
 export function formatQuota(quota: number, status: NewApiStatus | null): string {
@@ -656,12 +700,12 @@ export class NewApiClient {
   }
 
   /** Forgets the account a dead session belonged to, never an unrelated one. */
-  private dropSession(session: StoredSession | null): void {
+  private async dropSession(session: StoredSession | null): Promise<void> {
     const accountId = session ? accountIdOf(session) : this.accountId;
     if (!accountId) {
       return;
     }
-    removeAccount(accountId, session ?? undefined);
+    await removeAccount(accountId, session ?? undefined);
   }
 
   private endpoint(path: string) {
@@ -799,7 +843,7 @@ export class NewApiClient {
           throw refreshError;
         }
         if (refreshError instanceof SessionExpiredError) {
-          this.dropSession(current ?? session);
+          await this.dropSession(current ?? session);
         }
         throw refreshError;
       }
@@ -825,7 +869,7 @@ export class NewApiClient {
           throw refreshError;
         }
         if (refreshError instanceof SessionExpiredError) {
-          this.dropSession(current ?? session);
+          await this.dropSession(current ?? session);
         }
         throw refreshError;
       }
@@ -840,7 +884,7 @@ export class NewApiClient {
         }
       }
       if (!refreshed?.access_token || isAuthFailure(response)) {
-        this.dropSession(current ?? session);
+        await this.dropSession(current ?? session);
         throw new SessionExpiredError();
       }
     }
@@ -940,7 +984,7 @@ export class NewApiClient {
     }
 
     const refreshToken = getRefreshCookie(login.headers);
-    saveSession({
+    await saveSession({
       baseUrl: this.baseUrl,
       access_token: data.access_token,
       access_expires_at: data.access_expires_at,
@@ -971,7 +1015,7 @@ export class NewApiClient {
       throw new Error('Login verification response is missing an access token, please try again later');
     }
     const refreshToken = getRefreshCookie(response.headers);
-    saveSession({
+    await saveSession({
       baseUrl: this.baseUrl,
       access_token: data.access_token,
       access_expires_at: data.access_expires_at,
@@ -1057,7 +1101,7 @@ export class NewApiClient {
       session_id: data.session?.sid ?? session.session_id,
       user: data.user ?? session.user,
     };
-    const stored = storeSession(next, session);
+    const stored = await storeSession(next, session);
     if (!stored) {
       throw new SessionExpiredError('The account was removed while refreshing');
     }
@@ -1088,9 +1132,9 @@ export class NewApiClient {
       }
     }
     if (this.accountId) {
-      removeAccount(this.accountId);
+      await removeAccount(this.accountId);
     } else {
-      saveSession(null);
+      await saveSession(null);
     }
   }
 

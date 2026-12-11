@@ -289,13 +289,13 @@ function MainApp() {
       setDataSavedAt(null);
       rateLimitBackoffRef.current = 12_000;
       await loadExtras(activeClient);
-      // Merge into whatever is stored now: a refresh triggered by one of the
-      // requests above may have rotated the tokens, and this snapshot is stale.
+      // Merge into the stored session only if it has not changed since the
+      // read: a refresh or another window may have rotated tokens or re-logged in.
       const stored = loadSessionById(activeAccountId);
       if (stored) {
         const merged = { ...stored, user: nextUser };
         if (!sessionsEqual(stored, merged)) {
-          storeSession(merged);
+          await storeSession(merged, stored);
         }
       }
       // 记号推进后，下面的 effect 会把这个账号的新快照写进磁盘缓存。
@@ -438,22 +438,26 @@ function MainApp() {
     setError('');
   }
 
-  function handleSwitchAccount(accountId: string) {
-    setActiveAccount(accountId);
-    resetDashboardData();
-    const next = loadSession();
-    sessionRef.current = next;
-    setSession(next);
-    setAccounts(listAccounts());
+  async function handleSwitchAccount(accountId: string) {
+    try {
+      await setActiveAccount(accountId);
+      resetDashboardData();
+      const next = loadSession();
+      sessionRef.current = next;
+      setSession(next);
+      setAccounts(listAccounts());
+    } catch (switchError) {
+      setError(switchError instanceof Error ? switchError.message : String(switchError));
+    }
   }
 
-  function handleRemoveAccount(accountId: string) {
-    void (async () => {
+  async function handleRemoveAccount(accountId: string) {
+    try {
       const target = listAccounts().find((item) => accountIdOf(item) === accountId);
       if (target) {
         await new NewApiClient(target.baseUrl, accountId).logout();
       } else {
-        removeAccount(accountId);
+        await removeAccount(accountId);
       }
       clearCachePrefix(accountId);
       resetDashboardData();
@@ -461,7 +465,9 @@ function MainApp() {
       sessionRef.current = next;
       setSession(next);
       setAccounts(listAccounts());
-    })();
+    } catch (removeError) {
+      setError(removeError instanceof Error ? removeError.message : String(removeError));
+    }
   }
 
   async function handleOpenFloatingWindow() {

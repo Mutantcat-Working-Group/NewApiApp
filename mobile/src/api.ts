@@ -51,6 +51,39 @@ const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const ACCOUNTS_KEY = 'newapi.accounts.v2';
 const PAGE_SIZE = 100;
 const MAX_TOKEN_PAGES = 20;
+const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+
+/** Fetch with a deadline that can also be cancelled by the caller. */
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) {
+    abort();
+  } else {
+    signal?.addEventListener('abort', abort, { once: true });
+  }
+  const timeoutId = setTimeout(abort, timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === 'object' &&
+      'name' in error &&
+      (error as { name?: unknown }).name === 'AbortError',
+  );
+}
 
 /** 站点在密码步骤后要求 2FA 验证码时抛出，登录页据此切换到验证码步骤。 */
 export class LoginVerificationRequiredError extends Error {
@@ -640,11 +673,24 @@ export function formatQuota(quota: number, status: NewApiStatus | null): string 
 export class NewApiClient {
   /** When the token was last refreshed ahead of time, to keep a skewed clock in check. */
   private lastProactiveRefreshAt = 0;
+  private readonly abortController = new AbortController();
 
   constructor(
     private readonly baseUrlInput: string,
     private readonly accountId?: string,
-  ) {}
+    signal?: AbortSignal,
+  ) {
+    const abort = () => this.abortController.abort();
+    if (signal?.aborted) {
+      abort();
+    } else {
+      signal?.addEventListener('abort', abort, { once: true });
+    }
+  }
+
+  cancelPendingRequests(): void {
+    this.abortController.abort();
+  }
 
   private get baseUrl() {
     return normalizeBaseUrl(this.baseUrlInput);
@@ -703,12 +749,20 @@ export class NewApiClient {
       };
       let response: Response;
       try {
-        response = await fetch(this.endpoint(path), {
-          method: init.method ?? 'GET',
-          headers,
-          body: init.body,
-        });
-      } catch {
+        response = await fetchWithTimeout(
+          this.endpoint(path),
+          {
+            method: init.method ?? 'GET',
+            headers,
+            body: init.body,
+          },
+          DEFAULT_REQUEST_TIMEOUT_MS,
+          this.abortController.signal,
+        );
+      } catch (error) {
+        if (isAbortError(error) || this.abortController.signal.aborted) {
+          throw error;
+        }
         // 明文 HTTP 被系统策略拦掉、DNS 解析失败、证书不受信都会落到这里，
         // 原生 fetch 只会抛出 “Network request failed”，对用户毫无指向性。
         throw new Error(`无法连接 ${hostOf(this.baseUrl)}，请检查地址是否可达${cleartextHint(this.baseUrl)}`);
@@ -970,7 +1024,8 @@ export class NewApiClient {
       if (
         error instanceof RateLimitError ||
         error instanceof SessionExpiredError ||
-        error instanceof SessionNetworkError
+        error instanceof SessionNetworkError ||
+        isAbortError(error)
       ) {
         throw error;
       }

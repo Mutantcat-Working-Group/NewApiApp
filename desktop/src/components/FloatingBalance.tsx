@@ -26,6 +26,15 @@ import type { RateLimitStatus } from '../rate-limit';
 
 const REFRESH_INTERVAL_MS = 30000;
 
+function isAbortError(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === 'object' &&
+      'name' in error &&
+      (error as { name?: unknown }).name === 'AbortError',
+  );
+}
+
 /** 浮动窗只需要余额和站点信息，缓存也只存这两个。 */
 type BalanceSnapshot = {
   status: NewApiStatus | null;
@@ -47,8 +56,21 @@ export default function FloatingBalance() {
   const refreshQueuedRef = useRef(false);
   /** 已经有实时数据时不再用缓存铺底，否则每轮轮询会闪一下旧值。 */
   const hasDataRef = useRef(false);
+  const sessionRef = useRef<StoredSession | null>(session);
+  const requestTicketRef = useRef(0);
+  const requestAbortRef = useRef<AbortController | null>(null);
+
+  const invalidatePendingRequests = useCallback(() => {
+    requestTicketRef.current += 1;
+    requestAbortRef.current?.abort();
+    requestAbortRef.current = null;
+    refreshingRef.current = false;
+    refreshQueuedRef.current = false;
+  }, []);
 
   useEffect(() => subscribeRateLimit(setRateLimit), []);
+
+  useEffect(() => () => invalidatePendingRequests(), [invalidatePendingRequests]);
 
   useEffect(() => {
     let disposed = false;
@@ -57,8 +79,18 @@ export default function FloatingBalance() {
       if (disposed) {
         return;
       }
+      const previous = sessionRef.current;
       const next = loadSession();
       const nextAccounts = listAccounts();
+      const sameAccount = Boolean(previous && next && isSameAccount(previous, next));
+      if (!sameAccount) {
+        invalidatePendingRequests();
+        hasDataRef.current = false;
+        setStatus(null);
+        setDataSavedAt(null);
+        setError('');
+      }
+      sessionRef.current = next;
       setAccounts((prev) =>
         prev.length === nextAccounts.length &&
         prev.every((item, i) => sessionsEqual(item, nextAccounts[i] ?? item))
@@ -79,7 +111,11 @@ export default function FloatingBalance() {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [invalidatePendingRequests]);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
 
   const load = useCallback(async () => {
     if (!session) {
@@ -89,6 +125,10 @@ export default function FloatingBalance() {
       refreshQueuedRef.current = true;
       return;
     }
+    invalidatePendingRequests();
+    const ticket = requestTicketRef.current;
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
     refreshingRef.current = true;
     setLoading(true);
     setError('');
@@ -102,8 +142,11 @@ export default function FloatingBalance() {
       }
     }
     try {
-      const client = new NewApiClient(session.baseUrl, accountIdOf(session));
+      const client = new NewApiClient(session.baseUrl, accountIdOf(session), controller.signal);
       const [nextStatus, nextUser] = await Promise.all([client.getStatus(), client.getSelf()]);
+      if (ticket !== requestTicketRef.current) {
+        return;
+      }
       setStatus(nextStatus);
       setUser(nextUser);
       setDataSavedAt(null);
@@ -113,6 +156,9 @@ export default function FloatingBalance() {
         user: nextUser,
       });
     } catch (loadError) {
+      if (ticket !== requestTicketRef.current || isAbortError(loadError)) {
+        return;
+      }
       if (loadError instanceof RateLimitError) {
         // 浮动窗很小，限流时只留一行提示，数字继续显示上一次的结果
         const seconds = loadError.retryAfterMs ? Math.ceil(loadError.retryAfterMs / 1000) : null;
@@ -121,17 +167,20 @@ export default function FloatingBalance() {
       }
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     } finally {
-      refreshingRef.current = false;
-      const stillLoggedIn = Boolean(loadSession());
-      if (refreshQueuedRef.current && stillLoggedIn) {
-        refreshQueuedRef.current = false;
-        void load();
-      } else {
-        refreshQueuedRef.current = false;
-        setLoading(false);
+      if (ticket === requestTicketRef.current) {
+        requestAbortRef.current = null;
+        refreshingRef.current = false;
+        const stillLoggedIn = Boolean(loadSession());
+        if (refreshQueuedRef.current && stillLoggedIn) {
+          refreshQueuedRef.current = false;
+          void load();
+        } else {
+          refreshQueuedRef.current = false;
+          setLoading(false);
+        }
       }
     }
-  }, [session]);
+  }, [session, invalidatePendingRequests]);
 
   useEffect(() => {
     void load();
@@ -185,15 +234,24 @@ export default function FloatingBalance() {
   });
 
   async function handleAccountSwitch(accountId: string) {
+    invalidatePendingRequests();
+    const ticket = requestTicketRef.current;
     try {
       await setActiveAccount(accountId);
+      if (ticket !== requestTicketRef.current) {
+        return;
+      }
       hasDataRef.current = false;
+      const next = loadSession();
+      sessionRef.current = next;
       setAccounts(listAccounts());
-      setSession(loadSession());
-      setUser(loadSession()?.user ?? null);
+      setSession(next);
+      setUser(next?.user ?? null);
       setDataSavedAt(null);
     } catch (switchError) {
-      setError(switchError instanceof Error ? switchError.message : String(switchError));
+      if (ticket === requestTicketRef.current && !isAbortError(switchError)) {
+        setError(switchError instanceof Error ? switchError.message : String(switchError));
+      }
     }
   }
 

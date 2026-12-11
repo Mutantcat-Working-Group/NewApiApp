@@ -64,6 +64,25 @@ const PAGE_SIZE = 100;
 const MAX_TOKEN_PAGES = 20;
 const REQUEST_TIMEOUT_MS = 20_000;
 
+function isAbortError(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === 'object' &&
+      'name' in error &&
+      (error as { name?: unknown }).name === 'AbortError',
+  );
+}
+
+function abortErrorFrom(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error && reason.name === 'AbortError') {
+    return reason;
+  }
+  const error = new Error('请求已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
 /** Thrown when the site asks for a 2FA code after the password step. */
 export class LoginVerificationRequiredError extends Error {
   readonly challenge: LoginChallenge;
@@ -742,11 +761,24 @@ export function formatQuota(quota: number, status: NewApiStatus | null): string 
 export class NewApiClient {
   /** When the token was last refreshed ahead of time, to keep a skewed clock in check. */
   private lastProactiveRefreshAt = 0;
+  private readonly abortController = new AbortController();
 
   constructor(
     private readonly baseUrlInput: string,
     private readonly accountId?: string,
-  ) {}
+    signal?: AbortSignal,
+  ) {
+    const abort = () => this.abortController.abort();
+    if (signal?.aborted) {
+      abort();
+    } else {
+      signal?.addEventListener('abort', abort, { once: true });
+    }
+  }
+
+  cancelPendingRequests(): void {
+    this.abortController.abort();
+  }
 
   private get baseUrl() {
     return normalizeBaseUrl(this.baseUrlInput);
@@ -830,8 +862,17 @@ export class NewApiClient {
     // a half-open state; abort it so the watchdog can refresh instead of
     // waiting forever on a stale promise.
     const controller = new AbortController();
+    const abortFromClient = () => controller.abort();
+    if (this.abortController.signal.aborted) {
+      abortFromClient();
+    } else {
+      this.abortController.signal.addEventListener('abort', abortFromClient, { once: true });
+    }
     const timeoutId = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
+      if (this.abortController.signal.aborted) {
+        throw abortErrorFrom(this.abortController.signal);
+      }
       let response: Response;
       try {
         response = await tauriFetch(this.endpoint(path), {
@@ -841,6 +882,9 @@ export class NewApiClient {
           signal: controller.signal,
         });
       } catch (fetchError) {
+        if (this.abortController.signal.aborted) {
+          throw abortErrorFrom(this.abortController.signal);
+        }
         if (controller.signal.aborted) {
           throw new Error('请求超时，请检查网络');
         }
@@ -852,6 +896,9 @@ export class NewApiClient {
       try {
         data = (await response.json()) as ApiEnvelope<unknown>;
       } catch {
+        if (this.abortController.signal.aborted) {
+          throw abortErrorFrom(this.abortController.signal);
+        }
         if (controller.signal.aborted) {
           throw new Error('请求超时，请检查网络');
         }
@@ -865,6 +912,7 @@ export class NewApiClient {
       };
     } finally {
       window.clearTimeout(timeoutId);
+      this.abortController.signal.removeEventListener('abort', abortFromClient);
     }
   }
 
@@ -1118,7 +1166,8 @@ export class NewApiClient {
       if (
         error instanceof RateLimitError ||
         error instanceof SessionExpiredError ||
-        error instanceof SessionNetworkError
+        error instanceof SessionNetworkError ||
+        isAbortError(error)
       ) {
         throw error;
       }

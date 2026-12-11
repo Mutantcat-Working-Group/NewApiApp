@@ -61,6 +61,15 @@ type DashboardSnapshot = {
 
 const SNAPSHOT_NAME = 'dashboard';
 
+function isAbortError(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === 'object' &&
+      'name' in error &&
+      (error as { name?: unknown }).name === 'AbortError',
+  );
+}
+
 function readSnapshot(accountId: string): { savedAt: number; data: DashboardSnapshot } | null {
   return readCache<DashboardSnapshot>(cacheKey(accountId, SNAPSHOT_NAME));
 }
@@ -130,8 +139,24 @@ function MainApp() {
   const [persistTick, setPersistTick] = useState(0);
   /** 跨窗口切换时对比用：监听回调里拿不到最新的 session state。 */
   const sessionRef = useRef<StoredSession | null>(loadSession());
+  const requestTicketRef = useRef(0);
+  const requestAbortRef = useRef<AbortController | null>(null);
+
+  const invalidatePendingRequests = useCallback(() => {
+    requestTicketRef.current += 1;
+    requestAbortRef.current?.abort();
+    requestAbortRef.current = null;
+    refreshingRef.current = false;
+    refreshQueuedRef.current = false;
+    if (rateLimitRetryRef.current !== null) {
+      window.clearTimeout(rateLimitRetryRef.current);
+      rateLimitRetryRef.current = null;
+    }
+  }, []);
 
   useEffect(() => subscribeRateLimit(setRateLimit), []);
+
+  useEffect(() => () => invalidatePendingRequests(), [invalidatePendingRequests]);
 
   /** 把缓存里的快照铺回界面。限流时界面显示的就是这份数据，并带降级提示。 */
   const applySnapshot = useCallback((snapshot: DashboardSnapshot) => {
@@ -175,8 +200,10 @@ function MainApp() {
       if (previous && next && isSameAccount(previous, next)) {
         return;
       }
-      // 另一个窗口换了账号或退出了：旧账号的数据（以及它的缓存降级提示）
-      // 不能留在界面上。
+      // 另一个窗口换了账号或退出了：立即使旧请求失效，避免等待存储变更期间
+      // 旧账号的响应又写回界面。
+      invalidatePendingRequests();
+      // 旧账号的数据（以及它的缓存降级提示）不能留在界面上。
       if (previous && !(next && isSameAccount(previous, next))) {
         resetDashboardData();
       }
@@ -192,7 +219,7 @@ function MainApp() {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [invalidatePendingRequests]);
 
   function resetDashboardData() {
     hasDataRef.current = false;
@@ -215,37 +242,64 @@ function MainApp() {
     setError('');
   }
 
-  const loadExtras = useCallback(async (client: NewApiClient) => {
+  const loadExtras = useCallback(async (client: NewApiClient, ticket: number) => {
+    const isCurrent = () => ticket === requestTicketRef.current;
     const ignore = (err: unknown) => {
-      if (err instanceof SessionExpiredError) {
+      if (
+        err instanceof SessionExpiredError ||
+        err instanceof RateLimitError ||
+        isAbortError(err)
+      ) {
         throw err;
       }
       // 附加数据按站点能力可选加载，单项失败不阻塞看板
     };
+    const setIfCurrent = <T,>(setter: (value: T) => void, value: T) => {
+      if (isCurrent()) {
+        setter(value);
+      }
+    };
 
+    if (!isCurrent()) {
+      return;
+    }
     setLoadingExtras(true);
     try {
       await Promise.all([
-        client.getNotice().then(setNotice).catch(ignore),
-        client.getGroups().then(setGroups).catch(ignore),
-        client.getUserModels().then(setModels).catch(ignore),
+        client.getNotice().then((value) => setIfCurrent(setNotice, value)).catch(ignore),
+        client.getGroups().then((value) => setIfCurrent(setGroups, value)).catch(ignore),
+        client.getUserModels().then((value) => setIfCurrent(setModels, value)).catch(ignore),
         client
           .getQuotaDates(
             Math.floor(Date.now() / 1000) - 30 * 24 * 60 * 60,
             Math.floor(Date.now() / 1000),
           )
-          .then(setQuotaDates)
+          .then((value) => setIfCurrent(setQuotaDates, value))
           .catch(ignore),
-        client.getUsageLogs(1, 30).then((result) => setUsageLogs(result.items ?? [])).catch(ignore),
-        client.getTopUpInfo().then(setTopUpInfo).catch(ignore),
-        client.getTopUpHistory(1, 20).then((result) => setTopUps(result.items ?? [])).catch(ignore),
-        client.getCheckinStatus().then(setCheckin).catch(ignore),
-        client.getSubscriptionPlans().then(setSubscriptionPlans).catch(ignore),
-        client.getSubscriptionSelf().then(setSubscriptionSelf).catch(ignore),
-        client.getAffCode().then(setAffCode).catch(ignore),
+        client
+          .getUsageLogs(1, 30)
+          .then((result) => setIfCurrent(setUsageLogs, result.items ?? []))
+          .catch(ignore),
+        client.getTopUpInfo().then((value) => setIfCurrent(setTopUpInfo, value)).catch(ignore),
+        client
+          .getTopUpHistory(1, 20)
+          .then((result) => setIfCurrent(setTopUps, result.items ?? []))
+          .catch(ignore),
+        client.getCheckinStatus().then((value) => setIfCurrent(setCheckin, value)).catch(ignore),
+        client
+          .getSubscriptionPlans()
+          .then((value) => setIfCurrent(setSubscriptionPlans, value))
+          .catch(ignore),
+        client
+          .getSubscriptionSelf()
+          .then((value) => setIfCurrent(setSubscriptionSelf, value))
+          .catch(ignore),
+        client.getAffCode().then((value) => setIfCurrent(setAffCode, value)).catch(ignore),
       ]);
     } finally {
-      setLoadingExtras(false);
+      if (isCurrent()) {
+        setLoadingExtras(false);
+      }
     }
   }, []);
 
@@ -257,13 +311,14 @@ function MainApp() {
       refreshQueuedRef.current = true;
       return;
     }
+    invalidatePendingRequests();
+    const ticket = requestTicketRef.current;
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
     refreshingRef.current = true;
     setLoading(true);
+    setLoadingExtras(false);
     setError('');
-    if (rateLimitRetryRef.current !== null) {
-      window.clearTimeout(rateLimitRetryRef.current);
-      rateLimitRetryRef.current = null;
-    }
     const activeAccountId = accountIdOf(session);
     // 冷启动先铺缓存：还没有任何数据时，站点限流不该让界面空着。
     if (!hasDataRef.current) {
@@ -274,13 +329,16 @@ function MainApp() {
       }
     }
     try {
-      const activeClient = new NewApiClient(session.baseUrl, activeAccountId);
+      const activeClient = new NewApiClient(session.baseUrl, activeAccountId, controller.signal);
       const [nextStatus, nextUser, nextTokens, nextStat] = await Promise.all([
         activeClient.getStatus(),
         activeClient.getSelf(),
         activeClient.getTokens(),
         activeClient.getSelfLogStat(),
       ]);
+      if (ticket !== requestTicketRef.current) {
+        return;
+      }
       setStatus(nextStatus);
       setUser(nextUser);
       setTokens(nextTokens);
@@ -288,7 +346,10 @@ function MainApp() {
       hasDataRef.current = true;
       setDataSavedAt(null);
       rateLimitBackoffRef.current = 12_000;
-      await loadExtras(activeClient);
+      await loadExtras(activeClient, ticket);
+      if (ticket !== requestTicketRef.current) {
+        return;
+      }
       // Merge into the stored session only if it has not changed since the
       // read: a refresh or another window may have rotated tokens or re-logged in.
       const stored = loadSessionById(activeAccountId);
@@ -298,9 +359,15 @@ function MainApp() {
           await storeSession(merged, stored);
         }
       }
+      if (ticket !== requestTicketRef.current) {
+        return;
+      }
       // 记号推进后，下面的 effect 会把这个账号的新快照写进磁盘缓存。
       setPersistTick((t) => t + 1);
     } catch (loadError) {
+      if (ticket !== requestTicketRef.current || isAbortError(loadError)) {
+        return;
+      }
       if (loadError instanceof SessionExpiredError) {
         resetDashboardData();
         setSession(loadSession());
@@ -319,17 +386,20 @@ function MainApp() {
       }
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     } finally {
-      refreshingRef.current = false;
-      const stillLoggedIn = Boolean(loadSession());
-      if (refreshQueuedRef.current && stillLoggedIn) {
-        refreshQueuedRef.current = false;
-        void loadDashboard();
-      } else {
-        refreshQueuedRef.current = false;
-        setLoading(false);
+      if (ticket === requestTicketRef.current) {
+        requestAbortRef.current = null;
+        refreshingRef.current = false;
+        const stillLoggedIn = Boolean(loadSession());
+        if (refreshQueuedRef.current && stillLoggedIn) {
+          refreshQueuedRef.current = false;
+          void loadDashboard();
+        } else {
+          refreshQueuedRef.current = false;
+          setLoading(false);
+        }
       }
     }
-  }, [session]);
+  }, [session, invalidatePendingRequests]);
 
   // 每次成功刷新后把看板快照落盘；下次冷启动或限流时用它顶着。
   useEffect(() => {
@@ -421,6 +491,7 @@ function MainApp() {
   }, [session]);
 
   function handleLoggedIn() {
+    invalidatePendingRequests();
     setAddingAccount(false);
     const next = loadSession();
     sessionRef.current = next;
@@ -439,19 +510,28 @@ function MainApp() {
   }
 
   async function handleSwitchAccount(accountId: string) {
+    invalidatePendingRequests();
+    const ticket = requestTicketRef.current;
     try {
       await setActiveAccount(accountId);
+      if (ticket !== requestTicketRef.current) {
+        return;
+      }
       resetDashboardData();
       const next = loadSession();
       sessionRef.current = next;
       setSession(next);
       setAccounts(listAccounts());
     } catch (switchError) {
-      setError(switchError instanceof Error ? switchError.message : String(switchError));
+      if (ticket === requestTicketRef.current && !isAbortError(switchError)) {
+        setError(switchError instanceof Error ? switchError.message : String(switchError));
+      }
     }
   }
 
   async function handleRemoveAccount(accountId: string) {
+    invalidatePendingRequests();
+    const ticket = requestTicketRef.current;
     try {
       const target = listAccounts().find((item) => accountIdOf(item) === accountId);
       if (target) {
@@ -460,13 +540,18 @@ function MainApp() {
         await removeAccount(accountId);
       }
       clearCachePrefix(accountId);
+      if (ticket !== requestTicketRef.current) {
+        return;
+      }
       resetDashboardData();
       const next = loadSession();
       sessionRef.current = next;
       setSession(next);
       setAccounts(listAccounts());
     } catch (removeError) {
-      setError(removeError instanceof Error ? removeError.message : String(removeError));
+      if (ticket === requestTicketRef.current && !isAbortError(removeError)) {
+        setError(removeError instanceof Error ? removeError.message : String(removeError));
+      }
     }
   }
 

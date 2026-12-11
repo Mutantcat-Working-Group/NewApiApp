@@ -44,6 +44,15 @@ const SNAPSHOT_NAME = 'dashboard';
 /** 限流重试的最大间隔；服务端给的 Retry-After 通常比这个小。 */
 const MAX_RETRY_DELAY_MS = 120_000;
 
+function isAbortError(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === 'object' &&
+      'name' in error &&
+      (error as { name?: unknown }).name === 'AbortError',
+  );
+}
+
 function App() {
   return (
     <SafeAreaProvider>
@@ -70,6 +79,7 @@ function AppContent() {
   const [rateLimit, setRateLimit] = useState<RateLimitStatus | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshTokenRef = useRef(0);
+  const requestAbortRef = useRef<AbortController | null>(null);
   /** 看板上是否已经有数据；只在真的空着时才用缓存铺底，避免旧快照盖掉新数据。 */
   const hasDataRef = useRef(false);
 
@@ -98,6 +108,9 @@ function AppContent() {
       const activeAccountId = accountIdOf(activeSession);
       refreshTokenRef.current += 1;
       const ticket = refreshTokenRef.current;
+      requestAbortRef.current?.abort();
+      const controller = new AbortController();
+      requestAbortRef.current = controller;
       clearRetryTimer();
       setLoading(true);
       setError('');
@@ -115,8 +128,11 @@ function AppContent() {
           setDataSavedAt(cached.savedAt);
         }
       }
+      if (ticket !== refreshTokenRef.current) {
+        return;
+      }
       try {
-        const client = new NewApiClient(activeSession.baseUrl, activeAccountId);
+        const client = new NewApiClient(activeSession.baseUrl, activeAccountId, controller.signal);
         const now = Math.floor(Date.now() / 1000);
         const dayAgo = now - 24 * 60 * 60;
         const [nextStatus, nextUser, nextTokens, nextStat, nextQuotaDates] = await Promise.all([
@@ -163,7 +179,7 @@ function AppContent() {
           }
         }
       } catch (loadError) {
-        if (ticket !== refreshTokenRef.current) {
+        if (ticket !== refreshTokenRef.current || isAbortError(loadError)) {
           return;
         }
         if (loadError instanceof SessionExpiredError) {
@@ -171,6 +187,9 @@ function AppContent() {
             loadSession(),
             listAccounts(),
           ]);
+          if (ticket !== refreshTokenRef.current) {
+            return;
+          }
           setSession(nextSession);
           setAccounts(savedAccounts);
           resetDashboard();
@@ -193,6 +212,7 @@ function AppContent() {
         setError(loadError instanceof Error ? loadError.message : String(loadError));
       } finally {
         if (ticket === refreshTokenRef.current) {
+          requestAbortRef.current = null;
           setLoading(false);
         }
       }
@@ -232,7 +252,14 @@ function AppContent() {
     return () => subscription.remove();
   }, [session, loadDashboard]);
 
-  useEffect(() => clearRetryTimer, [clearRetryTimer]);
+  useEffect(() => {
+    return () => {
+      refreshTokenRef.current += 1;
+      requestAbortRef.current?.abort();
+      requestAbortRef.current = null;
+      clearRetryTimer();
+    };
+  }, [clearRetryTimer]);
 
   const handleRefresh = useCallback(() => {
     if (!session || loading) {
@@ -242,6 +269,10 @@ function AppContent() {
   }, [session, loading, loadDashboard]);
 
   const handleLogout = useCallback(() => {
+    refreshTokenRef.current += 1;
+    requestAbortRef.current?.abort();
+    requestAbortRef.current = null;
+    clearRetryTimer();
     void (async () => {
       const activeId = session ? accountIdOf(session) : null;
       if (session) {
@@ -250,8 +281,6 @@ function AppContent() {
       if (activeId) {
         await clearCachePrefix(activeId);
       }
-      refreshTokenRef.current += 1;
-      clearRetryTimer();
       const [nextSession, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
       setSession(nextSession);
       setAccounts(savedAccounts);

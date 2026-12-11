@@ -101,18 +101,13 @@ function normalizeBaseUrl(baseUrl: string): string {
 }
 
 export function accountIdOf(session: StoredSession): string {
-  return `${normalizeBaseUrl(session.baseUrl)}|${session.user?.username ?? ''}`;
+  const site = normalizeBaseUrl(session.baseUrl);
+  const identity = session.user?.id ?? session.user?.username ?? '';
+  return `${site}|${identity}`;
 }
 
-/** Two sessions are the same login when the user id, or the site plus username, matches. */
 export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
-  if (a.user?.id && b.user?.id) {
-    return a.user.id === b.user.id;
-  }
-  return (
-    normalizeBaseUrl(a.baseUrl) === normalizeBaseUrl(b.baseUrl) &&
-    (a.user?.username ?? '') === (b.user?.username ?? '')
-  );
+  return accountIdOf(a) === accountIdOf(b);
 }
 
 /**
@@ -285,13 +280,32 @@ function emptyAccountStore(): AccountStore {
   return { version: 2, activeAccountId: null, accounts: {} };
 }
 
+function migrateAccountKeys(store: AccountStore): { store: AccountStore; changed: boolean } {
+  const oldAccounts = store.accounts;
+  const accounts: AccountStore['accounts'] = {};
+  for (const session of Object.values(oldAccounts)) {
+    accounts[accountIdOf(session)] = session;
+  }
+  const oldActive = store.activeAccountId ? oldAccounts[store.activeAccountId] : undefined;
+  const activeAccountId = oldActive ? accountIdOf(oldActive) : null;
+  const changed =
+    Object.keys(oldAccounts).length !== Object.keys(accounts).length ||
+    Object.keys(oldAccounts).some((key) => !accounts[key]) ||
+    store.activeAccountId !== activeAccountId;
+  return { store: { ...store, accounts, activeAccountId }, changed };
+}
+
 function readAccountStore(): AccountStore {
   const raw = localStorage.getItem(ACCOUNTS_KEY);
   if (raw) {
     try {
       const parsed = JSON.parse(raw) as AccountStore;
       if (parsed?.version === 2 && parsed.accounts && typeof parsed.accounts === 'object') {
-        return parsed;
+        const migration = migrateAccountKeys(parsed);
+        if (migration.changed) {
+          localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
+        }
+        return migration.store;
       }
     } catch {
       // Fall through to the legacy session below.
@@ -340,7 +354,7 @@ export function storeSession(session: StoredSession): void {
   const store = readAccountStore();
   const id = accountIdOf(session);
   const existing = store.accounts[id];
-  // The account id hashes the username, so a refresh can land the same login
+  // The account id prefers the user id, so a refresh can land the same login
   // under a different key. Follow it, otherwise the active account keeps
   // pointing at the stale entry and the dashboard stops finding its token.
   const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;

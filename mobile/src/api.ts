@@ -154,18 +154,13 @@ function normalizeBaseUrl(baseUrl: string): string {
 }
 
 export function accountIdOf(session: StoredSession): string {
-  return `${normalizeBaseUrl(session.baseUrl)}|${session.user?.username ?? ''}`;
+  const site = normalizeBaseUrl(session.baseUrl);
+  const identity = session.user?.id ?? session.user?.username ?? '';
+  return `${site}|${identity}`;
 }
 
-/** Two sessions are the same login when the user id, or the site plus username, matches. */
-function isSameAccount(a: StoredSession, b: StoredSession): boolean {
-  if (a.user?.id && b.user?.id) {
-    return a.user.id === b.user.id;
-  }
-  return (
-    normalizeBaseUrl(a.baseUrl) === normalizeBaseUrl(b.baseUrl) &&
-    (a.user?.username ?? '') === (b.user?.username ?? '')
-  );
+export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
+  return accountIdOf(a) === accountIdOf(b);
 }
 
 /** Field-level comparison, so a no-op refresh does not rewrite the store. */
@@ -237,13 +232,32 @@ function emptyAccountStore(): AccountStore {
   return { version: 2, activeAccountId: null, accounts: {} };
 }
 
+function migrateAccountKeys(store: AccountStore): { store: AccountStore; changed: boolean } {
+  const oldAccounts = store.accounts;
+  const accounts: AccountStore['accounts'] = {};
+  for (const session of Object.values(oldAccounts)) {
+    accounts[accountIdOf(session)] = session;
+  }
+  const oldActive = store.activeAccountId ? oldAccounts[store.activeAccountId] : undefined;
+  const activeAccountId = oldActive ? accountIdOf(oldActive) : null;
+  const changed =
+    Object.keys(oldAccounts).length !== Object.keys(accounts).length ||
+    Object.keys(oldAccounts).some((key) => !accounts[key]) ||
+    store.activeAccountId !== activeAccountId;
+  return { store: { ...store, accounts, activeAccountId }, changed };
+}
+
 async function readAccountStore(): Promise<AccountStore> {
   const raw = await AsyncStorage.getItem(ACCOUNTS_KEY);
   if (raw) {
     try {
       const parsed = JSON.parse(raw) as AccountStore;
       if (parsed?.version === 2 && parsed.accounts && typeof parsed.accounts === 'object') {
-        return parsed;
+        const migration = migrateAccountKeys(parsed);
+        if (migration.changed) {
+          await AsyncStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
+        }
+        return migration.store;
       }
     } catch {
       // 新格式损坏时回退到旧版会话迁移。
@@ -299,7 +313,7 @@ export async function storeSession(session: StoredSession): Promise<void> {
     return;
   }
   store.accounts[id] = session;
-  // 账号 id 里哈希了用户名，刷新可能把同一次登录写到新 key 上；跟着迁移，
+  // 账号 id 优先使用用户 id，刷新可能把同一次登录写到新 key 上；跟着迁移，
   // 否则活跃账号一直指向旧条目，看板就再也取不到它的令牌。
   const activeId = store.activeAccountId;
   if (activeId && activeId !== id) {

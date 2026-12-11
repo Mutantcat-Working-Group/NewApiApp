@@ -205,7 +205,7 @@ describe('account store migration', () => {
     expect(storage.setItem).not.toHaveBeenCalled();
   });
 
-  it('deduplicates equivalent entries and prefers the active legacy entry', () => {
+  it('deduplicates equivalent entries and prefers the active legacy entry inside the Web Lock', async () => {
     const active = makeSession();
     const duplicate = makeSession({ baseUrl: `${SITE}/` });
     seedAccountStore({
@@ -216,19 +216,98 @@ describe('account store migration', () => {
         [`${SITE}|alice-old`]: duplicate,
       },
     });
+    const locks = createMockLockManager();
+    vi.stubGlobal('navigator', { locks });
 
     const accounts = listAccounts();
 
     expect(accounts).toHaveLength(1);
     expect(accounts[0].baseUrl).toBe(SITE);
-    expect(readStoredAccountStore()).toEqual({
-      version: 2,
-      activeAccountId: CANONICAL_ID,
-      accounts: { [CANONICAL_ID]: active },
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(locks.request).toHaveBeenCalledWith('newapi-account-store', expect.any(Function));
+    await vi.waitFor(() => {
+      expect(readStoredAccountStore()).toEqual({
+        version: 2,
+        activeAccountId: CANONICAL_ID,
+        accounts: { [CANONICAL_ID]: active },
+      });
     });
   });
 
-  it('does not fall back to the legacy single-session path when migration persistence fails', () => {
+  it('persists a legacy single session through the account-store Web Lock', async () => {
+    const legacy = makeSession({ access_token: 'legacy-token' });
+    storage.values.set(LEGACY_SESSION_KEY, JSON.stringify(legacy));
+    const locks = createMockLockManager();
+    vi.stubGlobal('navigator', { locks });
+
+    expect(loadSession()).toEqual(legacy);
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(storage.removeItem).not.toHaveBeenCalled();
+
+    await vi.waitFor(() => {
+      expect(readStoredAccountStore()).toEqual({
+        version: 2,
+        activeAccountId: CANONICAL_ID,
+        accounts: { [CANONICAL_ID]: legacy },
+      });
+    });
+    expect(storage.values.has(LEGACY_SESSION_KEY)).toBe(false);
+  });
+
+  it('keeps legacy migration in memory without writing when Web Locks is unavailable', () => {
+    const legacy = makeSession({ access_token: 'legacy-token' });
+    storage.values.set(LEGACY_SESSION_KEY, JSON.stringify(legacy));
+    vi.stubGlobal('navigator', {});
+
+    expect(loadSession()).toEqual(legacy);
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(storage.removeItem).not.toHaveBeenCalled();
+    expect(storage.values.has(ACCOUNTS_KEY)).toBe(false);
+  });
+
+  it('does not overwrite newer state with a stale scheduled key migration', async () => {
+    const active = makeSession();
+    seedAccountStore({
+      version: 2,
+      activeAccountId: `${SITE}|alice`,
+      accounts: {
+        [`${SITE}|alice`]: active,
+        [`${SITE}|alice-old`]: makeSession({ baseUrl: `${SITE}/` }),
+      },
+    });
+    const locks = createMockLockManager();
+    vi.stubGlobal('navigator', { locks });
+
+    listAccounts();
+    const newer = makeSession({ access_token: 'newer-token' });
+    seedActiveSession(newer);
+
+    expect(locks.request).toHaveBeenCalledTimes(1);
+    await locks.request.mock.results[0].value;
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(loadSession()).toEqual(newer);
+    expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(newer);
+  });
+
+  it('does not overwrite newer state or remove legacy data with a stale scheduled session migration', async () => {
+    const legacy = makeSession({ access_token: 'legacy-token' });
+    storage.values.set(LEGACY_SESSION_KEY, JSON.stringify(legacy));
+    const locks = createMockLockManager();
+    vi.stubGlobal('navigator', { locks });
+
+    loadSession();
+    const newer = makeSession({ access_token: 'newer-token' });
+    seedActiveSession(newer);
+
+    expect(locks.request).toHaveBeenCalledTimes(1);
+    await locks.request.mock.results[0].value;
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(storage.removeItem).not.toHaveBeenCalled();
+    expect(loadSession()).toEqual(newer);
+    expect(storage.values.get(LEGACY_SESSION_KEY)).toBe(JSON.stringify(legacy));
+  });
+
+  it('does not fall back to the legacy single-session path when locked migration persistence fails', async () => {
     const stored = makeSession({ access_token: 'stored-token' });
     const other = makeSession({
       baseUrl: 'https://b.example',
@@ -251,6 +330,8 @@ describe('account store migration', () => {
 
     expect(listAccounts()).toEqual([stored, other]);
     expect(storage.getItem).not.toHaveBeenCalledWith(LEGACY_SESSION_KEY);
+    expect(readStoredAccountStore()).toEqual(original);
+    await vi.waitFor(() => expect(storage.setItem).toHaveBeenCalledTimes(1));
     expect(readStoredAccountStore()).toEqual(original);
   });
 });
@@ -436,6 +517,45 @@ describe('account store locking', () => {
 
       expect(storage.setItem).not.toHaveBeenCalled();
       expect(loadSession()).toEqual(session);
+    },
+  );
+});
+
+describe('logout coordination', () => {
+  beforeEach(() => {
+    vi.mocked(tauriFetch).mockReset();
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+  });
+
+  it.each(['explicit', 'implicit'] as const)(
+    'does not delete a concurrent re-login when %s account logout removal is deferred',
+    async (mode) => {
+      const session = makeSession({
+        access_token: 'old-token',
+        access_expires_at: Math.floor(Date.now() / 1000) + 3600,
+        refresh_token: 'old-refresh-token',
+        session_id: 'old-session',
+      });
+      const reloggedIn = makeSession({
+        access_token: 'relogin-token',
+        access_expires_at: Math.floor(Date.now() / 1000) + 7200,
+        refresh_token: 'relogin-refresh-token',
+        session_id: 'relogin-session',
+      });
+      seedActiveSession(session);
+      const response = deferred<Response>();
+      vi.mocked(tauriFetch).mockReturnValueOnce(response.promise);
+      const client =
+        mode === 'explicit' ? new NewApiClient(SITE, CANONICAL_ID) : new NewApiClient(SITE);
+
+      const pending = client.logout();
+      await vi.waitFor(() => expect(tauriFetch).toHaveBeenCalledTimes(1));
+      await saveSession(reloggedIn);
+      response.resolve(makeResponse(200, { success: true, data: {} }));
+      await pending;
+
+      expect(loadSession()).toEqual(reloggedIn);
+      expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(reloggedIn);
     },
   );
 });
@@ -852,6 +972,70 @@ describe('refresh coordination', () => {
     await expect(pending).resolves.toEqual(reloggedIn);
     expect(loadSession()).toEqual(reloggedIn);
     expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(reloggedIn);
+  });
+
+  it('persists refreshed credentials while preserving a profile-only update', async () => {
+    const session = makeSession({
+      access_token: 'expired-token',
+      access_expires_at: 1,
+      refresh_token: 'refresh-token',
+      session_id: 'session-id',
+    });
+    const updatedUser = makeUser({
+      display_name: 'Alice Updated',
+      quota: 123,
+      used_quota: 45,
+    });
+    const accessExpiresAt = Math.floor(Date.now() / 1000) + 3600;
+    seedActiveSession(session);
+    const locks = createMockLockManager();
+    vi.stubGlobal('navigator', { locks });
+    const blockerEntered = deferred<void>();
+    const releaseBlocker = deferred<void>();
+    const blocker = locks.request('newapi-account-store', async () => {
+      blockerEntered.resolve();
+      await releaseBlocker.promise;
+    });
+    await blockerEntered.promise;
+    const response = deferred<Response>();
+    vi.mocked(tauriFetch).mockReturnValueOnce(response.promise);
+
+    const pending = new NewApiClient(SITE, CANONICAL_ID).refresh(session);
+    await vi.waitFor(() => expect(tauriFetch).toHaveBeenCalledTimes(1));
+    response.resolve(
+      makeResponse(
+        200,
+        {
+          success: true,
+          data: {
+            access_token: 'new-token',
+            access_expires_at: accessExpiresAt,
+            user: makeUser({ display_name: 'Stale refresh profile' }),
+            session: { sid: 'new-session' },
+          },
+        },
+        { 'set-cookie': 'new_api_refresh=new-refresh-token' },
+      ),
+    );
+
+    try {
+      await vi.waitFor(() => expect(locks.request).toHaveBeenCalledTimes(2));
+      seedActiveSession({ ...session, user: updatedUser });
+    } finally {
+      releaseBlocker.resolve();
+      await blocker;
+    }
+
+    const stored = await pending;
+    expect(stored).toEqual({
+      ...session,
+      access_token: 'new-token',
+      access_expires_at: accessExpiresAt,
+      refresh_token: 'new-refresh-token',
+      session_id: 'new-session',
+      user: updatedUser,
+    });
+    expect(loadSession()).toEqual(stored);
   });
 
   it('does not delete a concurrent re-login when an older refresh is rejected', async () => {

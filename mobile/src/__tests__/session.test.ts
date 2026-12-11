@@ -89,6 +89,10 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+async function flushAccountWrites(): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
 function withoutUserId(session: StoredSession): StoredSession {
   if (session.user) {
     Reflect.deleteProperty(session.user, 'id');
@@ -192,6 +196,7 @@ describe('account store migration', () => {
     });
 
     const accounts = await listAccounts();
+    await flushAccountWrites();
 
     expect(accounts).toHaveLength(1);
     expect(accounts[0].baseUrl).toBe(SITE);
@@ -200,6 +205,51 @@ describe('account store migration', () => {
       activeAccountId: CANONICAL_ID,
       accounts: { [CANONICAL_ID]: active },
     });
+  });
+
+  test('persists a legacy single session through the serialized write queue', async () => {
+    const legacy = makeSession({ access_token: 'legacy-token' });
+    values.set(LEGACY_SESSION_KEY, JSON.stringify(legacy));
+
+    await expect(loadSession()).resolves.toEqual(legacy);
+    await flushAccountWrites();
+
+    expect(readStoredAccountStore()).toEqual({
+      version: 2,
+      activeAccountId: CANONICAL_ID,
+      accounts: { [CANONICAL_ID]: legacy },
+    });
+    expect(values.has(LEGACY_SESSION_KEY)).toBe(false);
+  });
+
+  test('serializes migration persistence and skips a stale snapshot after newer state is stored', async () => {
+    const blockerSession = makeSession({ access_token: 'blocker-token' });
+    seedActiveSession(blockerSession);
+    const writeStarted = deferred<void>();
+    const releaseWrite = deferred<void>();
+    storage.setItem.mockImplementationOnce(async (key, value) => {
+      writeStarted.resolve();
+      await releaseWrite.promise;
+      values.set(key, value);
+    });
+
+    const blockedSave = saveSession(blockerSession);
+    await writeStarted.promise;
+    const legacy = makeSession({ access_token: 'legacy-token' });
+    values.delete(ACCOUNTS_KEY);
+    values.set(LEGACY_SESSION_KEY, JSON.stringify(legacy));
+
+    try {
+      await expect(listAccounts()).resolves.toEqual([legacy]);
+      expect(storage.setItem).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseWrite.resolve();
+      await blockedSave;
+    }
+    await flushAccountWrites();
+
+    expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(blockerSession);
+    expect(values.get(LEGACY_SESSION_KEY)).toBe(JSON.stringify(legacy));
   });
 
   test('does not fall back to the legacy single-session path when migration persistence fails', async () => {
@@ -222,6 +272,8 @@ describe('account store migration', () => {
     storage.setItem.mockRejectedValueOnce(new Error('storage full'));
 
     await expect(listAccounts()).resolves.toEqual([stored, other]);
+    await flushAccountWrites();
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
     expect(storage.getItem).not.toHaveBeenCalledWith(LEGACY_SESSION_KEY);
     expect(readStoredAccountStore()).toEqual(original);
   });
@@ -541,6 +593,58 @@ describe('refresh coordination', () => {
     await expect(pending).resolves.toEqual(reloggedIn);
     expect(await loadSession()).toEqual(reloggedIn);
     expect(readStoredAccountStore()).toEqual(afterRelogin);
+  });
+
+  test('persists refreshed credentials while preserving a profile-only update', async () => {
+    const session = makeSession({
+      access_token: 'expired-token',
+      access_expires_at: 1,
+      refresh_token: 'refresh-token',
+      session_id: 'session-id',
+    });
+    const updatedUser = makeUser({
+      display_name: 'Alice Updated',
+      quota: 123,
+      used_quota: 45,
+    });
+    const accessExpiresAt = Math.floor(Date.now() / 1000) + 3600;
+    seedActiveSession(session);
+    const response = deferred<Response>();
+    const refreshStarted = deferred<void>();
+    fetchMock.mockImplementationOnce(() => {
+      refreshStarted.resolve();
+      return response.promise;
+    });
+
+    const pending = new NewApiClient(SITE, CANONICAL_ID).refresh(session);
+    await refreshStarted.promise;
+    response.resolve(
+      makeResponse(
+        200,
+        {
+          success: true,
+          data: {
+            access_token: 'new-token',
+            access_expires_at: accessExpiresAt,
+            user: makeUser({ display_name: 'Stale refresh profile' }),
+            session: { sid: 'new-session' },
+          },
+        },
+        { 'set-cookie': 'new_api_refresh=new-refresh-token' },
+      ),
+    );
+    await saveSession({ ...session, user: updatedUser });
+
+    const stored = await pending;
+    expect(stored).toEqual({
+      ...session,
+      access_token: 'new-token',
+      access_expires_at: accessExpiresAt,
+      refresh_token: 'new-refresh-token',
+      session_id: 'new-session',
+      user: updatedUser,
+    });
+    expect(await loadSession()).toEqual(stored);
   });
 
   test('does not delete a concurrent re-login when an older refresh is rejected', async () => {

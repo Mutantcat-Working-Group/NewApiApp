@@ -48,6 +48,15 @@ type AccountStore = {
   accounts: Record<string, StoredSession>;
 };
 
+type AccountStoreMigration =
+  | { kind: 'accounts'; snapshot: string | null; store: AccountStore }
+  | {
+      kind: 'legacy-session';
+      accountSnapshot: string | null;
+      legacySnapshot: string;
+      store: AccountStore;
+    };
+
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const ACCOUNTS_KEY = 'newapi.accounts.v2';
 const ACCOUNT_STORE_LOCK_NAME = 'newapi-account-store';
@@ -131,7 +140,10 @@ async function refreshAccountSession(
       if (!latest) {
         throw new SessionExpiredError();
       }
-      if (!sessionsEqual(previousSession, latest)) {
+      if (
+        !authStateEqual(previousSession, latest) ||
+        previousSession.access_expires_at !== latest.access_expires_at
+      ) {
         return latest;
       }
       return refresh();
@@ -175,8 +187,17 @@ export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
   return Boolean(aUsername && bUsername && aUsername === bUsername);
 }
 
-/**
- * Field-level comparison. The main window treats a stored session as "the
+/** Authentication identity only; profile and expiry updates must not block a refresh CAS. */
+function authStateEqual(a: StoredSession, b: StoredSession): boolean {
+  return (
+    normalizeBaseUrl(a.baseUrl) === normalizeBaseUrl(b.baseUrl) &&
+    a.access_token === b.access_token &&
+    (a.refresh_token ?? '') === (b.refresh_token ?? '') &&
+    (a.session_id ?? '') === (b.session_id ?? '')
+  );
+}
+
+/** Field-level comparison. The main window treats a stored session as "the
  * same account" and skips its reload, so writes that change nothing must
  * not broadcast accounts-changed either.
  */
@@ -184,16 +205,23 @@ export function sessionsEqual(a: StoredSession, b: StoredSession): boolean {
   if (a === b) {
     return true;
   }
-  if (
-    normalizeBaseUrl(a.baseUrl) !== normalizeBaseUrl(b.baseUrl) ||
-    a.access_token !== b.access_token ||
-    (a.refresh_token ?? '') !== (b.refresh_token ?? '') ||
-    (a.session_id ?? '') !== (b.session_id ?? '') ||
-    a.access_expires_at !== b.access_expires_at
-  ) {
+  if (!authStateEqual(a, b) || a.access_expires_at !== b.access_expires_at) {
     return false;
   }
   return JSON.stringify(a.user ?? null) === JSON.stringify(b.user ?? null);
+}
+
+function mergeLatestProfile(session: StoredSession, latest: StoredSession): StoredSession {
+  if (!latest.user) {
+    return session;
+  }
+  return {
+    ...session,
+    user: {
+      ...session.user,
+      ...latest.user,
+    },
+  };
 }
 
 export function hostOf(baseUrl: string): string {
@@ -459,28 +487,28 @@ function readAccountStore(): AccountStore {
   if (parsed) {
     const migration = migrateAccountKeys(parsed);
     if (migration.changed) {
-      try {
-        localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
-      } catch {
-        // Keep using the migrated in-memory store. A failed write must not be
-        // mistaken for malformed storage and fall back to the single session.
-      }
+      scheduleAccountStoreMigration({
+        kind: 'accounts',
+        snapshot: raw,
+        store: migration.store,
+      });
     }
     return migration.store;
   }
 
-  const legacy = parseLegacySession(localStorage.getItem(LEGACY_SESSION_KEY));
-  if (legacy) {
+  const legacyRaw = localStorage.getItem(LEGACY_SESSION_KEY);
+  const legacy = parseLegacySession(legacyRaw);
+  if (legacyRaw && legacy) {
     const store = emptyAccountStore();
     const id = accountIdOf(legacy);
     store.accounts[id] = legacy;
     store.activeAccountId = id;
-    try {
-      localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(store));
-      localStorage.removeItem(LEGACY_SESSION_KEY);
-    } catch {
-      // The legacy value remains available if the new store could not be saved.
-    }
+    scheduleAccountStoreMigration({
+      kind: 'legacy-session',
+      accountSnapshot: raw,
+      legacySnapshot: legacyRaw,
+      store,
+    });
     return store;
   }
   return emptyAccountStore();
@@ -492,10 +520,51 @@ function writeAccountStore(store: AccountStore): void {
 }
 
 /**
+ * Migration persistence is best-effort and always uses the same cross-window
+ * lock as runtime mutations. The raw snapshot check prevents a queued migration
+ * from replacing a newer account store; without Web Locks only the in-memory
+ * migration survives.
+ */
+function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
+  if (typeof navigator === 'undefined' || !navigator.locks?.request) {
+    return;
+  }
+  try {
+    const pending = navigator.locks.request(ACCOUNT_STORE_LOCK_NAME, async () => {
+      try {
+        if (migration.kind === 'accounts') {
+          if (localStorage.getItem(ACCOUNTS_KEY) !== migration.snapshot) {
+            return;
+          }
+          localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
+          return;
+        }
+        if (
+          localStorage.getItem(ACCOUNTS_KEY) !== migration.accountSnapshot ||
+          localStorage.getItem(LEGACY_SESSION_KEY) !== migration.legacySnapshot
+        ) {
+          return;
+        }
+        localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
+        localStorage.removeItem(LEGACY_SESSION_KEY);
+      } catch {
+        // Keep using the migrated in-memory store. A failed write must not be
+        // mistaken for malformed storage and fall back to the single session.
+      }
+    });
+    void pending.catch(() => {
+      // A missing or rejected lock skips persistence; reads still succeed.
+    });
+  } catch {
+    // Some WebView shims throw synchronously instead of returning a rejection.
+  }
+}
+
+/**
  * Every runtime account-store mutation must use this same cross-window lock.
- * Reads stay synchronous; their one-time legacy migration is handled by
- * readAccountStore. A missing or rejected lock must never permit an unlocked
- * write, since another WebView could then overwrite or resurrect an account.
+ * Reads stay synchronous and schedule any migration persistence through this
+ * lock. A missing or rejected lock must never permit an unlocked write, since
+ * another WebView could then overwrite or resurrect an account.
  */
 async function withAccountStoreLock<T>(mutation: () => T): Promise<T> {
   if (typeof navigator === 'undefined' || !navigator.locks?.request) {
@@ -536,9 +605,9 @@ export function loadSessionById(accountId: string): StoredSession | null {
 
 /**
  * Upserts a session without changing which account is active (background refresh).
- * When `expected` is provided, the read/compare/write is a compare-and-swap: a
- * missing account returns null and a concurrently changed account is returned
- * unchanged instead of being overwritten.
+ * When `expected` is provided, the read/compare/write is an auth-state CAS: a
+ * missing account returns null and concurrently changed credentials are returned
+ * unchanged. Profile-only changes are merged into the refreshed session.
  */
 export async function storeSession(
   session: StoredSession,
@@ -546,6 +615,7 @@ export async function storeSession(
 ): Promise<StoredSession | null> {
   return withAccountStoreLock(() => {
     const store = readAccountStore();
+    let nextSession = session;
     if (expected) {
       const expectedId = accountIdOf(expected);
       const key = findAccountKey(store, expectedId);
@@ -556,37 +626,38 @@ export async function storeSession(
         );
       }
       const latest = store.accounts[key];
-      if (!sessionsEqual(expected, latest)) {
+      if (!authStateEqual(expected, latest)) {
         return latest;
       }
+      nextSession = mergeLatestProfile(session, latest);
     }
-    const id = accountIdOf(session);
+    const id = accountIdOf(nextSession);
     const existing = store.accounts[id];
     // The account id prefers the user id, so a refresh can land the same login
     // under a different key. Follow it, otherwise the active account keeps
     // pointing at the stale entry and the dashboard stops finding its token.
     const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
     const needsMigration = Boolean(
-      activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, session),
+      activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, nextSession),
     );
     // The dashboard's own success path writes the fresh user back. Broadcasting
     // that write makes the window reload the very request that produced it,
     // forever, and the site answers the loop with 429s. Nothing changed here,
     // so skip the store, the event, and the reload it causes.
-    if (existing && sessionsEqual(existing, session) && !needsMigration) {
+    if (existing && sessionsEqual(existing, nextSession) && !needsMigration) {
       return existing;
     }
-    store.accounts[id] = session;
+    store.accounts[id] = nextSession;
     const activeId = store.activeAccountId;
     if (activeId && activeId !== id) {
       const active = store.accounts[activeId];
-      if (active && isSameAccount(active, session)) {
+      if (active && isSameAccount(active, nextSession)) {
         delete store.accounts[activeId];
         store.activeAccountId = id;
       }
     }
     writeAccountStore(store);
-    return session;
+    return nextSession;
   });
 }
 
@@ -1132,7 +1203,9 @@ export class NewApiClient {
       }
     }
     if (this.accountId) {
-      await removeAccount(this.accountId);
+      await removeAccount(this.accountId, session ?? undefined);
+    } else if (session) {
+      await removeAccount(accountIdOf(session), session);
     } else {
       await saveSession(null);
     }

@@ -38,6 +38,15 @@ type AccountStore = {
   accounts: Record<string, StoredSession>;
 };
 
+type AccountStoreMigration =
+  | { kind: 'accounts'; snapshot: string | null; store: AccountStore }
+  | {
+      kind: 'legacy-session';
+      accountSnapshot: string | null;
+      legacySnapshot: string;
+      store: AccountStore;
+    };
+
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const ACCOUNTS_KEY = 'newapi.accounts.v2';
 const PAGE_SIZE = 100;
@@ -189,7 +198,10 @@ function refreshAccountSession(
     if (!latest) {
       throw new SessionExpiredError();
     }
-    if (!sessionsEqual(previousSession, latest)) {
+    if (
+      !authStateEqual(previousSession, latest) ||
+      previousSession.access_expires_at !== latest.access_expires_at
+    ) {
       return latest;
     }
     return refresh();
@@ -214,21 +226,38 @@ export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
   return Boolean(aUsername && bUsername && aUsername === bUsername);
 }
 
+/** 只比较认证状态；资料或有效期更新不能阻止刷新时的 CAS。 */
+function authStateEqual(a: StoredSession, b: StoredSession): boolean {
+  return (
+    normalizeBaseUrl(a.baseUrl) === normalizeBaseUrl(b.baseUrl) &&
+    a.access_token === b.access_token &&
+    (a.refresh_token ?? '') === (b.refresh_token ?? '') &&
+    (a.session_id ?? '') === (b.session_id ?? '')
+  );
+}
+
 /** Field-level comparison, so a no-op refresh does not rewrite the store. */
 export function sessionsEqual(a: StoredSession, b: StoredSession): boolean {
   if (a === b) {
     return true;
   }
-  if (
-    normalizeBaseUrl(a.baseUrl) !== normalizeBaseUrl(b.baseUrl) ||
-    a.access_token !== b.access_token ||
-    (a.refresh_token ?? '') !== (b.refresh_token ?? '') ||
-    (a.session_id ?? '') !== (b.session_id ?? '') ||
-    a.access_expires_at !== b.access_expires_at
-  ) {
+  if (!authStateEqual(a, b) || a.access_expires_at !== b.access_expires_at) {
     return false;
   }
   return JSON.stringify(a.user ?? null) === JSON.stringify(b.user ?? null);
+}
+
+function mergeLatestProfile(session: StoredSession, latest: StoredSession): StoredSession {
+  if (!latest.user) {
+    return session;
+  }
+  return {
+    ...session,
+    user: {
+      ...session.user,
+      ...latest.user,
+    },
+  };
 }
 
 export function hostOf(baseUrl: string): string {
@@ -405,27 +434,28 @@ async function readAccountStore(): Promise<AccountStore> {
   if (parsed) {
     const migration = migrateAccountKeys(parsed);
     if (migration.changed) {
-      try {
-        await AsyncStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
-      } catch {
-        // 继续使用内存中的迁移结果；写入失败不能当成存储损坏并回退到单会话。
-      }
+      scheduleAccountStoreMigration({
+        kind: 'accounts',
+        snapshot: raw,
+        store: migration.store,
+      });
     }
     return migration.store;
   }
 
-  const legacy = parseLegacySession(await AsyncStorage.getItem(LEGACY_SESSION_KEY));
-  if (legacy) {
+  const legacyRaw = await AsyncStorage.getItem(LEGACY_SESSION_KEY);
+  const legacy = parseLegacySession(legacyRaw);
+  if (legacyRaw && legacy) {
     const store = emptyAccountStore();
     const id = accountIdOf(legacy);
     store.accounts[id] = legacy;
     store.activeAccountId = id;
-    try {
-      await AsyncStorage.setItem(ACCOUNTS_KEY, JSON.stringify(store));
-      await AsyncStorage.removeItem(LEGACY_SESSION_KEY);
-    } catch {
-      // 新 store 保存失败时保留旧值，后续仍可重试。
-    }
+    scheduleAccountStoreMigration({
+      kind: 'legacy-session',
+      accountSnapshot: raw,
+      legacySnapshot: legacyRaw,
+      store,
+    });
     return store;
   }
   return emptyAccountStore();
@@ -433,6 +463,33 @@ async function readAccountStore(): Promise<AccountStore> {
 
 async function writeAccountStore(store: AccountStore): Promise<void> {
   await AsyncStorage.setItem(ACCOUNTS_KEY, JSON.stringify(store));
+}
+
+/** 迁移写入排在同一串行队列中，并在锁内重读快照，避免覆盖更新的账号状态。 */
+function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
+  void serializeAccountWrite(async () => {
+    try {
+      if (migration.kind === 'accounts') {
+        if ((await AsyncStorage.getItem(ACCOUNTS_KEY)) !== migration.snapshot) {
+          return;
+        }
+        await AsyncStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
+        return;
+      }
+      if (
+        (await AsyncStorage.getItem(ACCOUNTS_KEY)) !== migration.accountSnapshot ||
+        (await AsyncStorage.getItem(LEGACY_SESSION_KEY)) !== migration.legacySnapshot
+      ) {
+        return;
+      }
+      await AsyncStorage.setItem(ACCOUNTS_KEY, JSON.stringify(migration.store));
+      await AsyncStorage.removeItem(LEGACY_SESSION_KEY);
+    } catch {
+      // 继续使用内存中的迁移结果；写入失败不能当成存储损坏并回退到单会话。
+    }
+  }).catch(() => {
+    // 持久化失败只影响迁移，读取仍返回内存中的迁移结果。
+  });
 }
 
 export async function listAccounts(): Promise<StoredSession[]> {
@@ -452,8 +509,9 @@ export async function loadSessionById(accountId: string): Promise<StoredSession 
 
 /**
  * 更新账号数据但不改变当前活跃账号（后台刷新时使用）。
- * 传入 `expected` 时执行 compare-and-swap：账号已删除则返回 null，期间发生
- * 并发修改则返回最新会话，避免旧刷新结果覆盖新登录。
+ * 传入 `expected` 时按认证状态执行 compare-and-swap：账号已删除则返回 null，
+ * 认证状态并发变化则返回最新会话，避免旧刷新结果覆盖新登录；仅资料变化时
+ * 将最新资料合并到刷新后的会话。
  */
 export async function storeSession(
   session: StoredSession,
@@ -461,6 +519,7 @@ export async function storeSession(
 ): Promise<StoredSession | null> {
   return serializeAccountWrite(async () => {
     const store = await readAccountStore();
+    let nextSession = session;
     if (expected) {
       const expectedId = accountIdOf(expected);
       const key = findAccountKey(store, expectedId);
@@ -471,32 +530,33 @@ export async function storeSession(
         );
       }
       const latest = store.accounts[key];
-      if (!sessionsEqual(expected, latest)) {
+      if (!authStateEqual(expected, latest)) {
         return latest;
       }
+      nextSession = mergeLatestProfile(session, latest);
     }
-    const id = accountIdOf(session);
+    const id = accountIdOf(nextSession);
     const existing = store.accounts[id];
     const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
     const needsMigration = Boolean(
-      activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, session),
+      activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, nextSession),
     );
-    if (existing && sessionsEqual(existing, session) && !needsMigration) {
+    if (existing && sessionsEqual(existing, nextSession) && !needsMigration) {
       return existing;
     }
-    store.accounts[id] = session;
+    store.accounts[id] = nextSession;
     // 账号 id 优先使用用户 id，刷新可能把同一次登录写到新 key 上；跟着迁移，
     // 否则活跃账号一直指向旧条目，看板就再也取不到它的令牌。
     const activeId = store.activeAccountId;
     if (activeId && activeId !== id) {
       const active = store.accounts[activeId];
-      if (active && isSameAccount(active, session)) {
+      if (active && isSameAccount(active, nextSession)) {
         delete store.accounts[activeId];
         store.activeAccountId = id;
       }
     }
     await writeAccountStore(store);
-    return session;
+    return nextSession;
   });
 }
 

@@ -1,44 +1,101 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-use keyring::Entry;
+use keyring_core::Entry;
+use std::sync::{Mutex, MutexGuard};
 
 const KEYRING_SERVICE: &str = "org.mutantcat.newapi.desktop";
+const MAX_SECRET_KEY_BYTES: usize = 512;
+static KEYRING_LOCK: Mutex<()> = Mutex::new(());
 
 fn validate_secret_key(key: &str) -> Result<(), String> {
     if key.trim().is_empty() {
         Err("secret key must not be empty".to_string())
+    } else if key.as_bytes().contains(&0) {
+        Err("secret key must not contain NUL".to_string())
+    } else if key.len() > MAX_SECRET_KEY_BYTES {
+        Err(format!(
+            "secret key must be at most {MAX_SECRET_KEY_BYTES} bytes"
+        ))
     } else {
         Ok(())
     }
 }
 
+fn ensure_keyring_store() -> Result<(), String> {
+    // The keyring v1 compatibility layer selects and registers the native
+    // credential store. Entries are then built through keyring-core so Windows
+    // can request local persistence instead of the backend's enterprise default.
+    keyring::Entry::store_status()
+        .as_ref()
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn lock_keyring() -> Result<MutexGuard<'static, ()>, String> {
+    KEYRING_LOCK
+        .lock()
+        .map_err(|_| "keyring operation lock is poisoned".to_string())
+}
+
 fn secret_entry(key: &str) -> Result<Entry, String> {
     validate_secret_key(key)?;
-    Entry::new(KEYRING_SERVICE, key).map_err(|error| error.to_string())
+    ensure_keyring_store()?;
+
+    #[cfg(windows)]
+    let entry = {
+        // Windows credentials default to enterprise persistence, which can make
+        // local app secrets depend on domain/roaming behavior. Local persistence
+        // keeps the credential on this machine for the current user across logons.
+        let modifiers = std::collections::HashMap::from([("persistence", "local")]);
+        Entry::new_with_modifiers(KEYRING_SERVICE, key, &modifiers)
+    };
+
+    #[cfg(not(windows))]
+    let entry = Entry::new(KEYRING_SERVICE, key);
+
+    entry.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn secure_get(key: String) -> Result<Option<String>, String> {
-    match secret_entry(&key)?.get_password() {
-        Ok(value) => Ok(Some(value)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
+async fn secure_get(key: String) -> Result<Option<String>, String> {
+    validate_secret_key(&key)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_keyring()?;
+        match secret_entry(&key)?.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    })
+    .await
+    .map_err(|error| format!("failed to join keyring task: {error}"))?
 }
 
 #[tauri::command]
-fn secure_set(key: String, value: String) -> Result<(), String> {
-    secret_entry(&key)?
-        .set_password(&value)
-        .map_err(|error| error.to_string())
+async fn secure_set(key: String, value: String) -> Result<(), String> {
+    validate_secret_key(&key)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_keyring()?;
+        secret_entry(&key)?
+            .set_password(&value)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("failed to join keyring task: {error}"))?
 }
 
 #[tauri::command]
-fn secure_delete(key: String) -> Result<(), String> {
-    match secret_entry(&key)?.delete_credential() {
-        Ok(()) => Ok(()),
-        Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
+async fn secure_delete(key: String) -> Result<(), String> {
+    validate_secret_key(&key)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_keyring()?;
+        match secret_entry(&key)?.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    })
+    .await
+    .map_err(|error| format!("failed to join keyring task: {error}"))?
 }
 
 #[tauri::command]
@@ -76,5 +133,23 @@ mod tests {
         );
         assert!(validate_secret_key("   ").is_err());
         assert!(validate_secret_key("\t\n").is_err());
+    }
+
+    #[test]
+    fn secret_key_must_not_contain_nul() {
+        assert_eq!(
+            validate_secret_key("account\0suffix").unwrap_err(),
+            "secret key must not contain NUL"
+        );
+    }
+
+    #[test]
+    fn secret_key_enforces_byte_length_limit() {
+        let maximum_length_key = "a".repeat(512);
+        assert!(validate_secret_key(&maximum_length_key).is_ok());
+        assert_eq!(
+            validate_secret_key(&"a".repeat(513)).unwrap_err(),
+            "secret key must be at most 512 bytes"
+        );
     }
 }

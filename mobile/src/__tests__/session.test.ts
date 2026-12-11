@@ -412,6 +412,40 @@ describe('logout coordination', () => {
       expect(fetchMock).not.toHaveBeenCalled();
     },
   );
+
+  it('preserves a re-login that lands during the first account-store read', async () => {
+    const reloggedIn = makeSession({
+      access_token: 'relogin-token',
+      access_expires_at: Math.floor(Date.now() / 1000) + 7200,
+      refresh_token: 'relogin-refresh-token',
+      session_id: 'relogin-session',
+    });
+    seedAccountStore({ version: 2, activeAccountId: null, accounts: {} });
+    const firstReadStarted = deferred<void>();
+    const releaseFirstRead = deferred<void>();
+    storage.getItem.mockImplementationOnce(async (key) => {
+      const snapshot = values.get(key) ?? null;
+      firstReadStarted.resolve();
+      await releaseFirstRead.promise;
+      return snapshot;
+    });
+    fetchMock.mockResolvedValue(makeResponse(200, { success: true }));
+
+    const pendingLogout = new NewApiClient(SITE, CANONICAL_ID).logout();
+    await firstReadStarted.promise;
+    let afterRelogin!: AccountStoreFixture;
+    try {
+      await saveSession(reloggedIn);
+      afterRelogin = readStoredAccountStore();
+    } finally {
+      releaseFirstRead.resolve();
+      await pendingLogout;
+    }
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(readStoredAccountStore()).toEqual(afterRelogin);
+    expect(storage.getItem.mock.calls.filter(([key]) => key === ACCOUNTS_KEY)).toHaveLength(2);
+  });
 });
 
 describe('refresh coordination', () => {

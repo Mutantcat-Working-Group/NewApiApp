@@ -651,16 +651,15 @@ export class NewApiClient {
   }
 
   private async scopedSession(): Promise<StoredSession | null> {
-    if (!this.accountId) {
-      return loadSession();
-    }
-    const direct = await loadSessionById(this.accountId);
+    const store = await readAccountStore();
+    const key = this.accountId ? findAccountKey(store, this.accountId) : null;
+    const direct = key ? store.accounts[key] : null;
     if (direct?.access_token) {
       return direct;
     }
     // 存储的 key 可能已经不再等于创建客户端时的 id（旧版本，或刷新重写过账号）；
-    // 回退到同站点的活跃会话，而不是不带凭证发出去。
-    const active = await loadSession();
+    // 直接账号和活跃回退必须来自同一快照，避免读取之间重新登录后被误登出。
+    const active = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
     if (active?.access_token && normalizeBaseUrl(active.baseUrl) === this.baseUrl) {
       return active;
     }

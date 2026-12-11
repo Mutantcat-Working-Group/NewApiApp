@@ -4,6 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 
 const KEYRING_SERVICE: &str = "org.mutantcat.newapi.desktop";
 const MAX_SECRET_KEY_BYTES: usize = 512;
+const MAX_SECRET_BYTES: usize = 2_560;
 static KEYRING_LOCK: Mutex<()> = Mutex::new(());
 
 fn validate_secret_key(key: &str) -> Result<(), String> {
@@ -15,6 +16,14 @@ fn validate_secret_key(key: &str) -> Result<(), String> {
         Err(format!(
             "secret key must be at most {MAX_SECRET_KEY_BYTES} bytes"
         ))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_secret_size(secret: &[u8]) -> Result<(), String> {
+    if secret.len() > MAX_SECRET_BYTES {
+        Err(format!("secret must be at most {MAX_SECRET_BYTES} bytes"))
     } else {
         Ok(())
     }
@@ -55,16 +64,30 @@ fn secret_entry(key: &str) -> Result<Entry, String> {
     entry.map_err(|error| error.to_string())
 }
 
+fn read_secret_with(
+    get_secret: impl FnOnce() -> keyring_core::Result<Vec<u8>>,
+    get_password: impl FnOnce() -> keyring_core::Result<String>,
+) -> Result<Option<String>, String> {
+    match get_secret() {
+        Ok(secret) => String::from_utf8(secret)
+            .map(Some)
+            .map_err(|error| format!("secret is not valid UTF-8: {error}")),
+        Err(keyring_core::Error::NoEntry) => match get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        },
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 #[tauri::command]
 async fn secure_get(key: String) -> Result<Option<String>, String> {
     validate_secret_key(&key)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_keyring()?;
-        match secret_entry(&key)?.get_password() {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring_core::Error::NoEntry) => Ok(None),
-            Err(error) => Err(error.to_string()),
-        }
+        let entry = secret_entry(&key)?;
+        read_secret_with(|| entry.get_secret(), || entry.get_password())
     })
     .await
     .map_err(|error| format!("failed to join keyring task: {error}"))?
@@ -73,10 +96,11 @@ async fn secure_get(key: String) -> Result<Option<String>, String> {
 #[tauri::command]
 async fn secure_set(key: String, value: String) -> Result<(), String> {
     validate_secret_key(&key)?;
+    validate_secret_size(value.as_bytes())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_keyring()?;
         secret_entry(&key)?
-            .set_password(&value)
+            .set_secret(value.as_bytes())
             .map_err(|error| error.to_string())
     })
     .await
@@ -121,7 +145,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_secret_key;
+    use super::{read_secret_with, validate_secret_key, validate_secret_size};
 
     #[test]
     fn secret_key_must_not_be_empty() {
@@ -151,5 +175,62 @@ mod tests {
             validate_secret_key(&"a".repeat(513)).unwrap_err(),
             "secret key must be at most 512 bytes"
         );
+    }
+
+    #[test]
+    fn secret_size_accepts_2560_byte_boundary() {
+        let secret = "é".repeat(1_280);
+        assert_eq!(secret.len(), 2_560);
+        assert!(validate_secret_size(secret.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn secret_size_rejects_more_than_2560_bytes() {
+        let secret = format!("{}a", "é".repeat(1_280));
+        assert_eq!(secret.len(), 2_561);
+        assert_eq!(
+            validate_secret_size(secret.as_bytes()).unwrap_err(),
+            "secret must be at most 2560 bytes"
+        );
+    }
+
+    #[test]
+    fn secret_read_decodes_utf8_bytes() {
+        let result = read_secret_with(
+            || Ok("secret-value".as_bytes().to_vec()),
+            || panic!("password fallback must not run when byte secret exists"),
+        );
+
+        assert_eq!(result.unwrap(), Some("secret-value".to_string()));
+    }
+
+    #[test]
+    fn secret_read_rejects_invalid_utf8_bytes() {
+        let result = read_secret_with(
+            || Ok(vec![0xff]),
+            || panic!("password fallback must not run for invalid byte secret"),
+        );
+
+        assert!(result.unwrap_err().contains("secret is not valid UTF-8"));
+    }
+
+    #[test]
+    fn secret_read_falls_back_to_password_when_byte_secret_is_missing() {
+        let result = read_secret_with(
+            || Err(keyring_core::Error::NoEntry),
+            || Ok("legacy-value".to_string()),
+        );
+
+        assert_eq!(result.unwrap(), Some("legacy-value".to_string()));
+    }
+
+    #[test]
+    fn secret_read_returns_none_when_both_apis_report_no_entry() {
+        let result = read_secret_with(
+            || Err(keyring_core::Error::NoEntry),
+            || Err(keyring_core::Error::NoEntry),
+        );
+
+        assert_eq!(result.unwrap(), None);
     }
 }

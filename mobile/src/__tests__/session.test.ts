@@ -366,6 +366,54 @@ describe('account store compatibility', () => {
   });
 });
 
+describe('logout coordination', () => {
+  const originalFetch = global.fetch;
+  const fetchMock = jest.fn();
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    global.fetch = fetchMock;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it.each(['explicit', 'implicit'] as const)(
+    'preserves a queued re-login when %s account logout captures no session',
+    async (mode) => {
+      const reloggedIn = makeSession({
+        access_token: 'relogin-token',
+        access_expires_at: Math.floor(Date.now() / 1000) + 7200,
+        refresh_token: 'relogin-refresh-token',
+        session_id: 'relogin-session',
+      });
+      const blockerEntered = deferred<void>();
+      const releaseBlocker = deferred<void>();
+      storage.setItem.mockImplementationOnce(async (key, value) => {
+        blockerEntered.resolve();
+        await releaseBlocker.promise;
+        values.set(key, value);
+      });
+
+      const blocker = saveSession(makeSession({ access_token: 'blocker-token' }));
+      await blockerEntered.promise;
+      const relogin = saveSession(reloggedIn);
+      const client =
+        mode === 'explicit' ? new NewApiClient(SITE, CANONICAL_ID) : new NewApiClient(SITE);
+      const pendingLogout = client.logout();
+      await flushAccountWrites();
+
+      releaseBlocker.resolve();
+      await Promise.all([blocker, relogin, pendingLogout]);
+
+      expect(await loadSession()).toEqual(reloggedIn);
+      expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(reloggedIn);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe('refresh coordination', () => {
   const originalFetch = global.fetch;
   const fetchMock = jest.fn();

@@ -1035,7 +1035,10 @@ export class NewApiClient {
   /** 先通知服务端吊销会话，再清除本地会话。 */
   async logout(): Promise<void> {
     const session = await this.scopedSession();
-    if (session?.access_token) {
+    if (!session) {
+      return;
+    }
+    if (session.access_token) {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${session.access_token}`,
@@ -1056,9 +1059,9 @@ export class NewApiClient {
       }
     }
     if (this.accountId) {
-      await removeAccount(this.accountId);
+      await removeAccount(this.accountId, session);
     } else {
-      await saveSession(null);
+      await removeAccount(accountIdOf(session), session);
     }
   }
 

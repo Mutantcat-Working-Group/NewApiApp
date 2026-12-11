@@ -27,6 +27,7 @@ import {
   loadSessionById,
   refreshAccountSecret,
   removeAccount,
+  saveSession,
   setActiveAccount,
   storeSession,
   type StoredSession,
@@ -78,6 +79,14 @@ function makeResponse(status: number, body: unknown, headers: Record<string, str
     headers,
     json: async () => body,
   } as unknown as Response;
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
 function withoutUserId(session: StoredSession): StoredSession {
@@ -351,10 +360,11 @@ describe('refresh coordination', () => {
 
   test('shares one refresh promise for the same account', async () => {
     let calls = 0;
+    const refreshed = makeSession({ access_token: 'new-token' });
     const refresh = async () => {
       calls += 1;
       await Promise.resolve();
-      return 'new-token';
+      return refreshed;
     };
 
     const [a, b] = await Promise.all([
@@ -362,8 +372,205 @@ describe('refresh coordination', () => {
       refreshAccountSecret('https://a.example|1', refresh),
     ]);
 
-    expect([a, b]).toEqual(['new-token', 'new-token']);
+    expect([a, b]).toEqual([refreshed, refreshed]);
     expect(calls).toBe(1);
+  });
+
+  test('refreshes different accounts concurrently while same-account calls serialize', async () => {
+    const first = makeSession({ access_token: 'first-token' });
+    const second = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'second-token',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const firstStarted = deferred<void>();
+    const releaseFirst = deferred<void>();
+    let firstCalls = 0;
+    let secondCalls = 0;
+    let active = 0;
+    let maxActive = 0;
+
+    const firstRequest = refreshAccountSecret(accountIdOf(first), async () => {
+      firstCalls += 1;
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      firstStarted.resolve();
+      await releaseFirst.promise;
+      active -= 1;
+      return makeSession({ access_token: 'refreshed-first' });
+    });
+    await firstStarted.promise;
+    const duplicateFirstRequest = refreshAccountSecret(accountIdOf(first), async () => {
+      firstCalls += 1;
+      return makeSession({ access_token: 'duplicate-first' });
+    });
+    const secondRequest = refreshAccountSecret(accountIdOf(second), async () => {
+      secondCalls += 1;
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await Promise.resolve();
+      active -= 1;
+      return makeSession({ access_token: 'refreshed-second' });
+    });
+
+    await expect(secondRequest).resolves.toEqual(makeSession({ access_token: 'refreshed-second' }));
+    expect(firstCalls).toBe(1);
+    expect(secondCalls).toBe(1);
+    expect(maxActive).toBe(2);
+    releaseFirst.resolve();
+    await expect(firstRequest).resolves.toEqual(makeSession({ access_token: 'refreshed-first' }));
+    await expect(duplicateFirstRequest).resolves.toEqual(makeSession({ access_token: 'refreshed-first' }));
+    expect(firstCalls).toBe(1);
+  });
+
+  test('reuses a session stored after the request read its stale credentials', async () => {
+    const session = makeSession({
+      access_token: 'expired-token',
+      access_expires_at: 1,
+      refresh_token: 'refresh-token',
+    });
+    const refreshed = makeSession({
+      access_token: 'new-token',
+      access_expires_at: Math.floor(Date.now() / 1000) + 3600,
+      refresh_token: 'new-refresh-token',
+    });
+    seedActiveSession(refreshed);
+    const refreshedStore = values.get(ACCOUNTS_KEY) as string;
+    seedActiveSession(session);
+    storage.getItem.mockImplementationOnce(async (key) => {
+      const staleValue = values.get(key) ?? null;
+      if (key === ACCOUNTS_KEY) {
+        values.set(ACCOUNTS_KEY, refreshedStore);
+      }
+      return staleValue;
+    });
+    fetchMock.mockResolvedValueOnce(makeResponse(200, { success: true, data: makeUser() }));
+
+    await expect(new NewApiClient(SITE, CANONICAL_ID).getSelf()).resolves.toEqual(makeUser());
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(`${SITE}/api/user/self`);
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      headers: { Authorization: 'Bearer new-token' },
+    });
+    expect(await loadSession()).toEqual(refreshed);
+  });
+
+  test('does not recreate an account removed after its refresh started', async () => {
+    const session = makeSession({
+      access_token: 'expired-token',
+      access_expires_at: 1,
+      refresh_token: 'refresh-token',
+      session_id: 'session-id',
+    });
+    seedActiveSession(session);
+    const response = deferred<Response>();
+    const refreshStarted = deferred<void>();
+    fetchMock.mockImplementationOnce(() => {
+      refreshStarted.resolve();
+      return response.promise;
+    });
+
+    const pending = new NewApiClient(SITE, CANONICAL_ID).refresh(session);
+    await refreshStarted.promise;
+    await removeAccount(CANONICAL_ID);
+    const afterRemoval = readStoredAccountStore();
+    response.resolve(
+      makeResponse(
+        200,
+        {
+          success: true,
+          data: {
+            access_token: 'stale-refreshed-token',
+            access_expires_at: Math.floor(Date.now() / 1000) + 3600,
+            user: session.user,
+            session: { sid: 'stale-refreshed-session' },
+          },
+        },
+        { 'set-cookie': 'new_api_refresh=stale-refreshed-refresh-token' },
+      ),
+    );
+
+    await expect(pending).rejects.toBeInstanceOf(SessionExpiredError);
+    expect(await loadSessionById(CANONICAL_ID)).toBeNull();
+    expect(readStoredAccountStore()).toEqual(afterRemoval);
+  });
+
+  test('returns a concurrent re-login instead of overwriting it with an older refresh', async () => {
+    const session = makeSession({
+      access_token: 'expired-token',
+      access_expires_at: 1,
+      refresh_token: 'refresh-token',
+      session_id: 'session-id',
+    });
+    const reloggedIn = makeSession({
+      access_token: 'relogin-token',
+      access_expires_at: Math.floor(Date.now() / 1000) + 7200,
+      refresh_token: 'relogin-refresh-token',
+      session_id: 'relogin-session-id',
+      user: makeUser({ username: 'alice-relogin' }),
+    });
+    seedActiveSession(session);
+    const response = deferred<Response>();
+    const refreshStarted = deferred<void>();
+    fetchMock.mockImplementationOnce(() => {
+      refreshStarted.resolve();
+      return response.promise;
+    });
+
+    const pending = new NewApiClient(SITE, CANONICAL_ID).refresh(session);
+    await refreshStarted.promise;
+    await saveSession(reloggedIn);
+    const afterRelogin = readStoredAccountStore();
+    response.resolve(
+      makeResponse(
+        200,
+        {
+          success: true,
+          data: {
+            access_token: 'stale-refreshed-token',
+            access_expires_at: Math.floor(Date.now() / 1000) + 3600,
+            user: session.user,
+            session: { sid: 'stale-refreshed-session' },
+          },
+        },
+        { 'set-cookie': 'new_api_refresh=stale-refreshed-refresh-token' },
+      ),
+    );
+
+    await expect(pending).resolves.toEqual(reloggedIn);
+    expect(await loadSession()).toEqual(reloggedIn);
+    expect(readStoredAccountStore()).toEqual(afterRelogin);
+  });
+
+  test('does not delete a concurrent re-login when an older refresh is rejected', async () => {
+    const session = makeSession({
+      access_token: 'expired-token',
+      access_expires_at: 1,
+      refresh_token: 'refresh-token',
+      session_id: 'session-id',
+    });
+    const reloggedIn = makeSession({
+      access_token: 'relogin-token',
+      access_expires_at: Math.floor(Date.now() / 1000) + 7200,
+      refresh_token: 'relogin-refresh-token',
+      session_id: 'relogin-session-id',
+    });
+    seedActiveSession(session);
+    const response = deferred<Response>();
+    const refreshStarted = deferred<void>();
+    fetchMock.mockImplementationOnce(() => {
+      refreshStarted.resolve();
+      return response.promise;
+    });
+
+    const pending = new NewApiClient(SITE, CANONICAL_ID).getSelf();
+    await refreshStarted.promise;
+    await saveSession(reloggedIn);
+    response.resolve(makeResponse(401, { success: false, message: 'invalid refresh token' }));
+
+    await expect(pending).rejects.toBeInstanceOf(SessionExpiredError);
+    expect(await loadSession()).toEqual(reloggedIn);
   });
 
   test.each(refreshFailures)(
@@ -442,9 +649,54 @@ describe('refresh coordination', () => {
       respond: () => Promise.resolve(makeResponse(401, { success: false, message: 'Unauthorized' })),
     },
     {
-      name: 'HTTP 200 auth message',
+      name: 'HTTP 200 access-token auth message',
       respond: () =>
         Promise.resolve(makeResponse(200, { success: false, message: 'invalid access token' })),
+    },
+    {
+      name: 'HTTP 200 invalid refresh token message',
+      respond: () =>
+        Promise.resolve(makeResponse(200, { success: false, message: 'invalid refresh token' })),
+    },
+    {
+      name: 'HTTP 200 expired refresh token message',
+      respond: () =>
+        Promise.resolve(makeResponse(200, { success: false, message: 'refresh token expired' })),
+    },
+    {
+      name: 'HTTP 200 has-expired refresh token message',
+      respond: () =>
+        Promise.resolve(makeResponse(200, { success: false, message: 'refresh token has expired' })),
+    },
+    {
+      name: 'HTTP 200 Chinese invalid refresh token message',
+      respond: () =>
+        Promise.resolve(makeResponse(200, { success: false, message: '刷新令牌无效' })),
+    },
+    {
+      name: 'HTTP 200 Chinese expired refresh token message',
+      respond: () =>
+        Promise.resolve(makeResponse(200, { success: false, message: '刷新令牌已过期' })),
+    },
+    {
+      name: 'HTTP 200 Chinese already-expired refresh token message',
+      respond: () =>
+        Promise.resolve(makeResponse(200, { success: false, message: '刷新令牌已经过期' })),
+    },
+    {
+      name: 'HTTP 400 invalid refresh token message',
+      respond: () =>
+        Promise.resolve(makeResponse(400, { success: false, message: 'invalid refresh token' })),
+    },
+    {
+      name: 'HTTP 400 Chinese invalid refresh token message',
+      respond: () =>
+        Promise.resolve(makeResponse(400, { success: false, message: '刷新令牌无效' })),
+    },
+    {
+      name: 'HTTP 401 expired refresh token message',
+      respond: () =>
+        Promise.resolve(makeResponse(401, { success: false, message: 'refresh token expired' })),
     },
     {
       name: '403 auth message',
@@ -480,6 +732,34 @@ describe('refresh coordination', () => {
     expect(await loadSession()).toEqual(unrelated);
   });
 
+  test('classifies malformed refresh-cookie encoding as SessionNetworkError', async () => {
+    const session = makeSession({
+      access_token: 'expired-token',
+      access_expires_at: 1,
+      refresh_token: 'refresh-token',
+    });
+    seedActiveSession(session);
+    fetchMock.mockResolvedValueOnce(
+      makeResponse(
+        200,
+        {
+          success: true,
+          data: {
+            access_token: 'new-token',
+            access_expires_at: Math.floor(Date.now() / 1000) + 3600,
+            user: session.user,
+          },
+        },
+        { 'set-cookie': 'new_api_refresh=bad%token; Path=/' },
+      ),
+    );
+
+    await expect(new NewApiClient(SITE, CANONICAL_ID).refresh(session)).rejects.toBeInstanceOf(
+      SessionNetworkError,
+    );
+    expect(await loadSession()).toEqual(session);
+  });
+
   test.each([
     { name: 'missing access token', data: {} },
     { name: 'blank access token', data: { access_token: '   ' } },
@@ -491,6 +771,14 @@ describe('refresh coordination', () => {
     {
       name: 'non-finite expiry',
       data: { access_token: 'new-token', access_expires_at: Number.NaN },
+    },
+    {
+      name: 'zero expiry',
+      data: { access_token: 'new-token', access_expires_at: 0 },
+    },
+    {
+      name: 'negative expiry',
+      data: { access_token: 'new-token', access_expires_at: -1 },
     },
   ])(
     'classifies malformed refresh success with $name as SessionNetworkError without dropping the account',

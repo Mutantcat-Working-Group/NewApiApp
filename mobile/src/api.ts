@@ -128,6 +128,16 @@ function isAuthFailure(response: RawResponse): boolean {
   return AUTH_FAILURE_PATTERN.test(response.data?.message ?? '');
 }
 
+const REFRESH_AUTH_FAILURE_PATTERN =
+  /(?:invalid|expired|revoked)\s+refresh\s+(?:token|cookie)|refresh\s+(?:token|cookie)\s+(?:(?:is|has)\s+)?(?:invalid|expired|revoked)|(?:无效|已(?:经)?过期|已(?:经)?失效)(?:的)?刷新(?:令牌|token)|刷新(?:令牌|token)\s*(?:无效|已(?:经)?过期|已(?:经)?失效)/i;
+
+function isRefreshAuthFailure(response: RawResponse): boolean {
+  return (
+    isAuthFailure(response) ||
+    REFRESH_AUTH_FAILURE_PATTERN.test(response.data?.message ?? '')
+  );
+}
+
 /**
  * True when the access token is expired or about to be. Refreshing up front
  * avoids the burst of 401s a cold start otherwise produces, where a failed
@@ -154,19 +164,36 @@ export function accountIdOf(session: StoredSession): string {
   return `${site}|${identity}`;
 }
 
-const refreshFlights = new Map<string, Promise<unknown>>();
+const refreshFlights = new Map<string, Promise<StoredSession>>();
 
-export function refreshAccountSecret<T>(
+export function refreshAccountSecret(
   accountId: string,
-  refresh: () => Promise<T>,
-): Promise<T> {
+  refresh: () => Promise<StoredSession>,
+): Promise<StoredSession> {
   const existing = refreshFlights.get(accountId);
-  if (existing) return existing as Promise<T>;
+  if (existing) return existing;
   const flight = refresh().finally(() => {
     if (refreshFlights.get(accountId) === flight) refreshFlights.delete(accountId);
   });
   refreshFlights.set(accountId, flight);
   return flight;
+}
+
+function refreshAccountSession(
+  accountId: string,
+  previousSession: StoredSession,
+  refresh: () => Promise<StoredSession>,
+): Promise<StoredSession> {
+  return refreshAccountSecret(accountId, async () => {
+    const latest = await loadSessionById(accountId);
+    if (!latest) {
+      throw new SessionExpiredError();
+    }
+    if (!sessionsEqual(previousSession, latest)) {
+      return latest;
+    }
+    return refresh();
+  });
 }
 
 export function __resetRefreshCoordinatorForTests(): void {
@@ -249,7 +276,25 @@ function collectHeaders(headers: Headers | Record<string, string>): Record<strin
 function getRefreshCookie(headers: Record<string, string>): string | undefined {
   const header = headers['set-cookie'] ?? '';
   const match = /new_api_refresh=([^;]+)/i.exec(header);
-  return match ? decodeURIComponent(match[1]) : undefined;
+  if (!match) {
+    return undefined;
+  }
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    throw new SessionNetworkError('Malformed refresh cookie');
+  }
+}
+
+let accountWriteChain: Promise<void> = Promise.resolve();
+
+function serializeAccountWrite<T>(write: () => Promise<T>): Promise<T> {
+  const result = accountWriteChain.then(write, write);
+  accountWriteChain = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
 }
 
 function emptyAccountStore(): AccountStore {
@@ -405,73 +450,106 @@ export async function loadSessionById(accountId: string): Promise<StoredSession 
   return key ? store.accounts[key] : null;
 }
 
-/** 更新账号数据但不改变当前活跃账号（后台刷新时使用）。 */
-export async function storeSession(session: StoredSession): Promise<void> {
-  const store = await readAccountStore();
-  const id = accountIdOf(session);
-  const existing = store.accounts[id];
-  const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
-  const needsMigration = Boolean(
-    activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, session),
-  );
-  if (existing && sessionsEqual(existing, session) && !needsMigration) {
-    return;
-  }
-  store.accounts[id] = session;
-  // 账号 id 优先使用用户 id，刷新可能把同一次登录写到新 key 上；跟着迁移，
-  // 否则活跃账号一直指向旧条目，看板就再也取不到它的令牌。
-  const activeId = store.activeAccountId;
-  if (activeId && activeId !== id) {
-    const active = store.accounts[activeId];
-    if (active && isSameAccount(active, session)) {
-      delete store.accounts[activeId];
-      store.activeAccountId = id;
+/**
+ * 更新账号数据但不改变当前活跃账号（后台刷新时使用）。
+ * 传入 `expected` 时执行 compare-and-swap：账号已删除则返回 null，期间发生
+ * 并发修改则返回最新会话，避免旧刷新结果覆盖新登录。
+ */
+export async function storeSession(
+  session: StoredSession,
+  expected?: StoredSession,
+): Promise<StoredSession | null> {
+  return serializeAccountWrite(async () => {
+    const store = await readAccountStore();
+    if (expected) {
+      const expectedId = accountIdOf(expected);
+      const key = findAccountKey(store, expectedId);
+      if (!key) {
+        return (
+          Object.values(store.accounts).find((candidate) => isSameAccount(candidate, expected)) ??
+          null
+        );
+      }
+      const latest = store.accounts[key];
+      if (!sessionsEqual(expected, latest)) {
+        return latest;
+      }
     }
-  }
-  await writeAccountStore(store);
+    const id = accountIdOf(session);
+    const existing = store.accounts[id];
+    const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
+    const needsMigration = Boolean(
+      activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, session),
+    );
+    if (existing && sessionsEqual(existing, session) && !needsMigration) {
+      return existing;
+    }
+    store.accounts[id] = session;
+    // 账号 id 优先使用用户 id，刷新可能把同一次登录写到新 key 上；跟着迁移，
+    // 否则活跃账号一直指向旧条目，看板就再也取不到它的令牌。
+    const activeId = store.activeAccountId;
+    if (activeId && activeId !== id) {
+      const active = store.accounts[activeId];
+      if (active && isSameAccount(active, session)) {
+        delete store.accounts[activeId];
+        store.activeAccountId = id;
+      }
+    }
+    await writeAccountStore(store);
+    return session;
+  });
 }
 
 export async function saveSession(session: StoredSession | null): Promise<void> {
-  const store = await readAccountStore();
-  if (session) {
-    const id = accountIdOf(session);
-    store.accounts[id] = session;
-    store.activeAccountId = id;
-  } else {
-    if (store.activeAccountId) {
-      delete store.accounts[store.activeAccountId];
+  await serializeAccountWrite(async () => {
+    const store = await readAccountStore();
+    if (session) {
+      const id = accountIdOf(session);
+      store.accounts[id] = session;
+      store.activeAccountId = id;
+    } else {
+      if (store.activeAccountId) {
+        delete store.accounts[store.activeAccountId];
+      }
+      const remaining = Object.keys(store.accounts);
+      store.activeAccountId = remaining[0] ?? null;
     }
-    const remaining = Object.keys(store.accounts);
-    store.activeAccountId = remaining[0] ?? null;
-  }
-  await writeAccountStore(store);
+    await writeAccountStore(store);
+  });
 }
 
 export async function setActiveAccount(accountId: string): Promise<StoredSession | null> {
-  const store = await readAccountStore();
-  const key = findAccountKey(store, accountId);
-  if (!key) {
-    return null;
-  }
-  if (store.activeAccountId !== key) {
-    store.activeAccountId = key;
-    await writeAccountStore(store);
-  }
-  return store.accounts[key];
+  return serializeAccountWrite(async () => {
+    const store = await readAccountStore();
+    const key = findAccountKey(store, accountId);
+    if (!key) {
+      return null;
+    }
+    if (store.activeAccountId !== key) {
+      store.activeAccountId = key;
+      await writeAccountStore(store);
+    }
+    return store.accounts[key];
+  });
 }
 
-export async function removeAccount(accountId: string): Promise<void> {
-  const store = await readAccountStore();
-  const key = findAccountKey(store, accountId);
-  if (!key) {
-    return;
-  }
-  delete store.accounts[key];
-  if (store.activeAccountId === key) {
-    const remaining = Object.keys(store.accounts);
-    store.activeAccountId = remaining[0] ?? null;
-  }
-  await writeAccountStore(store);
+export async function removeAccount(accountId: string, expected?: StoredSession): Promise<void> {
+  await serializeAccountWrite(async () => {
+    const store = await readAccountStore();
+    const key = findAccountKey(store, accountId);
+    if (!key) {
+      return;
+    }
+    if (expected && !sessionsEqual(expected, store.accounts[key])) {
+      return;
+    }
+    delete store.accounts[key];
+    if (store.activeAccountId === key) {
+      const remaining = Object.keys(store.accounts);
+      store.activeAccountId = remaining[0] ?? null;
+    }
+    await writeAccountStore(store);
+  });
 }
 
 export function formatQuota(quota: number, status: NewApiStatus | null): string {
@@ -535,7 +613,7 @@ export class NewApiClient {
     if (!accountId) {
       return;
     }
-    await removeAccount(accountId);
+    await removeAccount(accountId, session ?? undefined);
   }
 
   private endpoint(path: string) {
@@ -688,7 +766,7 @@ export class NewApiClient {
   private tryRefresh(session: StoredSession): Promise<StoredSession> {
     // new-api rotates the refresh cookie on every use, so parallel 401s must
     // not each redeem the same token; the losers would look like a dead session.
-    return refreshAccountSecret(accountIdOf(session), () => this.refresh(session));
+    return refreshAccountSession(accountIdOf(session), session, () => this.refresh(session));
   }
 
   getStatus(): Promise<NewApiStatus> {
@@ -847,7 +925,7 @@ export class NewApiClient {
       throw new SessionNetworkError(response.data?.message || undefined);
     }
     if (!response.ok) {
-      if (isAuthFailure(response)) {
+      if (isRefreshAuthFailure(response)) {
         throw new SessionExpiredError(response.data?.message || '刷新会话失败');
       }
       throw new SessionNetworkError(response.data?.message || undefined);
@@ -856,7 +934,7 @@ export class NewApiClient {
       throw new SessionNetworkError('刷新响应格式异常');
     }
     if (!response.data.success) {
-      if (isAuthFailure(response)) {
+      if (isRefreshAuthFailure(response)) {
         throw new SessionExpiredError(response.data.message || '刷新会话失败');
       }
       throw new SessionNetworkError(response.data.message || undefined);
@@ -873,7 +951,8 @@ export class NewApiClient {
     }
     if (
       typeof data.access_expires_at !== 'number' ||
-      !Number.isFinite(data.access_expires_at)
+      !Number.isFinite(data.access_expires_at) ||
+      data.access_expires_at <= 0
     ) {
       throw new SessionNetworkError('刷新响应中的访问令牌有效期无效');
     }
@@ -886,8 +965,11 @@ export class NewApiClient {
       session_id: data.session?.sid ?? session.session_id,
       user: data.user ?? session.user,
     };
-    await storeSession(next);
-    return next;
+    const stored = await storeSession(next, session);
+    if (!stored) {
+      throw new SessionExpiredError('刷新期间账号已被删除');
+    }
+    return stored;
   }
 
   /** 先通知服务端吊销会话，再清除本地会话。 */

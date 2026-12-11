@@ -98,28 +98,19 @@ export function accountIdOf(session: StoredSession): string {
   return `${site}|${identity}`;
 }
 
-const refreshFlights = new Map<string, Promise<unknown>>();
+const refreshFlights = new Map<string, Promise<StoredSession>>();
 
-export function refreshAccountSecret<T>(
+export function refreshAccountSecret(
   accountId: string,
-  refresh: () => Promise<T>,
-): Promise<T> {
+  refresh: () => Promise<StoredSession>,
+): Promise<StoredSession> {
   const existing = refreshFlights.get(accountId);
-  if (existing) return existing as Promise<T>;
+  if (existing) return existing;
   const flight = refresh().finally(() => {
     if (refreshFlights.get(accountId) === flight) refreshFlights.delete(accountId);
   });
   refreshFlights.set(accountId, flight);
   return flight;
-}
-
-function sessionWasRefreshed(previous: StoredSession, latest: StoredSession): boolean {
-  return (
-    latest.access_token !== previous.access_token ||
-    latest.access_expires_at > previous.access_expires_at ||
-    latest.refresh_token !== previous.refresh_token ||
-    latest.session_id !== previous.session_id
-  );
 }
 
 /**
@@ -128,25 +119,37 @@ function sessionWasRefreshed(previous: StoredSession, latest: StoredSession): bo
  * windows; the session store tells the next caller whether it can reuse the
  * result without persisting tokens in lock metadata.
  */
-function refreshAccountSession(
+async function refreshAccountSession(
   accountId: string,
   previousSession: StoredSession,
   refresh: () => Promise<StoredSession>,
 ): Promise<StoredSession> {
-  const refreshInThisRealm = () => refreshAccountSecret(accountId, refresh);
+  const refreshInThisRealm = () =>
+    refreshAccountSecret(accountId, async () => {
+      const latest = loadSessionById(accountId);
+      if (!latest) {
+        throw new SessionExpiredError();
+      }
+      if (!sessionsEqual(previousSession, latest)) {
+        return latest;
+      }
+      return refresh();
+    });
   if (typeof navigator === 'undefined' || !navigator.locks) {
     return refreshInThisRealm();
   }
-  return navigator.locks.request(`newapi-refresh:${accountId}`, async () => {
-    const latest = loadSessionById(accountId);
-    if (!latest) {
-      throw new SessionExpiredError();
-    }
-    if (sessionWasRefreshed(previousSession, latest)) {
-      return latest;
+  let callbackEntered = false;
+  try {
+    return await navigator.locks.request(`newapi-refresh:${accountId}`, async () => {
+      callbackEntered = true;
+      return refreshInThisRealm();
+    });
+  } catch (error) {
+    if (callbackEntered) {
+      throw error;
     }
     return refreshInThisRealm();
-  });
+  }
 }
 
 export function __resetRefreshCoordinatorForTests(): void {
@@ -231,8 +234,7 @@ function getRefreshCookie(headers: Record<string, string>): string | undefined {
   try {
     return decodeURIComponent(match[1]);
   } catch {
-    // A stray percent sign must not take the whole login down with it.
-    return match[1];
+    throw new SessionNetworkError('Malformed refresh cookie');
   }
 }
 
@@ -310,6 +312,16 @@ function isAuthFailure(response: RawResponse): boolean {
     return false;
   }
   return AUTH_FAILURE_PATTERN.test(response.data?.message ?? '');
+}
+
+const REFRESH_AUTH_FAILURE_PATTERN =
+  /(?:invalid|expired|revoked)\s+refresh\s+(?:token|cookie)|refresh\s+(?:token|cookie)\s+(?:(?:is|has)\s+)?(?:invalid|expired|revoked)|(?:无效|已(?:经)?过期|已(?:经)?失效)(?:的)?刷新(?:令牌|token)|刷新(?:令牌|token)\s*(?:无效|已(?:经)?过期|已(?:经)?失效)/i;
+
+function isRefreshAuthFailure(response: RawResponse): boolean {
+  return (
+    isAuthFailure(response) ||
+    REFRESH_AUTH_FAILURE_PATTERN.test(response.data?.message ?? '')
+  );
 }
 
 /**
@@ -489,9 +501,28 @@ export function loadSessionById(accountId: string): StoredSession | null {
   return key ? store.accounts[key] : null;
 }
 
-/** Upserts a session without changing which account is active (background refresh). */
-export function storeSession(session: StoredSession): void {
+/**
+ * Upserts a session without changing which account is active (background refresh).
+ * When `expected` is provided, the read/compare/write is a compare-and-swap: a
+ * missing account returns null and a concurrently changed account is returned
+ * unchanged instead of being overwritten.
+ */
+export function storeSession(session: StoredSession, expected?: StoredSession): StoredSession | null {
   const store = readAccountStore();
+  if (expected) {
+    const expectedId = accountIdOf(expected);
+    const key = findAccountKey(store, expectedId);
+    if (!key) {
+      return (
+        Object.values(store.accounts).find((candidate) => isSameAccount(candidate, expected)) ??
+        null
+      );
+    }
+    const latest = store.accounts[key];
+    if (!sessionsEqual(expected, latest)) {
+      return latest;
+    }
+  }
   const id = accountIdOf(session);
   const existing = store.accounts[id];
   // The account id prefers the user id, so a refresh can land the same login
@@ -506,7 +537,7 @@ export function storeSession(session: StoredSession): void {
   // forever, and the site answers the loop with 429s. Nothing changed here,
   // so skip the store, the event, and the reload it causes.
   if (existing && sessionsEqual(existing, session) && !needsMigration) {
-    return;
+    return existing;
   }
   store.accounts[id] = session;
   const activeId = store.activeAccountId;
@@ -518,6 +549,7 @@ export function storeSession(session: StoredSession): void {
     }
   }
   writeAccountStore(store);
+  return session;
 }
 
 export function saveSession(session: StoredSession | null): void {
@@ -549,10 +581,13 @@ export function setActiveAccount(accountId: string): StoredSession | null {
   return store.accounts[key];
 }
 
-export function removeAccount(accountId: string): void {
+export function removeAccount(accountId: string, expected?: StoredSession): void {
   const store = readAccountStore();
   const key = findAccountKey(store, accountId);
   if (!key) {
+    return;
+  }
+  if (expected && !sessionsEqual(expected, store.accounts[key])) {
     return;
   }
   delete store.accounts[key];
@@ -626,7 +661,7 @@ export class NewApiClient {
     if (!accountId) {
       return;
     }
-    removeAccount(accountId);
+    removeAccount(accountId, session ?? undefined);
   }
 
   private endpoint(path: string) {
@@ -982,7 +1017,7 @@ export class NewApiClient {
       throw new SessionNetworkError(response.data?.message || undefined);
     }
     if (!response.ok) {
-      if (isAuthFailure(response)) {
+      if (isRefreshAuthFailure(response)) {
         throw new SessionExpiredError(response.data?.message || 'Refresh failed');
       }
       throw new SessionNetworkError(response.data?.message || undefined);
@@ -991,7 +1026,7 @@ export class NewApiClient {
       throw new SessionNetworkError('Malformed refresh response');
     }
     if (!response.data.success) {
-      if (isAuthFailure(response)) {
+      if (isRefreshAuthFailure(response)) {
         throw new SessionExpiredError(response.data.message || 'Refresh failed');
       }
       throw new SessionNetworkError(response.data.message || undefined);
@@ -1008,7 +1043,8 @@ export class NewApiClient {
     }
     if (
       typeof data.access_expires_at !== 'number' ||
-      !Number.isFinite(data.access_expires_at)
+      !Number.isFinite(data.access_expires_at) ||
+      data.access_expires_at <= 0
     ) {
       throw new SessionNetworkError('Refresh response has an invalid access expiry');
     }
@@ -1021,8 +1057,11 @@ export class NewApiClient {
       session_id: data.session?.sid ?? session.session_id,
       user: data.user ?? session.user,
     };
-    storeSession(next);
-    return next;
+    const stored = storeSession(next, session);
+    if (!stored) {
+      throw new SessionExpiredError('The account was removed while refreshing');
+    }
+    return stored;
   }
 
   /** Tells the server to revoke the session, then clears the local one. */

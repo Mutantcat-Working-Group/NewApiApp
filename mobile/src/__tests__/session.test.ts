@@ -76,12 +76,24 @@ function makeSession(overrides: Partial<StoredSession> = {}): StoredSession {
   };
 }
 
+const secretKeysByPayload = new Map<string, string>();
+
+function secretPayloadOf(session: StoredSession): string {
+  return JSON.stringify({
+    access_token: session.access_token,
+    refresh_token: session.refresh_token ?? '',
+    session_id: session.session_id ?? '',
+  });
+}
+
 function metadataOf(session: StoredSession): StoredSession {
+  const secretKey = session.secret_key ?? secretKeysByPayload.get(secretPayloadOf(session));
   return {
     ...session,
     access_token: '',
     refresh_token: '',
     session_id: '',
+    ...(secretKey ? { secret_key: secretKey } : {}),
   };
 }
 
@@ -90,6 +102,8 @@ function storedMetadataOf(session: StoredSession): StoredSession {
   delete metadata.access_token;
   delete metadata.refresh_token;
   delete metadata.session_id;
+  const secretKey = session.secret_key ?? secretKeysByPayload.get(secretPayloadOf(session));
+  if (secretKey) metadata.secret_key = secretKey;
   return metadata as StoredSession;
 }
 
@@ -133,6 +147,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   values = new Map<string, string>();
   keychain = new Map<string, string>();
+  secretKeysByPayload.clear();
   storage.getItem.mockImplementation(async (key) => values.get(key) ?? null);
   storage.setItem.mockImplementation(async (key, value) => {
     values.set(key, value);
@@ -148,6 +163,7 @@ beforeEach(() => {
   jest.mocked(Keychain.setGenericPassword).mockImplementation(async (_username, password, options) => {
     const service = options?.service ?? '';
     keychain.set(service, password);
+    secretKeysByPayload.set(password, decodeURIComponent(service.slice(KEYCHAIN_SERVICE.length + 1)));
     return { service, storage: 'keychain' };
   });
   jest.mocked(Keychain.resetGenericPassword).mockImplementation(async (options) => {
@@ -359,6 +375,7 @@ describe('account store compatibility', () => {
       ...refreshed,
       refresh_token: '',
       session_id: '',
+      secret_key: expect.any(String),
     });
     expect(readStoredAccountStore()).toEqual({
       version: 3,
@@ -472,7 +489,7 @@ describe('logout coordination', () => {
       releaseBlocker.resolve();
       await Promise.all([blocker, relogin, pendingLogout]);
 
-      expect(await loadSession()).toEqual(reloggedIn);
+      expect(await loadSession()).toEqual({ ...reloggedIn, secret_key: expect.any(String) });
       expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(storedMetadataOf(reloggedIn));
       expect(fetchMock).not.toHaveBeenCalled();
     },
@@ -742,8 +759,8 @@ describe('refresh coordination', () => {
       ),
     );
 
-    await expect(pending).resolves.toEqual(reloggedIn);
-    expect(await loadSession()).toEqual(reloggedIn);
+    await expect(pending).resolves.toEqual({ ...reloggedIn, secret_key: expect.any(String) });
+    expect(await loadSession()).toEqual({ ...reloggedIn, secret_key: expect.any(String) });
     expect(readStoredAccountStore()).toEqual(afterRelogin);
   });
 
@@ -796,7 +813,7 @@ describe('refresh coordination', () => {
       session_id: 'new-session',
       user: updatedUser,
     });
-    expect(await loadSession()).toEqual(stored);
+    expect(await loadSession()).toEqual({ ...stored, secret_key: expect.any(String) });
   });
 
   test('does not delete a concurrent re-login when an older refresh is rejected', async () => {
@@ -826,7 +843,7 @@ describe('refresh coordination', () => {
     response.resolve(makeResponse(401, { success: false, message: 'invalid refresh token' }));
 
     await expect(pending).rejects.toBeInstanceOf(SessionExpiredError);
-    expect(await loadSession()).toEqual(reloggedIn);
+    expect(await loadSession()).toEqual({ ...reloggedIn, secret_key: expect.any(String) });
   });
 
   test.each(refreshFailures)(

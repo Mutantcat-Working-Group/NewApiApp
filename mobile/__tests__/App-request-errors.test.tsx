@@ -3,6 +3,7 @@ import { Text as RNText } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import App from '../App';
 import DashboardScreen from '../src/components/DashboardScreen';
+import LoginForm from '../src/components/LoginForm';
 import {
   NewApiClient,
   SessionNetworkError,
@@ -40,8 +41,22 @@ jest.mock('../src/components/DashboardScreen', () => {
   const { Text } = require('react-native');
   return {
     __esModule: true,
-    default: ({ error, loading, user }: { error: string; loading: boolean; user: unknown }) =>
-      React.createElement(Text, null, `${loading ? 'loading' : 'idle'}:${error}:${user ? 'user' : 'empty'}`),
+    default: ({
+      error,
+      loading,
+      user,
+      secureStorageWarning,
+    }: {
+      error: string;
+      loading: boolean;
+      user: unknown;
+      secureStorageWarning: string | null;
+    }) =>
+      React.createElement(
+        Text,
+        null,
+        `${loading ? 'loading' : 'idle'}:${error}:${user ? 'user' : 'empty'}:${secureStorageWarning ?? ''}`,
+      ),
   };
 });
 
@@ -131,8 +146,11 @@ describe('App current request errors', () => {
     jest.mocked(loadSession).mockResolvedValue(session);
     jest.mocked(listAccounts).mockResolvedValue([session]);
     jest.mocked(loadSessionById).mockResolvedValue(session);
-    jest.mocked(migrateLegacyAccountStore).mockResolvedValue(true);
-    jest.mocked(removeAccount).mockResolvedValue(undefined);
+    jest.mocked(migrateLegacyAccountStore).mockResolvedValue({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+    jest.mocked(removeAccount).mockResolvedValue(true);
     jest.mocked(setActiveAccount).mockResolvedValue(session);
   });
 
@@ -157,15 +175,91 @@ describe('App current request errors', () => {
 
   test('surfaces a startup secure-storage migration warning in dashboard state', async () => {
     mockClientSuccess();
-    jest.mocked(migrateLegacyAccountStore).mockResolvedValue(false);
+    jest.mocked(migrateLegacyAccountStore).mockResolvedValue({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
 
     const dashboard = await renderDashboard();
 
-    expect(dashboard.props.secureStorageWarning).toBe(true);
+    expect(dashboard.props.secureStorageWarning).toBe(
+      '安全存储不可用，旧数据已保留；下次启动将重试迁移与清理。',
+    );
+  });
+
+  test('distinguishes a plaintext-cleanup-only warning in dashboard state', async () => {
+    mockClientSuccess();
+    jest.mocked(migrateLegacyAccountStore).mockResolvedValue({
+      secureWriteFailed: false,
+      cleanupPending: true,
+    });
+
+    const dashboard = await renderDashboard();
+
+    expect(dashboard.props.secureStorageWarning).toBe(
+      '安全存储已可用，但旧版明文数据清理未完成；下次启动将重试清理。',
+    );
+  });
+
+  test('keeps the startup warning on the login screen and clears it after login', async () => {
+    mockClientSuccess();
+    jest
+      .mocked(migrateLegacyAccountStore)
+      .mockResolvedValueOnce({ secureWriteFailed: true, cleanupPending: false })
+      .mockResolvedValueOnce({ secureWriteFailed: false, cleanupPending: false });
+    jest.mocked(loadSession).mockResolvedValueOnce(null);
+    jest.mocked(listAccounts).mockResolvedValue([]);
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+    });
+    await ReactTestRenderer.act(async () => {
+      await Promise.resolve();
+    });
+
+    const login = tree!.root.findByType(LoginForm);
+    expect(login.props.secureStorageWarning).toBe(
+      '安全存储不可用，旧数据已保留；下次启动将重试迁移与清理。',
+    );
+
+    await ReactTestRenderer.act(async () => {
+      await login.props.onLoggedIn();
+    });
+
+    expect(currentDashboard().props.secureStorageWarning).toBeNull();
+  });
+
+  test('refreshes the warning status after login instead of hiding pending cleanup', async () => {
+    mockClientSuccess();
+    jest
+      .mocked(migrateLegacyAccountStore)
+      .mockResolvedValueOnce({ secureWriteFailed: true, cleanupPending: false })
+      .mockResolvedValueOnce({ secureWriteFailed: false, cleanupPending: true });
+    jest.mocked(loadSession).mockResolvedValueOnce(null);
+    jest.mocked(listAccounts).mockResolvedValue([]);
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+    });
+    await ReactTestRenderer.act(async () => {
+      await Promise.resolve();
+    });
+    const login = tree!.root.findByType(LoginForm);
+
+    await ReactTestRenderer.act(async () => {
+      await login.props.onLoggedIn();
+    });
+
+    expect(currentDashboard().props.secureStorageWarning).toBe(
+      '安全存储已可用，但旧版明文数据清理未完成；下次启动将重试清理。',
+    );
   });
 
   test('shows the startup secure-storage warning alongside a login-screen error', async () => {
-    jest.mocked(migrateLegacyAccountStore).mockResolvedValue(false);
+    jest.mocked(migrateLegacyAccountStore).mockResolvedValue({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
     jest.mocked(loadSession).mockRejectedValueOnce(new Error('session load failed'));
     jest.mocked(listAccounts).mockResolvedValue([]);
 
@@ -177,8 +271,8 @@ describe('App current request errors', () => {
     });
 
     const texts = tree!.root.findAllByType(RNText).map((node) => node.props.children);
-    expect(texts).toContain('安全存储不可用');
-    expect(texts).toContain('旧数据已保留，下次启动将重试迁移与清理。');
+    expect(texts).toContain('安全存储提示');
+    expect(texts).toContain('安全存储不可用，旧数据已保留；下次启动将重试迁移与清理。');
     expect(texts).toContain('session load failed');
   });
 

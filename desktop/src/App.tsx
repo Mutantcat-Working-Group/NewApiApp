@@ -16,12 +16,14 @@ import {
   listAccounts,
   loadSession,
   loadSessionById,
+  migrateLegacyAccountStore,
   removeAccount,
   setActiveAccount,
   storeSession,
   sessionsEqual,
+  secureStorageWarningText,
 } from './api';
-import type { StoredSession } from './api';
+import type { SecureStorageMigrationStatus, StoredSession } from './api';
 import { cacheKey, readCache, writeCache, clearCachePrefix } from './cache';
 import { subscribeRateLimit } from './rate-limit';
 import type { RateLimitStatus } from './rate-limit';
@@ -86,7 +88,16 @@ function currentWindowLabel(): string | null {
   }
 }
 
-function App({ secureStorageWarning = false }: { secureStorageWarning?: boolean }) {
+const CLEAN_SECURE_STORAGE_STATUS: SecureStorageMigrationStatus = {
+  secureWriteFailed: false,
+  cleanupPending: false,
+};
+
+function App({
+  secureStorageStatus = CLEAN_SECURE_STORAGE_STATUS,
+}: {
+  secureStorageStatus?: SecureStorageMigrationStatus;
+}) {
   const isBalanceWindow = currentWindowLabel() === 'balance';
 
   return (
@@ -100,26 +111,32 @@ function App({ secureStorageWarning = false }: { secureStorageWarning?: boolean 
       }}
     >
       {isBalanceWindow ? (
-        <FloatingBalance secureStorageWarning={secureStorageWarning} />
+        <FloatingBalance secureStorageStatus={secureStorageStatus} />
       ) : (
-        <MainApp secureStorageWarning={secureStorageWarning} />
+        <MainApp secureStorageStatus={secureStorageStatus} />
       )}
     </ConfigProvider>
   );
 }
 
-function SecureStorageWarning() {
+function SecureStorageWarning({ status }: { status: SecureStorageMigrationStatus }) {
+  const warning = secureStorageWarningText(status);
+  if (!warning) {
+    return null;
+  }
   return (
     <Alert
       type="warning"
       showIcon
-      message="安全存储不可用，旧数据已保留；下次启动将重试迁移与清理。"
+      message={warning}
       style={{ marginBottom: 12 }}
     />
   );
 }
 
-function MainApp({ secureStorageWarning }: { secureStorageWarning: boolean }) {
+function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMigrationStatus }) {
+  const [migrationStatus, setMigrationStatus] = useState(secureStorageStatus);
+  const secureStorageWarning = secureStorageWarningText(migrationStatus);
   const [session, setSession] = useState<StoredSession | null>(() => loadSession());
   const [accounts, setAccounts] = useState<StoredSession[]>(() => listAccounts());
   const [addingAccount, setAddingAccount] = useState(false);
@@ -368,7 +385,10 @@ function MainApp({ secureStorageWarning }: { secureStorageWarning: boolean }) {
       if (stored) {
         const merged = { ...stored, user: nextUser };
         if (!sessionsEqual(stored, merged)) {
-          await storeSession(merged, stored, { preferSessionProfile: true });
+          const saved = await storeSession(merged, stored, { preferSessionProfile: true });
+          if (saved) {
+            setMigrationStatus(await migrateLegacyAccountStore());
+          }
         }
       }
       if (!requestGate.isCurrent(ticket)) {
@@ -513,6 +533,7 @@ function MainApp({ secureStorageWarning }: { secureStorageWarning: boolean }) {
     sessionRef.current = next;
     setSession(next);
     setAccounts(listAccounts());
+    void migrateLegacyAccountStore().then(setMigrationStatus);
   }
 
   function handleCancelAddAccount() {
@@ -632,7 +653,7 @@ function MainApp({ secureStorageWarning }: { secureStorageWarning: boolean }) {
               zIndex: 2000,
             }}
           >
-            <SecureStorageWarning />
+            <SecureStorageWarning status={migrationStatus} />
           </div>
         ) : null}
         <LoginCard
@@ -649,7 +670,7 @@ function MainApp({ secureStorageWarning }: { secureStorageWarning: boolean }) {
 
   return (
     <>
-      {secureStorageWarning ? <SecureStorageWarning /> : null}
+      {secureStorageWarning ? <SecureStorageWarning status={migrationStatus} /> : null}
       <Dashboard
       session={session}
       accounts={accounts}

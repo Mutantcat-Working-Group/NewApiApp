@@ -12,7 +12,7 @@ async function bootstrap() {
   const migrated = await migrateLegacyAccountStore();
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>
-      <App secureStorageWarning={!migrated} />
+      <App secureStorageStatus={migrated} />
     </React.StrictMode>,
   );
 }

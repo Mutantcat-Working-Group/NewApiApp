@@ -23,8 +23,9 @@ import {
   setActiveAccount,
   storeSession,
   sessionsEqual,
+  secureStorageWarningText,
 } from './src/api';
-import type { StoredSession } from './src/api';
+import type { SecureStorageMigrationStatus, StoredSession } from './src/api';
 import { cacheKey, clearCachePrefix, readCache, writeCache } from './src/cache';
 import { subscribeRateLimit } from './src/rate-limit';
 import type { RateLimitStatus } from './src/rate-limit';
@@ -69,7 +70,10 @@ function AppContent() {
   const [accounts, setAccounts] = useState<StoredSession[]>([]);
   const [addingAccount, setAddingAccount] = useState(false);
   const [booting, setBooting] = useState(true);
-  const [secureStorageWarning, setSecureStorageWarning] = useState(false);
+  const [secureStorageStatus, setSecureStorageStatus] = useState<SecureStorageMigrationStatus>({
+    secureWriteFailed: false,
+    cleanupPending: false,
+  });
   const [status, setStatus] = useState<NewApiStatus | null>(null);
   const [user, setUser] = useState<SelfUser | null>(null);
   const [logStat, setLogStat] = useState<LogStat | null>(null);
@@ -192,7 +196,10 @@ function AppContent() {
         if (stored && ticket === refreshTokenRef.current) {
           const merged = { ...stored, user: nextUser };
           if (!sessionsEqual(stored, merged)) {
-            await storeSession(merged, stored, { preferSessionProfile: true });
+            const saved = await storeSession(merged, stored, { preferSessionProfile: true });
+            if (saved) {
+              setSecureStorageStatus(await migrateLegacyAccountStore());
+            }
           }
         }
       } catch (loadError) {
@@ -244,7 +251,7 @@ function AppContent() {
       try {
         const migrated = await migrateLegacyAccountStore();
         if (active) {
-          setSecureStorageWarning(!migrated);
+          setSecureStorageStatus(migrated);
         }
         const [stored, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
         if (!active) {
@@ -335,6 +342,7 @@ function AppContent() {
       setAddingAccount(false);
       setSession(stored);
       setAccounts(savedAccounts);
+      setSecureStorageStatus(await migrateLegacyAccountStore());
     } catch (loginError) {
       setError(loginError instanceof Error ? loginError.message : String(loginError));
     }
@@ -406,6 +414,8 @@ function AppContent() {
   if (booting) {
     return <View style={styles.boot} />;
   }
+
+  const secureStorageWarning = secureStorageWarningText(secureStorageStatus);
 
   if (!session || addingAccount) {
     return (

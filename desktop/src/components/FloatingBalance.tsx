@@ -15,8 +15,9 @@ import {
   loadSession,
   sessionsEqual,
   setActiveAccount,
+  secureStorageWarningText,
 } from '../api';
-import type { StoredSession } from '../api';
+import type { SecureStorageMigrationStatus, StoredSession } from '../api';
 import type { NewApiStatus, SelfUser } from '../types';
 import { useSleepWatchdog } from '../hooks/useSleepWatchdog';
 import FittedText from './FittedText';
@@ -48,7 +49,12 @@ type BalanceSnapshot = {
 
 const SNAPSHOT_NAME = 'balance';
 
-export default function FloatingBalance({ secureStorageWarning }: { secureStorageWarning: boolean }) {
+export default function FloatingBalance({
+  secureStorageStatus,
+}: {
+  secureStorageStatus: SecureStorageMigrationStatus;
+}) {
+  const secureStorageWarning = secureStorageWarningText(secureStorageStatus);
   const [session, setSession] = useState<StoredSession | null>(() => loadSession());
   const [accounts, setAccounts] = useState<StoredSession[]>(() => listAccounts());
   const [status, setStatus] = useState<NewApiStatus | null>(null);
@@ -273,7 +279,7 @@ export default function FloatingBalance({ secureStorageWarning }: { secureStorag
       <div className="floating-root" data-tauri-drag-region>
         {secureStorageWarning ? (
           <Typography.Text type="warning" className="floating-error">
-            安全存储不可用；旧数据已保留，重启后重试。
+            {secureStorageWarning}
           </Typography.Text>
         ) : null}
         <Typography.Text type="secondary">未登录</Typography.Text>

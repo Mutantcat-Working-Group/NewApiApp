@@ -43,8 +43,8 @@ export type LoginFormProps = {
   onSwitchAccount?: (accountId: string) => void;
   /** 从看板进入“添加账号”时显示返回入口。 */
   onCancel?: () => void;
-  /** 安全存储迁移失败时保留旧数据，并在登录页提示。 */
-  secureStorageWarning?: boolean;
+  /** 安全存储迁移或明文清理失败时保留的提示文案。 */
+  secureStorageWarning?: string | null;
 };
 
 type PendingVerification = {
@@ -61,7 +61,7 @@ export default function LoginForm({
   activeAccountId = null,
   onSwitchAccount,
   onCancel,
-  secureStorageWarning = false,
+  secureStorageWarning = null,
 }: LoginFormProps) {
   const [baseUrl, setBaseUrl] = useState('https://');
   const [username, setUsername] = useState('');
@@ -208,8 +208,8 @@ export default function LoginForm({
           ) : null}
           {secureStorageWarning ? (
             <View style={styles.degraded}>
-              <Text style={styles.degradedTitle}>安全存储不可用</Text>
-              <Text style={styles.degradedText}>旧数据已保留，下次启动将重试迁移与清理。</Text>
+              <Text style={styles.degradedTitle}>安全存储提示</Text>
+              <Text style={styles.degradedText}>{secureStorageWarning}</Text>
             </View>
           ) : null}
 

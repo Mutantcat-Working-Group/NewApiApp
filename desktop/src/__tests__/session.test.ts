@@ -75,12 +75,24 @@ function makeSession(overrides: Partial<StoredSession> = {}): StoredSession {
   };
 }
 
+const secretKeysByPayload = new Map<string, string>();
+
+function secretPayloadOf(session: StoredSession): string {
+  return JSON.stringify({
+    access_token: session.access_token,
+    refresh_token: session.refresh_token ?? '',
+    session_id: session.session_id ?? '',
+  });
+}
+
 function metadataOf(session: StoredSession): StoredSession {
+  const secretKey = session.secret_key ?? secretKeysByPayload.get(secretPayloadOf(session));
   return {
     ...session,
     access_token: '',
     refresh_token: '',
     session_id: '',
+    ...(secretKey ? { secret_key: secretKey } : {}),
   };
 }
 
@@ -149,9 +161,11 @@ beforeEach(() => {
   __resetSecureMigrationStateForTests();
   storage = createStorage();
   secure.secrets.clear();
+  secretKeysByPayload.clear();
   secure.readSecret.mockReset().mockImplementation(async (key: string) => secure.secrets.get(key) ?? null);
   secure.writeSecret.mockReset().mockImplementation(async (key: string, value: string) => {
     secure.secrets.set(key, value);
+    secretKeysByPayload.set(value, key);
   });
   secure.deleteSecret.mockReset().mockImplementation(async (key: string) => {
     secure.secrets.delete(key);
@@ -579,7 +593,7 @@ describe('logout coordination', () => {
       await vi.waitFor(() => expect(tauriFetch).toHaveBeenCalledTimes(1));
       await saveSession(reloggedIn);
       response.resolve(makeResponse(200, { success: true, data: {} }));
-      await pending;
+      await expect(pending).rejects.toThrow('Account changed during logout');
 
       expect(loadSession()).toEqual(metadataOf(reloggedIn));
       expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(metadataOf(reloggedIn));
@@ -1030,7 +1044,7 @@ describe('refresh coordination', () => {
     }
 
     await relogin;
-    await expect(pending).resolves.toEqual(reloggedIn);
+    await expect(pending).resolves.toEqual({ ...reloggedIn, secret_key: expect.any(String) });
     expect(loadSession()).toEqual(metadataOf(reloggedIn));
     expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(metadataOf(reloggedIn));
   });

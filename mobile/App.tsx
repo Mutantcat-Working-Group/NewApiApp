@@ -209,21 +209,49 @@ function AppContent() {
         controller.abort();
         if (loadError instanceof SessionExpiredError) {
           resetDashboard();
+          let removalResult: boolean | null = null;
+          let cleanupError: unknown = null;
           try {
-            await removeAccount(activeAccountId, activeSession);
-          } catch (cleanupError) {
+            removalResult = await removeAccount(activeAccountId, activeSession);
+          } catch (removeError) {
             // The UI must still leave the expired session even when local
             // metadata or secure-storage cleanup cannot complete right now.
-            console.warn('Unable to remove the expired account metadata', cleanupError);
+            cleanupError = removeError;
+            console.warn('Unable to remove the expired account metadata', removeError);
           }
           if (ticket !== refreshTokenRef.current) {
+            return;
+          }
+          if (removalResult === false) {
+            const [currentSessionResult, savedAccountsResult] = await Promise.allSettled([
+              loadSession(),
+              listAccounts(),
+            ]);
+            if (ticket !== refreshTokenRef.current) {
+              return;
+            }
+            const currentSession =
+              currentSessionResult.status === 'fulfilled' ? currentSessionResult.value : null;
+            const savedAccounts =
+              savedAccountsResult.status === 'fulfilled' ? savedAccountsResult.value : [];
+            setSession(currentSession);
+            setAccounts(savedAccounts);
+            if (currentSessionResult.status === 'rejected') {
+              const detail =
+                currentSessionResult.reason instanceof Error
+                  ? currentSessionResult.reason.message
+                  : String(currentSessionResult.reason);
+              setError(`账号状态已变化，但当前会话无法读取：${detail}`);
+            } else {
+              setError('账号状态已变化，已刷新当前登录状态。');
+            }
             return;
           }
           let savedAccounts: StoredSession[] = [];
           try {
             savedAccounts = await listAccounts();
-          } catch (cleanupError) {
-            console.warn('Unable to refresh the account list after session expiry', cleanupError);
+          } catch (accountListError) {
+            console.warn('Unable to refresh the account list after session expiry', accountListError);
           }
           if (ticket !== refreshTokenRef.current) {
             return;
@@ -232,7 +260,11 @@ function AppContent() {
           // doing so restarts this effect and loops on the missing secret.
           setSession(null);
           setAccounts(savedAccounts.filter((account) => accountIdOf(account) !== activeAccountId));
-          setError(loadError.message);
+          setError(
+            cleanupError instanceof Error
+              ? `无法清理失效会话：${cleanupError.message}`
+              : loadError.message,
+          );
           return;
         }
         if (loadError instanceof RateLimitError) {
@@ -267,12 +299,33 @@ function AppContent() {
         if (active) {
           setSecureStorageStatus(migrated);
         }
-        const [stored, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
+        const [sessionResult, accountsResult] = await Promise.allSettled([
+          loadSession(),
+          listAccounts(),
+        ]);
         if (!active) {
           return;
         }
-        setSession(stored);
-        setAccounts(savedAccounts);
+        if (accountsResult.status === 'fulfilled') {
+          setAccounts(accountsResult.value);
+        } else {
+          setAccounts([]);
+          setError(
+            accountsResult.reason instanceof Error
+              ? accountsResult.reason.message
+              : String(accountsResult.reason),
+          );
+        }
+        if (sessionResult.status === 'fulfilled') {
+          setSession(sessionResult.value);
+        } else {
+          setSession(null);
+          const detail =
+            sessionResult.reason instanceof Error
+              ? sessionResult.reason.message
+              : String(sessionResult.reason);
+          setError(`无法读取当前账号的安全会话：${detail}`);
+        }
       } catch (bootError) {
         if (active) {
           setError(bootError instanceof Error ? bootError.message : String(bootError));

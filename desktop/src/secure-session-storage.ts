@@ -1,3 +1,5 @@
+import { SessionNetworkError } from './session-errors';
+
 export type SecureStorageMigrationStatus = {
   secureWriteFailed: boolean;
   cleanupPending: boolean;
@@ -49,15 +51,25 @@ type SecretDeletionOutboxOptions = {
   referencedKeys(): Promise<Set<string>> | Set<string>;
 };
 
-function parseOutbox(raw: string | null): string[] {
-  if (!raw) return [];
+function readOutbox(raw: string | null): string[] {
+  if (raw === null) return [];
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return [...new Set(parsed.filter((key): key is string => typeof key === 'string' && key.length > 0))];
+    parsed = JSON.parse(raw) as unknown;
   } catch {
-    return [];
+    throw new SessionNetworkError(
+      'Malformed session secret-deletion outbox; preserving the original record',
+    );
   }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.some((key) => typeof key !== 'string' || key.length === 0)
+  ) {
+    throw new SessionNetworkError(
+      'Malformed session secret-deletion outbox; preserving the original record',
+    );
+  }
+  return [...new Set(parsed)];
 }
 
 /**
@@ -80,13 +92,16 @@ export class SecretDeletionOutbox {
     const additions = [...new Set([...keys].filter((key) => key.length > 0))];
     if (additions.length === 0) return true;
     try {
-      const existing = parseOutbox(await this.storage.getItem(PENDING_SECRET_DELETIONS_KEY));
+      const existing = readOutbox(await this.storage.getItem(PENDING_SECRET_DELETIONS_KEY));
       await this.storage.setItem(
         PENDING_SECRET_DELETIONS_KEY,
         JSON.stringify([...new Set([...existing, ...additions])]),
       );
       return true;
     } catch (error) {
+      if (error instanceof SessionNetworkError) {
+        throw error;
+      }
       console.warn('Unable to persist the pending secret-deletion outbox', error);
       return false;
     }
@@ -96,7 +111,7 @@ export class SecretDeletionOutbox {
     try {
       const raw = await this.storage.getItem(PENDING_SECRET_DELETIONS_KEY);
       if (raw === null) return;
-      const keys = parseOutbox(raw);
+      const keys = readOutbox(raw);
       if (keys.length === 0) {
         await this.storage.removeItem(PENDING_SECRET_DELETIONS_KEY);
         return;
@@ -124,6 +139,9 @@ export class SecretDeletionOutbox {
         await this.storage.removeItem(PENDING_SECRET_DELETIONS_KEY);
       }
     } catch (error) {
+      if (error instanceof SessionNetworkError) {
+        throw error;
+      }
       console.warn('Unable to flush the pending secret-deletion outbox', error);
     }
   }

@@ -2,7 +2,11 @@ import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
-import { __resetSecureMigrationStateForTests } from '../api';
+import {
+  NewApiClient,
+  SessionExpiredError,
+  __resetSecureMigrationStateForTests,
+} from '../api';
 
 const secure = vi.hoisted(() => ({
   secrets: new Map<string, string>(),
@@ -190,5 +194,82 @@ describe('App expired secure-session recovery', () => {
     expect(metadataWriteAttempts).toBe(1);
     expect(accountReads).toBeLessThanOrEqual(4);
     expect(emit).not.toHaveBeenCalled();
+  });
+
+  it('keeps a concurrent re-login visible when expiry cleanup loses its CAS', async () => {
+    const { fetch } = await import('@tauri-apps/plugin-http');
+    const { emit, listen } = await import('@tauri-apps/api/event');
+    vi.mocked(listen).mockResolvedValue(() => undefined);
+    vi.mocked(emit).mockResolvedValue(undefined);
+    const user = { id: 7, username: 'tester', display_name: 'Tester' };
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      const data =
+        path === '/api/status'
+          ? { version: 'test' }
+          : path === '/api/user/self'
+            ? user
+            : path.startsWith('/api/token/')
+              ? { items: [], total: 0 }
+              : {};
+      return {
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({ success: true, data }),
+      } as unknown as Response;
+    });
+    secure.secrets.set(
+      ACCOUNT_ID,
+      JSON.stringify({
+        access_token: 'old-token',
+        refresh_token: 'old-refresh',
+        session_id: 'old-session',
+      }),
+    );
+    secure.readSecret.mockImplementation(async (key: string) => {
+      accountReads += 1;
+      if (accountReads > 30) {
+        throw new Error('secure read limit exceeded');
+      }
+      return secure.secrets.get(key) ?? null;
+    });
+    vi.spyOn(NewApiClient.prototype, 'getSelf').mockImplementationOnce(async () => {
+      storage.values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: ACCOUNT_ID,
+          accounts: {
+            [ACCOUNT_ID]: {
+              baseUrl: SITE,
+              access_expires_at: 4_000_000_000,
+              secret_key: 'new-generation',
+              user,
+            },
+          },
+        }),
+      );
+      secure.secrets.set(
+        'new-generation',
+        JSON.stringify({
+          access_token: 'new-token',
+          refresh_token: 'new-refresh',
+          session_id: 'new-session',
+        }),
+      );
+      throw new SessionExpiredError('expired');
+    });
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+
+    const hosts = tree!.root.findAll((node) => typeof node.type === 'string').map((node) => node.type);
+    expect(hosts).toContain('dashboard');
+    expect(hosts).not.toContain('login');
+    expect(metadataWriteAttempts).toBe(0);
+    expect(accountReads).toBeLessThanOrEqual(30);
   });
 });

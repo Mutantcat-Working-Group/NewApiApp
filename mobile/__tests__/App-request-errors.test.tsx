@@ -273,7 +273,7 @@ describe('App current request errors', () => {
     const texts = tree!.root.findAllByType(RNText).map((node) => node.props.children);
     expect(texts).toContain('安全存储提示');
     expect(texts).toContain('安全存储不可用，旧数据已保留；下次启动将重试迁移与清理。');
-    expect(texts).toContain('session load failed');
+    expect(texts).toContain('无法读取当前账号的安全会话：session load failed');
   });
 
   test('shows a current network timeout and clears loading', async () => {

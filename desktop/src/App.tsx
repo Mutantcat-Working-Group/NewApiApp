@@ -406,21 +406,53 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
       }
       if (loadError instanceof SessionExpiredError) {
         resetDashboardData();
+        let removalResult: boolean | null = null;
+        let cleanupError: unknown = null;
         try {
           // This window is deliberately transitioning to logged-out. Suppress
           // the normal auto-switch event so another account cannot replace the
           // stale session before the state transition below commits.
-          await removeAccount(activeAccountId, session, { notify: false });
-        } catch (cleanupError) {
+          removalResult = await removeAccount(activeAccountId, session, { notify: false });
+        } catch (error) {
           // Missing secure material must not trap the window in a reload loop,
           // even when local metadata cleanup cannot complete right now.
-          console.warn('Unable to remove the expired account metadata', cleanupError);
+          cleanupError = error;
+          console.warn('Unable to remove the expired account metadata', error);
+        }
+        if (!requestGate.isCurrent(ticket)) {
+          return;
+        }
+        if (removalResult === false) {
+          let currentSession: StoredSession | null = null;
+          let savedAccounts: StoredSession[] = [];
+          try {
+            currentSession = loadSession();
+          } catch (reloadError) {
+            console.warn('Unable to reload the current session after a lost cleanup CAS', reloadError);
+          }
+          try {
+            savedAccounts = listAccounts();
+          } catch (reloadError) {
+            console.warn('Unable to reload accounts after a lost cleanup CAS', reloadError);
+          }
+          if (!requestGate.isCurrent(ticket)) {
+            return;
+          }
+          sessionRef.current = currentSession;
+          setSession(currentSession);
+          setAccounts(savedAccounts);
+          setError(
+            currentSession
+              ? '账号状态已变化，已刷新当前登录状态。'
+              : '账号状态已变化，但当前会话无法读取。',
+          );
+          return;
         }
         let savedAccounts: StoredSession[] = [];
         try {
           savedAccounts = listAccounts();
-        } catch (cleanupError) {
-          console.warn('Unable to refresh the account list after session expiry', cleanupError);
+        } catch (error) {
+          console.warn('Unable to refresh the account list after session expiry', error);
         }
         if (!requestGate.isCurrent(ticket)) {
           return;
@@ -430,7 +462,11 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
         sessionRef.current = null;
         setSession(null);
         setAccounts(savedAccounts.filter((account) => accountIdOf(account) !== activeAccountId));
-        setError(loadError.message);
+        setError(
+          cleanupError instanceof Error
+            ? `无法清理失效会话：${cleanupError.message}`
+            : loadError.message,
+        );
         return;
       }
       if (loadError instanceof RateLimitError) {

@@ -487,16 +487,121 @@ describe('mobile secure session storage', () => {
     expect(values.get(V3_KEY)).not.toContain('session-id');
   });
 
-  test('does not create v3 metadata when a new session secure write fails', async () => {
-    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+  test('keeps a new login in memory when the secure write fails', async () => {
+    const session = makeSession();
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValue(new Error('keychain unavailable'));
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    await expect(api.saveSession(makeSession())).rejects.toThrow();
+    await expect(api.saveSession(session)).resolves.toEqual(session);
 
+    await expect(api.loadSession()).resolves.toEqual(session);
+    await expect(api.listAccounts()).resolves.toEqual([session]);
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual(session);
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
     expect(values.has(V3_KEY)).toBe(false);
     expect(values.has(V2_KEY)).toBe(false);
+    expect([...values.values()].join('\n')).not.toContain('access-token');
+    expect([...values.values()].join('\n')).not.toContain('refresh-token');
+    expect(warn).toHaveBeenCalled();
+  });
+
+  test('clears a memory fallback when its account is removed', async () => {
+    const session = makeSession();
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(session)).resolves.toEqual(session);
+    await expect(api.removeAccount(ACCOUNT_ID)).resolves.toBe(true);
+
+    await expect(api.loadSession()).resolves.toBeNull();
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toBeNull();
+    await expect(api.listAccounts()).resolves.toEqual([]);
+  });
+
+  test('loses only the memory fallback after a restart', async () => {
+    const persisted = makeSession({ access_token: 'persisted-access' });
+    seedV3(persisted);
+    const login = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'memory-access',
+      refresh_token: 'memory-refresh',
+      session_id: 'memory-session',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const loginId = api.accountIdOf(login);
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(login)).resolves.toEqual(login);
+    await expect(api.loadSession()).resolves.toEqual(login);
+
+    api.__resetSecureMigrationStateForTests();
+
+    await expect(api.loadSession()).resolves.toEqual(persisted);
+    await expect(api.loadSessionById(loginId)).resolves.toBeNull();
+    await expect(api.listAccounts()).resolves.toEqual([
+      expect.objectContaining(metadataOf(persisted)),
+    ]);
+    expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(persisted));
+  });
+
+  test('retries memory sessions during migration after secure storage recovers', async () => {
+    const session = makeSession();
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(session)).resolves.toEqual(session);
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+
+    const metadata = readV3().accounts[ACCOUNT_ID];
+    expect(metadata).toEqual(metadataOf(session));
+    expect(keychain.get(serviceFor(metadata.secret_key as string))).toBe(secretOf(session));
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual({
+      ...session,
+      secret_key: expect.any(String),
+    });
+    expect(values.get(V3_KEY)).not.toContain('access-token');
+  });
+
+  test('retries other memory sessions after a later secure write succeeds', async () => {
+    const first = makeSession({ access_token: 'memory-access' });
+    const second = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'persisted-access',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const secondId = api.accountIdOf(second);
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(first)).resolves.toEqual(first);
+    await expect(api.saveSession(second)).resolves.toEqual(second);
+
+    expect(Object.keys(readV3().accounts)).toEqual(expect.arrayContaining([ACCOUNT_ID, secondId]));
+    expect(keychain.get(serviceFor(readV3().accounts[ACCOUNT_ID].secret_key as string))).toBe(
+      secretOf(first),
+    );
+    expect(keychain.get(serviceFor(readV3().accounts[secondId].secret_key as string))).toBe(
+      secretOf(second),
+    );
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual({
+      ...first,
+      secret_key: expect.any(String),
+    });
+    await expect(api.loadSessionById(secondId)).resolves.toEqual({
+      ...second,
+      secret_key: expect.any(String),
+    });
   });
 
   test('preserves v2 when migration succeeds but the new login secret write fails', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const existing = makeSession();
     const original = seedV2(existing);
     const login = makeSession({
@@ -511,13 +616,15 @@ describe('mobile secure session storage', () => {
       .mockResolvedValueOnce({ service: serviceFor(ACCOUNT_ID), storage: 'keychain' })
       .mockRejectedValueOnce(new Error('keychain unavailable'));
 
-    await expect(api.saveSession(login)).rejects.toThrow();
+    await expect(api.saveSession(login)).resolves.toEqual(login);
 
+    await expect(api.loadSession()).resolves.toEqual(login);
     expect(values.get(V2_KEY)).toBe(original);
     expect(values.has(V3_KEY)).toBe(false);
   });
 
   test('blocks plaintext normalization after a secure account-store write fails', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     const existing = makeSession();
     const legacyId = `${SITE}|alice`;
     const original = JSON.stringify({
@@ -536,8 +643,8 @@ describe('mobile secure session storage', () => {
       .mockResolvedValueOnce({ service: serviceFor(ACCOUNT_ID), storage: 'keychain' })
       .mockRejectedValueOnce(new Error('keychain unavailable'));
 
-    await expect(api.saveSession(login)).rejects.toThrow();
-    await expect(api.loadSession()).resolves.toEqual(existing);
+    await expect(api.saveSession(login)).resolves.toEqual(login);
+    await expect(api.loadSession()).resolves.toEqual(login);
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
     expect(values.get(V2_KEY)).toBe(original);
@@ -775,14 +882,16 @@ describe('mobile secure session storage', () => {
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
   });
 
-  test('keeps the old generation valid when an updated credential write fails', async () => {
+  test('keeps rotated credentials in memory when the updated secure write fails', async () => {
     const session = makeSession();
     const updated = makeSession({ access_token: 'updated-token' });
     seedV3(session);
     jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('write failed'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    await expect(api.storeSession(updated)).rejects.toThrow('write failed');
+    await expect(api.storeSession(updated)).resolves.toEqual(updated);
 
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual(updated);
     expect(Keychain.setGenericPassword).toHaveBeenCalledTimes(1);
     expect(Keychain.setGenericPassword).toHaveBeenCalledWith('session', secretOf(updated), {
       service: expect.not.stringContaining(encodeURIComponent(ACCOUNT_ID)),
@@ -790,6 +899,41 @@ describe('mobile secure session storage', () => {
     expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
     expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(session));
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  test('preserves the persisted generation when an unrelated account is removed', async () => {
+    const previous = makeSession();
+    const other = makeSession({
+      baseUrl: 'https://b.example',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const otherId = api.accountIdOf(other);
+    values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: {
+          [ACCOUNT_ID]: metadataOf(previous),
+          [otherId]: metadataOf(other),
+        },
+      }),
+    );
+    keychain.set(serviceFor(ACCOUNT_ID), secretOf(previous));
+    keychain.set(serviceFor(otherId), secretOf(other));
+    const updated = makeSession({ access_token: 'rotated-token' });
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('write failed'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.storeSession(updated)).resolves.toEqual(updated);
+    await expect(api.removeAccount(otherId)).resolves.toBe(true);
+    api.__resetSecureMigrationStateForTests();
+
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual(previous);
+    await expect(api.listAccounts()).resolves.toEqual([
+      expect.objectContaining(metadataOf(previous)),
+    ]);
+    expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(previous));
   });
 
   test('keeps the secure secret when deletion metadata persistence fails', async () => {

@@ -60,6 +60,12 @@ type PendingSecureSession = {
   activeAccountId?: string | null;
 };
 
+/** Newest credentials stay here only until secure persistence succeeds. */
+const memorySessions = new Map<string, StoredSession>();
+let memoryActiveAccountId: string | null = null;
+
+class SecureStorageWriteError extends SessionNetworkError {}
+
 type AccountStoreMigration =
   | {
       kind: 'accounts';
@@ -363,6 +369,8 @@ export function __resetRefreshCoordinatorForTests(): void {
 }
 
 export function __resetSecureMigrationStateForTests(): void {
+  memorySessions.clear();
+  memoryActiveAccountId = null;
   blockPlaintextPersistence = false;
   legacyCleanupPending = false;
 }
@@ -535,14 +543,58 @@ function metadataForStorage(session: StoredSession): Omit<StoredSession, 'access
   return metadata;
 }
 
-function serializeAccountStore(store: AccountStore): string {
-  if (store.version === 2) {
-    return JSON.stringify(store);
+/**
+ * Memory fallback sessions are runtime-only. Exclude them from ordinary
+ * metadata writes unless the caller has just persisted their secure secret.
+ */
+function accountStoreForPersistence(
+  store: AccountStore,
+  includeMemoryAccountIds: Iterable<string> = [],
+  persistedStore: AccountStore = emptyAccountStore(store.version),
+): AccountStore {
+  const included = new Set(includeMemoryAccountIds);
+  const accounts: AccountStore['accounts'] = {};
+  for (const [key, session] of Object.entries(store.accounts)) {
+    const id = accountIdOf(session);
+    if (memorySessions.has(id) && !included.has(id)) {
+      const persistedKey = findAccountKey(persistedStore, id);
+      if (persistedKey) {
+        accounts[persistedKey] = persistedStore.accounts[persistedKey];
+      }
+      continue;
+    }
+    accounts[key] = session;
+  }
+  let activeAccountId = store.activeAccountId;
+  if (activeAccountId) {
+    const active = store.accounts[activeAccountId];
+    const activeId = active ? accountIdOf(active) : null;
+    if (activeId && memorySessions.has(activeId) && !included.has(activeId)) {
+      activeAccountId = findAccountKey(persistedStore, activeId);
+    }
+    if (activeAccountId && !accounts[activeAccountId]) {
+      activeAccountId = null;
+    }
+  }
+  return { ...store, accounts, activeAccountId };
+}
+
+function serializeAccountStore(
+  store: AccountStore,
+  includeMemoryAccountIds: Iterable<string> = [],
+  persistedStore?: AccountStore,
+): string {
+  const persistentStore = accountStoreForPersistence(store, includeMemoryAccountIds, persistedStore);
+  if (persistentStore.version === 2) {
+    return JSON.stringify(persistentStore);
   }
   return JSON.stringify({
-    ...store,
+    ...persistentStore,
     accounts: Object.fromEntries(
-      Object.entries(store.accounts).map(([key, session]) => [key, metadataForStorage(session)]),
+      Object.entries(persistentStore.accounts).map(([key, session]) => [
+        key,
+        metadataForStorage(session),
+      ]),
     ),
   });
 }
@@ -602,12 +654,31 @@ function secureStorageError(error: unknown): SessionNetworkError {
   return new SessionNetworkError(`Unable to save sessions to system secure storage${detail}`);
 }
 
+function secureStorageWriteError(error: unknown): SecureStorageWriteError {
+  const detail = error instanceof Error ? `: ${error.message}` : '';
+  return new SecureStorageWriteError(`Unable to save sessions to system secure storage${detail}`);
+}
+
+function cacheMemorySession(session: StoredSession, makeActive: boolean, error: unknown): void {
+  const accountId = accountIdOf(session);
+  memorySessions.set(accountId, session);
+  if (makeActive) {
+    memoryActiveAccountId = accountId;
+  }
+  blockPlaintextPersistence = true;
+  console.warn('Unable to persist the newest session securely; keeping it in memory', error);
+}
+
 async function writeSecretAndRecordKey(key: string, value: string): Promise<void> {
   // Record the name first. If the credential write then fails, startup can
   // safely remove the idempotent manifest entry; the reverse order could leave
   // an untracked Keychain secret after app-data deletion.
   await addKnownSecretKey(key);
-  await writeSecret(key, value);
+  try {
+    await writeSecret(key, value);
+  } catch (error) {
+    throw secureStorageWriteError(error);
+  }
 }
 
 async function deleteSecretAndRecordKey(key: string): Promise<void> {
@@ -623,6 +694,9 @@ async function ensureSecureAccountStore(
     return await secureAccountStore(store, pending);
   } catch (error) {
     blockPlaintextPersistence = true;
+    if (error instanceof SecureStorageWriteError) {
+      throw error;
+    }
     throw secureStorageError(error);
   }
 }
@@ -691,7 +765,10 @@ async function secureAccountStore(
       }
     }
     await persistSecretDeletionIntent([...writtenKeys, ...legacySecretKeys]);
-    await writeAccountStore(secureStore);
+    await writeAccountStore(
+      secureStore,
+      Object.values(secureStore.accounts).map((session) => accountIdOf(session)),
+    );
   } catch (error) {
     await queueSecretDeletions(writtenKeys);
     throw error;
@@ -705,6 +782,15 @@ async function secureAccountStore(
   await flushSecretDeletions();
   await cleanupLegacyAccountKeys();
   blockPlaintextPersistence = false;
+  for (const session of Object.values(store.accounts)) {
+    const id = accountIdOf(session);
+    if (memorySessions.get(id) === session) {
+      memorySessions.delete(id);
+    }
+  }
+  if (memoryActiveAccountId && findAccountKey(secureStore, memoryActiveAccountId)) {
+    memoryActiveAccountId = null;
+  }
   return secureStore;
 }
 
@@ -965,15 +1051,100 @@ async function readAccountStore(options: { scheduleMigrations?: boolean } = {}):
   return emptyAccountStore();
 }
 
-async function writeAccountStore(store: AccountStore): Promise<void> {
-  assertPlaintextAccountStoreMutationAllowed(store);
-  if (store.version === 3) {
-    const existing = await AsyncStorage.getItem(ACCOUNTS_V3_KEY);
-    if (existing !== null && parseAccountStore(existing)?.version !== 3) {
-      throw new SessionNetworkError('Refusing to overwrite an invalid secure account store');
+async function readRuntimeAccountStore(
+  options: { scheduleMigrations?: boolean } = {},
+): Promise<AccountStore> {
+  const store = await readAccountStore(options);
+  if (memorySessions.size === 0) {
+    return store;
+  }
+  const accounts = { ...store.accounts };
+  for (const [accountId, session] of memorySessions) {
+    const key = findAccountKey(store, accountId) ?? accountId;
+    accounts[key] = session;
+  }
+  return { ...store, accounts };
+}
+
+/** Persist all runtime fallback sessions atomically, leaving failures in memory. */
+async function persistMemorySessions(): Promise<void> {
+  if (memorySessions.size === 0) {
+    return;
+  }
+  const diskStore = await readAccountStore({ scheduleMigrations: false });
+  const baseStore = diskStore.version === 2 ? await secureAccountStore(diskStore) : diskStore;
+  const secureStore: AccountStore = { ...baseStore, accounts: { ...baseStore.accounts } };
+  const entries = [...memorySessions.entries()];
+  const writtenKeys: string[] = [];
+  try {
+    for (const [accountId, session] of entries) {
+      const existingKey = findAccountKey(secureStore, accountId);
+      const previous = existingKey ? secureStore.accounts[existingKey] : null;
+      const previousKey = previous ? secretKeyOf(previous, accountIdOf(previous)) : null;
+      const secretKey = createSecretKey();
+      writtenKeys.push(secretKey);
+      await writeSecretAndRecordKey(secretKey, secretPayloadOf(session));
+      await persistSecretDeletionIntent([
+        secretKey,
+        ...(previousKey && previousKey !== secretKey ? [previousKey] : []),
+      ]);
+      if (existingKey && existingKey !== accountId) {
+        delete secureStore.accounts[existingKey];
+      }
+      secureStore.accounts[accountId] = metadataOf({ ...session, secret_key: secretKey });
+    }
+    if (memoryActiveAccountId) {
+      secureStore.activeAccountId = memoryActiveAccountId;
+    }
+    await writeAccountStore(
+      secureStore,
+      entries.map(([accountId]) => accountId),
+    );
+  } catch (error) {
+    await queueSecretDeletions(writtenKeys);
+    throw error;
+  }
+  for (const [accountId, session] of entries) {
+    if (memorySessions.get(accountId) === session) {
+      memorySessions.delete(accountId);
     }
   }
-  await AsyncStorage.setItem(accountStoreKey(store), serializeAccountStore(store));
+  memoryActiveAccountId = null;
+  await flushSecretDeletions();
+  blockPlaintextPersistence = false;
+}
+
+async function retryMemorySessionsAfterWrite(): Promise<void> {
+  if (memorySessions.size === 0) {
+    return;
+  }
+  try {
+    await persistMemorySessions();
+  } catch (error) {
+    blockPlaintextPersistence = true;
+    console.warn('Unable to retry in-memory sessions after a successful secure write', error);
+  }
+}
+
+async function writeAccountStore(
+  store: AccountStore,
+  includeMemoryAccountIds: Iterable<string> = [],
+): Promise<void> {
+  assertPlaintextAccountStoreMutationAllowed(store);
+  const key = accountStoreKey(store);
+  const existing = await AsyncStorage.getItem(key);
+  if (store.version === 3 && existing !== null && parseAccountStore(existing)?.version !== 3) {
+    throw new SessionNetworkError('Refusing to overwrite an invalid secure account store');
+  }
+  const persistedStore = existing ? parseAccountStore(existing) : null;
+  await AsyncStorage.setItem(
+    key,
+    serializeAccountStore(
+      store,
+      includeMemoryAccountIds,
+      persistedStore ?? emptyAccountStore(store.version),
+    ),
+  );
 }
 
 /** 迁移写入排在同一串行队列中，并在锁内重读快照，避免覆盖更新的账号状态。 */
@@ -994,7 +1165,13 @@ function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
           return;
         }
         await persistSecretDeletionIntent(migration.discardedSecretKeys ?? []);
-        await AsyncStorage.setItem(migration.key, serializeAccountStore(migration.store));
+        await AsyncStorage.setItem(
+          migration.key,
+          serializeAccountStore(
+            migration.store,
+            Object.values(migration.store.accounts).map((session) => accountIdOf(session)),
+          ),
+        );
         await flushSecretDeletions();
         return;
       }
@@ -1005,7 +1182,13 @@ function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
       ) {
         return;
       }
-      await AsyncStorage.setItem(migration.accountKey, serializeAccountStore(migration.store));
+      await AsyncStorage.setItem(
+        migration.accountKey,
+        serializeAccountStore(
+          migration.store,
+          Object.values(migration.store.accounts).map((session) => accountIdOf(session)),
+        ),
+      );
       await AsyncStorage.removeItem(LEGACY_SESSION_KEY);
     } catch {
       // 继续使用内存中的迁移结果；写入失败不能当成存储损坏并回退到单会话。
@@ -1022,6 +1205,7 @@ function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
  */
 export async function migrateLegacyAccountStore(): Promise<SecureStorageMigrationStatus> {
   return serializeAccountWrite(async () => {
+    await persistMemorySessions();
     const secureRaw = await AsyncStorage.getItem(ACCOUNTS_V3_KEY);
     if (secureRaw !== null) {
       const secureStore = parseAccountStore(secureRaw);
@@ -1093,13 +1277,16 @@ async function commitSession(
   // session object still carries the previous metadata key.
   const secretKey = createSecretKey();
   const versioned = { ...session, secret_key: secretKey };
+  if (memoryActiveAccountId === accountId) {
+    store.activeAccountId = accountId;
+  }
   store.accounts[accountId] = metadataOf(versioned);
   const previousKey = previous ? secretKeyOf(previous, accountIdOf(previous)) : null;
   try {
     await writeSecretAndRecordKey(secretKey, secretPayloadOf(versioned));
   } catch (error) {
     await queueSecretDeletions([secretKey]);
-    throw secureStorageError(error);
+    throw error instanceof SecureStorageWriteError ? error : secureStorageError(error);
   }
   const deletionKeys =
     previousKey && previousKey !== secretKey ? [secretKey, previousKey] : [secretKey];
@@ -1110,10 +1297,14 @@ async function commitSession(
     throw error;
   }
   try {
-    await writeAccountStore(store);
+    await writeAccountStore(store, [accountId]);
   } catch (error) {
     await queueSecretDeletions([secretKey]);
     throw error;
+  }
+  memorySessions.delete(accountId);
+  if (memoryActiveAccountId === accountId) {
+    memoryActiveAccountId = null;
   }
   await flushSecretDeletions();
 }
@@ -1130,6 +1321,11 @@ async function deleteSecretAndStore(
     await persistSecretDeletionIntent([resolvedInspection.key]);
   }
   await writeAccountStore(store);
+  const removedAccountId = accountIdOf(previous);
+  memorySessions.delete(removedAccountId);
+  if (memoryActiveAccountId === removedAccountId) {
+    memoryActiveAccountId = null;
+  }
   if (resolvedInspection.raw !== null) {
     try {
       await deleteSecretAndRecordKey(resolvedInspection.key);
@@ -1194,17 +1390,24 @@ async function removalCasMatches(
 }
 
 export async function listAccounts(): Promise<StoredSession[]> {
-  return Object.values((await readAccountStore()).accounts);
+  return Object.values((await readRuntimeAccountStore()).accounts);
 }
 
 export async function loadSession(): Promise<StoredSession | null> {
+  if (memoryActiveAccountId) {
+    const activeMemory = memorySessions.get(memoryActiveAccountId);
+    if (activeMemory) {
+      return activeMemory;
+    }
+  }
   const store = await readAccountStore();
-  const session = store.activeAccountId ? (store.accounts[store.activeAccountId] ?? null) : null;
+  const active = store.activeAccountId ? (store.accounts[store.activeAccountId] ?? null) : null;
+  const session = active ? (memorySessions.get(accountIdOf(active)) ?? active) : null;
   return reattachSecret(session);
 }
 
 export async function loadSessionById(accountId: string): Promise<StoredSession | null> {
-  const store = await readAccountStore();
+  const store = await readRuntimeAccountStore();
   const key = findAccountKey(store, accountId);
   return reattachSecret(key ? store.accounts[key] : null);
 }
@@ -1221,7 +1424,7 @@ export async function storeSession(
   options?: { preferSessionProfile?: boolean },
 ): Promise<StoredSession | null> {
   return serializeAccountWrite(async () => {
-    const store = await readAccountStore({ scheduleMigrations: false });
+    const store = await readRuntimeAccountStore({ scheduleMigrations: false });
     let nextSession = session;
     if (expected) {
       const expectedId = accountIdOf(expected);
@@ -1257,7 +1460,9 @@ export async function storeSession(
     const activeIsSameAccount = Boolean(
       activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, nextSession),
     );
-    const source = store.accounts[id] ?? (activeIsSameAccount ? activeEntry : null);
+    const sourceKey = findAccountKey(store, id);
+    const source =
+      (sourceKey ? store.accounts[sourceKey] : null) ?? (activeIsSameAccount ? activeEntry : null);
     const existing =
       store.version === 3 ? await reattachSecretOrThrow(source ?? null) : (source ?? null);
     if (!nextSession.access_token) {
@@ -1273,66 +1478,85 @@ export async function storeSession(
       };
     }
 
-    const current =
-      store.version === 3
-        ? store.accounts[id]
-          ? await reattachSecretOrThrow(store.accounts[id])
-          : activeIsSameAccount
-            ? existing
-            : null
-        : (store.accounts[id] ?? null);
+    const current = existing;
     const needsMigration = activeIsSameAccount;
-    if (current && sessionsEqual(current, nextSession) && !needsMigration) {
+    if (
+      current &&
+      sessionsEqual(current, nextSession) &&
+      !needsMigration &&
+      !memorySessions.has(id)
+    ) {
       if (store.version === 2) {
         await ensureSecureAccountStore(store);
       }
       return current;
     }
 
-    const oldActiveId = activeIsSameAccount ? store.activeAccountId : null;
-    if (store.version === 2) {
-      await ensureSecureAccountStore(store, {
-        accountId: id,
-        session: nextSession,
-        replacedKey: oldActiveId ?? undefined,
-        activeAccountId: oldActiveId ? id : store.activeAccountId,
-      });
-    } else {
-      const previous = existing ?? current;
-      const reuseSecret = Boolean(
-        previous && isSameAccount(previous, nextSession) && authStateEqual(previous, nextSession),
-      );
-      // 账号 id 优先使用用户 id，刷新可能把同一次登录写到新 key 上；跟着迁移，
-      // 否则活跃账号一直指向旧条目，看板就再也取不到它的令牌。
-      if (oldActiveId && oldActiveId !== id) {
-        delete store.accounts[oldActiveId];
-        store.activeAccountId = id;
-      }
-      if (reuseSecret && previous) {
-        const preservedKey =
-          previous.secret_key ??
-          (id === accountIdOf(previous) ? undefined : accountIdOf(previous));
-        store.accounts[id] = metadataOf({ ...nextSession, secret_key: preservedKey });
-        await writeAccountStore(store);
-        await flushSecretDeletions();
+    try {
+      const oldActiveId = activeIsSameAccount ? store.activeAccountId : null;
+      if (store.version === 2) {
+        await ensureSecureAccountStore(store, {
+          accountId: id,
+          session: nextSession,
+          replacedKey: oldActiveId ?? undefined,
+          activeAccountId: memoryActiveAccountId ?? (oldActiveId ? id : store.activeAccountId),
+        });
       } else {
-        await commitSession(store, id, nextSession, previous);
+        const previous = existing ?? current;
+        const reuseSecret = Boolean(
+          previous &&
+          !memorySessions.has(id) &&
+          isSameAccount(previous, nextSession) &&
+          authStateEqual(previous, nextSession),
+        );
+        // 账号 id 优先使用用户 id，刷新可能把同一次登录写到新 key 上；跟着迁移，
+        // 否则活跃账号一直指向旧条目，看板就再也取不到它的令牌。
+        if (oldActiveId && oldActiveId !== id) {
+          delete store.accounts[oldActiveId];
+          store.activeAccountId = id;
+        }
+        if (memoryActiveAccountId === id) {
+          store.activeAccountId = id;
+        }
+        if (reuseSecret && previous) {
+          const preservedKey =
+            previous.secret_key ??
+            (id === accountIdOf(previous) ? undefined : accountIdOf(previous));
+          store.accounts[id] = metadataOf({ ...nextSession, secret_key: preservedKey });
+          await writeAccountStore(store, [id]);
+          memorySessions.delete(id);
+          if (memoryActiveAccountId === id) {
+            memoryActiveAccountId = null;
+          }
+          await flushSecretDeletions();
+        } else {
+          await commitSession(store, id, nextSession, previous);
+        }
       }
+      await retryMemorySessionsAfterWrite();
+      return nextSession;
+    } catch (error) {
+      if (error instanceof SecureStorageWriteError) {
+        cacheMemorySession(nextSession, false, error);
+        return nextSession;
+      }
+      throw error;
     }
-    return nextSession;
   });
 }
 
-export async function saveSession(session: StoredSession | null): Promise<void> {
-  await serializeAccountWrite(async () => {
-    const store = await readAccountStore({ scheduleMigrations: false });
+export async function saveSession(session: StoredSession | null): Promise<StoredSession | null> {
+  return serializeAccountWrite(async () => {
+    const store = await readRuntimeAccountStore({ scheduleMigrations: false });
     if (session) {
       const id = accountIdOf(session);
       const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
       const activeIsSameAccount = Boolean(
         activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, session),
       );
-      const source = store.accounts[id] ?? (activeIsSameAccount ? activeEntry : null);
+      const sourceKey = findAccountKey(store, id);
+      const source =
+        (sourceKey ? store.accounts[sourceKey] : null) ?? (activeIsSameAccount ? activeEntry : null);
       const existing =
         store.version === 3 ? await reattachSecretOrThrow(source ?? null) : (source ?? null);
       let nextSession = session;
@@ -1348,66 +1572,98 @@ export async function saveSession(session: StoredSession | null): Promise<void> 
           session_id: existing.session_id,
         };
       }
-      const oldActiveId = activeIsSameAccount ? store.activeAccountId : null;
-      if (store.version === 2) {
-        await ensureSecureAccountStore(store, {
-          accountId: id,
-          session: nextSession,
-          replacedKey: oldActiveId ?? undefined,
-          activeAccountId: id,
-        });
-      } else {
-        const reuseSecret = Boolean(
-          existing && isSameAccount(existing, nextSession) && authStateEqual(existing, nextSession),
-        );
-        store.activeAccountId = id;
-        if (oldActiveId && oldActiveId !== id) {
-          delete store.accounts[oldActiveId];
-        }
-        if (reuseSecret && existing) {
-          const preservedKey =
-            existing.secret_key ??
-            (id === accountIdOf(existing) ? undefined : accountIdOf(existing));
-          store.accounts[id] = metadataOf({ ...nextSession, secret_key: preservedKey });
-          await writeAccountStore(store);
-          await flushSecretDeletions();
+      try {
+        const oldActiveId = activeIsSameAccount ? store.activeAccountId : null;
+        if (store.version === 2) {
+          await ensureSecureAccountStore(store, {
+            accountId: id,
+            session: nextSession,
+            replacedKey: oldActiveId ?? undefined,
+            activeAccountId: id,
+          });
         } else {
-          await commitSession(store, id, nextSession, existing);
+          const reuseSecret = Boolean(
+            existing &&
+            !memorySessions.has(id) &&
+            isSameAccount(existing, nextSession) &&
+            authStateEqual(existing, nextSession),
+          );
+          store.activeAccountId = id;
+          if (oldActiveId && oldActiveId !== id) {
+            delete store.accounts[oldActiveId];
+          }
+          if (reuseSecret && existing) {
+            const preservedKey =
+              existing.secret_key ??
+              (id === accountIdOf(existing) ? undefined : accountIdOf(existing));
+            store.accounts[id] = metadataOf({ ...nextSession, secret_key: preservedKey });
+            await writeAccountStore(store, [id]);
+            await flushSecretDeletions();
+          } else {
+            await commitSession(store, id, nextSession, existing);
+          }
         }
+        memorySessions.delete(id);
+        memoryActiveAccountId = null;
+        await retryMemorySessionsAfterWrite();
+        return nextSession;
+      } catch (error) {
+        if (error instanceof SecureStorageWriteError) {
+          cacheMemorySession(nextSession, true, error);
+          return nextSession;
+        }
+        throw error;
       }
-      return;
     }
 
-    const activeKey = store.activeAccountId;
-    const active = activeKey ? store.accounts[activeKey] : null;
+    const activeKey = memoryActiveAccountId
+      ? (findAccountKey(store, memoryActiveAccountId) ?? memoryActiveAccountId)
+      : store.activeAccountId;
+    const active = activeKey
+      ? (memoryActiveAccountId
+          ? memorySessions.get(memoryActiveAccountId)
+          : store.accounts[activeKey]) ?? store.accounts[activeKey] ?? null
+      : null;
     if (activeKey && active) {
       delete store.accounts[activeKey];
-      const remaining = Object.keys(store.accounts);
-      store.activeAccountId = remaining[0] ?? null;
+      if (store.activeAccountId === activeKey) {
+        const remaining = Object.keys(store.accounts).filter((key) => {
+          const sessionEntry = store.accounts[key];
+          return !memorySessions.has(accountIdOf(sessionEntry));
+        });
+        store.activeAccountId = remaining[0] ?? null;
+      }
       await deleteSecretAndStore(store, active);
       if (store.version === 2) {
         await ensureSecureAccountStore(store);
       }
-      return;
+      return null;
     }
     if (store.version === 2) {
       await ensureSecureAccountStore(store);
-      return;
+      return null;
     }
     await writeAccountStore(store);
     await flushSecretDeletions();
+    return null;
   });
 }
 
 export async function setActiveAccount(accountId: string): Promise<StoredSession | null> {
   return serializeAccountWrite(async () => {
-    const store = await readAccountStore({ scheduleMigrations: false });
-    assertPlaintextAccountStoreMutationAllowed(store);
+    const store = await readRuntimeAccountStore({ scheduleMigrations: false });
     const key = findAccountKey(store, accountId);
     if (!key) {
       return null;
     }
     const target = store.accounts[key];
+    const targetId = accountIdOf(target);
+    if (memorySessions.has(targetId)) {
+      memoryActiveAccountId = targetId;
+      return target.access_token ? target : await reattachSecretOrThrow(target);
+    }
+    assertPlaintextAccountStoreMutationAllowed(store);
+    memoryActiveAccountId = null;
     const session = store.version === 3 ? await reattachSecretOrThrow(target) : target;
     if (store.activeAccountId !== key) {
       store.activeAccountId = key;
@@ -1420,20 +1676,37 @@ export async function setActiveAccount(accountId: string): Promise<StoredSession
 
 export async function removeAccount(accountId: string, expected?: StoredSession): Promise<boolean> {
   return serializeAccountWrite(async () => {
-    const store = await readAccountStore({ scheduleMigrations: false });
+    const store = await readRuntimeAccountStore({ scheduleMigrations: false });
     const key = findAccountKey(store, accountId);
     if (!key) {
+      memorySessions.delete(accountId);
+      if (memoryActiveAccountId === accountId) {
+        memoryActiveAccountId = null;
+      }
       return true;
     }
-    assertPlaintextAccountStoreMutationAllowed(store);
     const previous = store.accounts[key];
+    if (store.version === 2 && blockPlaintextPersistence) {
+      const diskStore = await readAccountStore({ scheduleMigrations: false });
+      if (!findAccountKey(diskStore, accountId)) {
+        memorySessions.delete(accountId);
+        if (memoryActiveAccountId === accountId) {
+          memoryActiveAccountId = null;
+        }
+        return true;
+      }
+    }
+    assertPlaintextAccountStoreMutationAllowed(store);
     const inspection = await inspectSecret(previous);
     if (expected && !(await removalCasMatches(store, previous, expected, inspection))) {
       return false;
     }
     delete store.accounts[key];
     if (store.activeAccountId === key) {
-      const remaining = Object.keys(store.accounts);
+      const remaining = Object.keys(store.accounts).filter((remainingKey) => {
+        const sessionEntry = store.accounts[remainingKey];
+        return !memorySessions.has(accountIdOf(sessionEntry));
+      });
       store.activeAccountId = remaining[0] ?? null;
     }
     await deleteSecretAndStore(store, previous, inspection);
@@ -1493,20 +1766,18 @@ export class NewApiClient {
   }
 
   private async scopedSession(): Promise<StoredSession | null> {
-    const store = await readAccountStore();
+    const store = await readRuntimeAccountStore();
+    let session: StoredSession | null = null;
     if (this.accountId) {
       const key = findAccountKey(store, this.accountId);
-      if (!key) {
-        return null;
-      }
-      const direct = store.accounts[key];
-      return direct.access_token ? direct : await reattachSecretOrThrow(direct);
+      session = key ? store.accounts[key] : null;
+    } else if (memoryActiveAccountId) {
+      session = memorySessions.get(memoryActiveAccountId) ?? null;
+    } else {
+      const active = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
+      session = active ? (memorySessions.get(accountIdOf(active)) ?? active) : null;
     }
-    const active = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
-    if (!active) {
-      return null;
-    }
-    return active.access_token ? active : await reattachSecretOrThrow(active);
+    return session?.access_token ? session : await reattachSecretOrThrow(session);
   }
 
   /** 只清除失效会话所属的账号，不牵连其它账号。 */

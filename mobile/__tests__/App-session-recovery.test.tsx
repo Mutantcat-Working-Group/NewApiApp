@@ -4,7 +4,12 @@ import ReactTestRenderer from 'react-test-renderer';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Keychain from 'react-native-keychain';
 import App from '../App';
-import { __resetSecureMigrationStateForTests } from '../src/api';
+import LoginForm from '../src/components/LoginForm';
+import {
+  NewApiClient,
+  SessionExpiredError,
+  __resetSecureMigrationStateForTests,
+} from '../src/api';
 
 jest.mock('react-native-safe-area-context', () => ({
   SafeAreaProvider: ({ children }: { children: React.ReactNode }) => children,
@@ -161,5 +166,178 @@ describe('App expired secure-session recovery', () => {
     expect(metadataWriteAttempts).toBe(1);
     expect(accountReads).toBeLessThanOrEqual(6);
     expect(JSON.parse(values.get(V3_KEY)!).accounts[ACCOUNT_ID]).toBeDefined();
+  });
+
+  test('keeps a concurrent re-login visible when expiry cleanup loses its CAS', async () => {
+    const user = { id: 7, username: 'tester', display_name: 'Tester' };
+    global.fetch = jest.fn().mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      const data =
+        path === '/api/status'
+          ? { version: 'test' }
+          : path === '/api/user/self'
+            ? user
+            : path.startsWith('/api/token/')
+              ? { items: [], total: 0 }
+              : path === '/api/data/self'
+                ? []
+                : {};
+      return {
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({ success: true, data }),
+      };
+    });
+    keychain.set(
+      ACCOUNT_SERVICE,
+      JSON.stringify({
+        access_token: 'old-token',
+        refresh_token: 'old-refresh',
+        session_id: 'old-session',
+      }),
+    );
+    const newService = `${SERVICE}.${encodeURIComponent('new-generation')}`;
+    jest.mocked(Keychain.getGenericPassword).mockImplementation(async (options) => {
+      const service = options?.service ?? '';
+      if (service === ACCOUNT_SERVICE || service === newService) {
+        accountReads += 1;
+        if (accountReads > 12) {
+          throw new Error('secure read limit exceeded');
+        }
+      }
+      const password = keychain.get(service);
+      return password ? { username: 'session', password, service, storage: 'keychain' } : false;
+    });
+    jest.spyOn(NewApiClient.prototype, 'getSelf').mockImplementationOnce(async () => {
+      values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: ACCOUNT_ID,
+          accounts: {
+            [ACCOUNT_ID]: {
+              baseUrl: SITE,
+              access_expires_at: 4_000_000_000,
+              secret_key: 'new-generation',
+              user,
+            },
+          },
+        }),
+      );
+      keychain.set(
+        newService,
+        JSON.stringify({
+          access_token: 'new-token',
+          refresh_token: 'new-refresh',
+          session_id: 'new-session',
+        }),
+      );
+      throw new SessionExpiredError('expired');
+    });
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+
+    const texts = tree!.root.findAllByType(Text).map((node) => node.props.children);
+    expect(texts).toContain('dashboard');
+    expect(texts).not.toContain('login');
+    expect(metadataWriteAttempts).toBe(0);
+    expect(accountReads).toBeLessThanOrEqual(12);
+  });
+
+  test('boot keeps saved accounts visible when only the active secret is unreadable', async () => {
+    const secondSite = 'https://healthy.example';
+    const secondUserId = 8;
+    const secondAccountId = `${secondSite}|${secondUserId}`;
+    const secondService = `${SERVICE}.${encodeURIComponent(secondAccountId)}`;
+    const activeUser = { id: 7, username: 'tester', display_name: 'Tester' };
+    const healthyUser = { id: secondUserId, username: 'healthy', display_name: 'Healthy' };
+    values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: {
+          [ACCOUNT_ID]: {
+            baseUrl: SITE,
+            access_expires_at: 4_000_000_000,
+            user: activeUser,
+          },
+          [secondAccountId]: {
+            baseUrl: secondSite,
+            access_expires_at: 4_000_000_000,
+            user: healthyUser,
+          },
+        },
+      }),
+    );
+    keychain.set(
+      secondService,
+      JSON.stringify({
+        access_token: 'healthy-token',
+        refresh_token: 'healthy-refresh',
+        session_id: 'healthy-session',
+      }),
+    );
+    storage.setItem.mockImplementation(async (key, value) => {
+      if (key === V3_KEY) {
+        metadataWriteAttempts += 1;
+      }
+      values.set(key, value);
+    });
+    jest.mocked(Keychain.getGenericPassword).mockImplementation(async (options) => {
+      const service = options?.service ?? '';
+      if (service === ACCOUNT_SERVICE) {
+        throw new Error('keychain unavailable');
+      }
+      const password = keychain.get(service);
+      return password ? { username: 'session', password, service, storage: 'keychain' } : false;
+    });
+    global.fetch = jest.fn().mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      const data =
+        path === '/api/status'
+          ? { version: 'test' }
+          : path === '/api/user/self'
+            ? healthyUser
+            : path.startsWith('/api/token/')
+              ? { items: [], total: 0 }
+              : path === '/api/data/self'
+                ? []
+                : {};
+      return {
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({ success: true, data }),
+      };
+    });
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+
+    const login = tree!.root.findByType(LoginForm);
+    expect(login.props.notice).toMatch(/secure storage/i);
+    expect(login.props.accounts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ baseUrl: SITE, user: activeUser }),
+        expect.objectContaining({ baseUrl: secondSite, user: healthyUser }),
+      ]),
+    );
+
+    await ReactTestRenderer.act(async () => {
+      await login.props.onSwitchAccount(secondAccountId);
+      await drainMicrotasks();
+    });
+
+    const texts = tree!.root.findAllByType(Text).map((node) => node.props.children);
+    expect(texts).toContain('dashboard');
+    expect(texts).not.toContain('login');
+    expect(metadataWriteAttempts).toBe(1);
   });
 });

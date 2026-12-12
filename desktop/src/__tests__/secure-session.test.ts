@@ -32,6 +32,7 @@ const V2_KEY = 'newapi.accounts.v2';
 const V3_KEY = 'newapi.accounts.v3';
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const OUTBOX_KEY = 'newapi.pending-secret-deletions.v1';
+const TOMBSTONES_KEY = 'newapi.account-tombstones.v1';
 const PLAINTEXT_BLOCKED_KEY = 'newapi.plaintext-persistence-blocked.v1';
 const MEMORY_SESSION_ACCOUNTS_KEY = 'newapi.memory-session-accounts.v1';
 const SITE = 'https://a.example';
@@ -417,7 +418,7 @@ describe('desktop secure session storage', () => {
     expect(storage.values.has(V3_KEY)).toBe(false);
   });
 
-  it('rejects account removal after a failed secure migration without deleting secrets or rewriting v2', async () => {
+  it('durably removes a v2 account after a failed secure migration without rewriting v2', async () => {
     const active = makeSession();
     const other = makeSession({
       baseUrl: 'https://b.example',
@@ -427,6 +428,7 @@ describe('desktop secure session storage', () => {
     const otherId = api.accountIdOf(other);
     const original = seedV2Accounts(ACCOUNT_ID, {
       [ACCOUNT_ID]: active,
+      'legacy-alias': active,
       [otherId]: other,
     });
     secure.writeSecret
@@ -442,19 +444,91 @@ describe('desktop secure session storage', () => {
     expect(migratedKey).not.toBe(ACCOUNT_ID);
     expect(secure.secrets.get(migratedKey)).toBe(secretOf(active));
 
-    const removal = api.removeAccount(ACCOUNT_ID);
-    await expect(removal).rejects.toBeInstanceOf(api.SessionNetworkError);
-    await expect(removal).rejects.toThrow(/plaintext account storage/i);
+    await expect(api.removeAccount(ACCOUNT_ID)).resolves.toBe(true);
 
+    expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
     expect(secure.deleteSecret).not.toHaveBeenCalled();
     expect(secure.secrets.get(migratedKey)).toBe(secretOf(active));
     expect(storage.values.get(V2_KEY)).toBe(original);
     expect(storage.values.has(V3_KEY)).toBe(false);
-    expect(
-      storage.setItem.mock.calls.every(
-        ([key]) => key === OUTBOX_KEY || key === PLAINTEXT_BLOCKED_KEY,
-      ),
-    ).toBe(true);
+    expect(api.listAccounts()).toEqual([other]);
+    expect(api.loadSession()).toBeNull();
+    expect(api.loadSessionById(ACCOUNT_ID)).toBeNull();
+    expect(emit).toHaveBeenCalledWith('accounts-changed', {
+      source: expect.any(String),
+      ignoreSelf: undefined,
+    });
+
+    vi.resetModules();
+    const reloadedApi = await import('../api');
+    expect(reloadedApi.listAccounts()).toEqual([other]);
+    expect(reloadedApi.loadSession()).toBeNull();
+    expect(reloadedApi.loadSessionById(ACCOUNT_ID)).toBeNull();
+    expect(storage.values.get(V2_KEY)).toBe(original);
+  });
+
+  it('allows logout to tombstone a v2 account after a failed secure migration', async () => {
+    const session = makeSession();
+    const original = seedV2(session);
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.mocked(tauriFetch).mockRejectedValueOnce(new Error('offline'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
+    await expect(new api.NewApiClient(SITE, ACCOUNT_ID).logout()).resolves.toBeUndefined();
+
+    expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
+    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.has(V3_KEY)).toBe(false);
+    expect(api.listAccounts()).toEqual([]);
+    expect(api.loadSession()).toBeNull();
+  });
+
+  it('surfaces tombstone persistence failures without hiding the account', async () => {
+    const session = makeSession();
+    const original = seedV2(session);
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await api.migrateLegacyAccountStore();
+    storage.setItem.mockImplementation((key: string, value: string) => {
+      if (key === TOMBSTONES_KEY) {
+        throw new Error('tombstone storage unavailable');
+      }
+      storage.values.set(key, value);
+    });
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(/tombstone/i);
+
+    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.has(TOMBSTONES_KEY)).toBe(false);
+    expect(api.listAccounts()).toEqual([session]);
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it('clears an account tombstone after an explicit fresh login', async () => {
+    const session = makeSession();
+    const original = seedV2(session);
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await api.migrateLegacyAccountStore();
+    await api.removeAccount(ACCOUNT_ID);
+    expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
+
+    const login = makeSession({
+      access_token: 'fresh-login-token',
+      refresh_token: 'fresh-refresh-token',
+      session_id: 'fresh-session-id',
+    });
+    await expect(api.saveSession(login)).resolves.toEqual(login);
+
+    expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([]);
+    expect(storage.values.has(V2_KEY)).toBe(false);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(login));
+    expect(api.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(login));
+    expect(storage.values.get(V2_KEY)).not.toBe(original);
   });
 
   it('treats an absent account as removed while plaintext migration is blocked', async () => {

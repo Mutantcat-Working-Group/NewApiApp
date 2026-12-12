@@ -90,6 +90,7 @@ type AccountStoreMigration =
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const ACCOUNTS_V2_KEY = 'newapi.accounts.v2';
 const ACCOUNTS_V3_KEY = 'newapi.accounts.v3';
+const ACCOUNT_TOMBSTONES_KEY = 'newapi.account-tombstones.v1';
 
 const secretDeletionOutbox = new SecretDeletionOutbox({
   storage: {
@@ -115,6 +116,68 @@ function assertPlaintextAccountStoreMutationAllowed(store: AccountStore): void {
       'Refusing to modify plaintext account storage after a secure-storage failure; retry secure persistence first',
     );
   }
+}
+
+/** Canonical account ids only: tombstones never contain credential material. */
+async function readAccountTombstones(): Promise<Set<string>> {
+  let raw: string | null;
+  try {
+    raw = await AsyncStorage.getItem(ACCOUNT_TOMBSTONES_KEY);
+  } catch (error) {
+    const detail = error instanceof Error ? `: ${error.message}` : '';
+    throw new SessionNetworkError(`Unable to read account tombstones${detail}`);
+  }
+  if (raw === null) return new Set();
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      !Array.isArray(parsed) ||
+      parsed.some((accountId) => typeof accountId !== 'string' || accountId.length === 0)
+    ) {
+      throw new Error('invalid shape');
+    }
+    return new Set([...new Set(parsed)].sort());
+  } catch {
+    throw new SessionNetworkError('Unable to parse account tombstones; preserving fail-closed state');
+  }
+}
+
+async function writeAccountTombstones(accountIds: Iterable<string>): Promise<void> {
+  try {
+    await AsyncStorage.setItem(
+      ACCOUNT_TOMBSTONES_KEY,
+      JSON.stringify([...new Set(accountIds)].sort()),
+    );
+  } catch (error) {
+    const detail = error instanceof Error ? `: ${error.message}` : '';
+    throw new SessionNetworkError(`Unable to persist account tombstones${detail}`);
+  }
+}
+
+async function clearAccountTombstone(accountId: string): Promise<void> {
+  const tombstones = await readAccountTombstones();
+  if (!tombstones.delete(accountId)) return;
+  await writeAccountTombstones(tombstones);
+}
+
+function filterTombstonedAccounts(
+  store: AccountStore,
+  tombstones: ReadonlySet<string>,
+): AccountStore {
+  if (tombstones.size === 0) return store;
+  const accounts = Object.fromEntries(
+    Object.entries(store.accounts).filter(([, session]) => !tombstones.has(accountIdOf(session))),
+  );
+  const activeAccountId = store.activeAccountId && accounts[store.activeAccountId]
+    ? store.activeAccountId
+    : null;
+  if (
+    Object.keys(accounts).length === Object.keys(store.accounts).length &&
+    activeAccountId === store.activeAccountId
+  ) {
+    return store;
+  }
+  return { ...store, accounts, activeAccountId };
 }
 
 const PAGE_SIZE = 100;
@@ -1038,11 +1101,12 @@ async function readAccountStoreUnlocked(
   options: { scheduleMigrations?: boolean } = {},
 ): Promise<AccountStore> {
   const scheduleMigrations = options.scheduleMigrations !== false;
+  const tombstones = await readAccountTombstones();
   const secureRaw = await AsyncStorage.getItem(ACCOUNTS_V3_KEY);
   if (secureRaw !== null) {
     const secureStore = parseAccountStore(secureRaw);
     if (secureStore?.version === 3) {
-      const migration = migrateAccountKeys(secureStore);
+      const migration = migrateAccountKeys(filterTombstonedAccounts(secureStore, tombstones));
       if (migration.changed && scheduleMigrations) {
         scheduleAccountStoreMigration({
           kind: 'accounts',
@@ -1061,7 +1125,7 @@ async function readAccountStoreUnlocked(
   const raw = await AsyncStorage.getItem(ACCOUNTS_V2_KEY);
   const parsed = parseAccountStore(raw);
   if (parsed?.version === 2) {
-    const migration = migrateAccountKeys(parsed);
+    const migration = migrateAccountKeys(filterTombstonedAccounts(parsed, tombstones));
     if (migration.changed && scheduleMigrations && !blockPlaintextPersistence) {
       scheduleAccountStoreMigration({
         kind: 'accounts',
@@ -1081,16 +1145,17 @@ async function readAccountStoreUnlocked(
     const id = accountIdOf(legacy);
     store.accounts[id] = legacy;
     store.activeAccountId = id;
-    if (scheduleMigrations && !blockPlaintextPersistence) {
+    const filtered = filterTombstonedAccounts(store, tombstones);
+    if (filtered.activeAccountId && scheduleMigrations && !blockPlaintextPersistence) {
       scheduleAccountStoreMigration({
         kind: 'legacy-session',
         accountKey: ACCOUNTS_V2_KEY,
         accountSnapshot: raw,
         legacySnapshot: legacyRaw,
-        store,
+        store: filtered,
       });
     }
-    return store;
+    return filtered;
   }
   return emptyAccountStore();
 }
@@ -1112,7 +1177,7 @@ async function readRuntimeAccountStoreUnlocked(
     const key = findAccountKey(store, accountId) ?? accountId;
     accounts[key] = session;
   }
-  return { ...store, accounts };
+  return filterTombstonedAccounts({ ...store, accounts }, await readAccountTombstones());
 }
 
 function readRuntimeAccountStore(
@@ -1289,7 +1354,9 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
         console.warn('Cannot migrate sessions because the v3 account store is invalid');
         return { secureWriteFailed: true, cleanupPending: false };
       }
-      const migration = migrateAccountKeys(secureStore);
+      const migration = migrateAccountKeys(
+        filterTombstonedAccounts(secureStore, await readAccountTombstones()),
+      );
       if (migration.changed) {
         await persistSecretDeletionIntent(migration.discardedSecretKeys);
         await writeAccountStore(migration.store);
@@ -1494,6 +1561,9 @@ export async function listAccounts(): Promise<StoredSession[]> {
 }
 
 export async function loadSession(): Promise<StoredSession | null> {
+  if (memoryActiveAccountId && (await readAccountTombstones()).has(memoryActiveAccountId)) {
+    memoryActiveAccountId = null;
+  }
   if (memoryActiveAccountId) {
     const activeMemory = memorySessions.get(memoryActiveAccountId);
     if (activeMemory) {
@@ -1673,6 +1743,9 @@ export async function storeSession(
 
 export async function saveSession(session: StoredSession | null): Promise<StoredSession | null> {
   return serializeAccountWrite(async () => {
+    if (session?.access_token) {
+      await clearAccountTombstone(accountIdOf(session));
+    }
     const store = await readRuntimeAccountStoreUnlocked({ scheduleMigrations: false });
     if (session) {
       const id = accountIdOf(session);
@@ -1837,9 +1910,6 @@ export async function removeAccount(accountId: string, expected?: StoredSession)
       return true;
     }
     const matchingKeys = findAccountKeys(store, accountId);
-    // Ambiguous plaintext v2 collisions cannot yet be represented by secure
-    // migration, so retain the legacy single-record removal contract for v2.
-    const keys = store.version === 3 ? matchingKeys : [key];
     const previous = store.accounts[key];
     if (store.version === 2 && blockPlaintextPersistence) {
       const diskStore = await readAccountStoreUnlocked({ scheduleMigrations: false });
@@ -1850,7 +1920,27 @@ export async function removeAccount(accountId: string, expected?: StoredSession)
         }
         return true;
       }
+      if (
+        expected &&
+        (!isSameAccount(expected, previous) || !authStateEqual(expected, previous))
+      ) {
+        return false;
+      }
+      // Keep the fallback byte-for-byte intact; canonical ids hide every legacy alias.
+      const tombstones = await readAccountTombstones();
+      for (const matchingKey of matchingKeys) {
+        tombstones.add(accountIdOf(store.accounts[matchingKey]));
+      }
+      await writeAccountTombstones(tombstones);
+      forgetMemorySession(accountId);
+      if (memoryActiveAccountId === accountId) {
+        memoryActiveAccountId = null;
+      }
+      return true;
     }
+    // Ambiguous plaintext v2 collisions cannot yet be represented by secure
+    // migration, so retain the legacy single-record removal contract for v2.
+    const keys = store.version === 3 ? matchingKeys : [key];
     assertPlaintextAccountStoreMutationAllowed(store);
     const inspection = await inspectSecret(previous);
     if (expected && !(await removalCasMatches(store, previous, expected, inspection))) {

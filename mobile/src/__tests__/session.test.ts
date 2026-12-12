@@ -724,7 +724,7 @@ describe('refresh coordination', () => {
     const refreshedStore = values.get(ACCOUNTS_V3_KEY) as string;
     const refreshedSecret = keychain.get(serviceFor(CANONICAL_ID)) as string;
     seedSecureSession(session);
-    storage.getItem.mockImplementationOnce(async (key) => {
+    storage.getItem.mockImplementation(async (key) => {
       const staleValue = values.get(key) ?? null;
       if (key === ACCOUNTS_V3_KEY) {
         values.set(ACCOUNTS_V3_KEY, refreshedStore);

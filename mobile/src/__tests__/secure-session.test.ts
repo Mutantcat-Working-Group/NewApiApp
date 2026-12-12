@@ -81,8 +81,8 @@ function secretOf(session: StoredSession): string {
   });
 }
 
-function keychainKey(username: string): string {
-  return `${SERVICE}\u0000${username}`;
+function serviceFor(key: string): string {
+  return `${SERVICE}.${encodeURIComponent(key)}`;
 }
 
 function seedV2(session: StoredSession): string {
@@ -104,7 +104,7 @@ function seedV3(session: StoredSession): void {
       accounts: { [ACCOUNT_ID]: metadataOf(session) },
     }),
   );
-  keychain.set(keychainKey(ACCOUNT_ID), secretOf(session));
+  keychain.set(serviceFor(ACCOUNT_ID), secretOf(session));
 }
 
 function readV3(): {
@@ -136,19 +136,17 @@ beforeEach(() => {
     values.delete(key);
   });
   jest.mocked(Keychain.getGenericPassword).mockImplementation(async (options) => {
-    const username = (options as { username?: string } | undefined)?.username ?? '';
-    const password = keychain.get(keychainKey(username));
-    return password
-      ? { username, password, service: SERVICE, storage: 'keychain' }
-      : false;
+    const service = options?.service ?? '';
+    const password = keychain.get(service);
+    return password ? { username: 'session', password, service, storage: 'keychain' } : false;
   });
-  jest.mocked(Keychain.setGenericPassword).mockImplementation(async (username, password) => {
-    keychain.set(keychainKey(username), password);
-    return { service: SERVICE, storage: 'keychain' };
+  jest.mocked(Keychain.setGenericPassword).mockImplementation(async (_username, password, options) => {
+    const service = options?.service ?? '';
+    keychain.set(service, password);
+    return { service, storage: 'keychain' };
   });
   jest.mocked(Keychain.resetGenericPassword).mockImplementation(async (options) => {
-    const username = (options as { username?: string } | undefined)?.username ?? '';
-    keychain.delete(keychainKey(username));
+    keychain.delete(options?.service ?? '');
     return true;
   });
 });
@@ -184,8 +182,8 @@ describe('mobile secure session storage', () => {
     await expect(migrate()).resolves.toBe(true);
 
     expect(jest.mocked(Keychain.setGenericPassword).mock.calls).toEqual([
-      [ACCOUNT_ID, secretOf(first), { service: SERVICE }],
-      [secondId, secretOf(second), { service: SERVICE }],
+      ['session', secretOf(first), { service: serviceFor(ACCOUNT_ID) }],
+      ['session', secretOf(second), { service: serviceFor(secondId) }],
     ]);
     expect(values.has(V2_KEY)).toBe(false);
     expect(readV3()).toEqual({
@@ -227,8 +225,8 @@ describe('mobile secure session storage', () => {
     ).migrateLegacyAccountStore;
     await expect(migrate()).resolves.toBe(true);
 
-    expect(Keychain.setGenericPassword).toHaveBeenCalledWith(ACCOUNT_ID, secretOf(session), {
-      service: SERVICE,
+    expect(Keychain.setGenericPassword).toHaveBeenCalledWith('session', secretOf(session), {
+      service: serviceFor(ACCOUNT_ID),
     });
     expect(values.has(LEGACY_SESSION_KEY)).toBe(false);
     expect(values.has(V2_KEY)).toBe(false);
@@ -255,8 +253,8 @@ describe('mobile secure session storage', () => {
 
     await api.saveSession(session);
 
-    expect(Keychain.setGenericPassword).toHaveBeenCalledWith(ACCOUNT_ID, secretOf(session), {
-      service: SERVICE,
+    expect(Keychain.setGenericPassword).toHaveBeenCalledWith('session', secretOf(session), {
+      service: serviceFor(ACCOUNT_ID),
     });
     expect(values.has(V2_KEY)).toBe(false);
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
@@ -286,7 +284,7 @@ describe('mobile secure session storage', () => {
     });
     jest
       .mocked(Keychain.setGenericPassword)
-      .mockResolvedValueOnce({ service: SERVICE, storage: 'keychain' })
+      .mockResolvedValueOnce({ service: serviceFor(ACCOUNT_ID), storage: 'keychain' })
       .mockRejectedValueOnce(new Error('keychain unavailable'));
 
     await expect(api.saveSession(login)).rejects.toThrow();
@@ -311,8 +309,7 @@ describe('mobile secure session storage', () => {
     await expect(api.loadSession()).resolves.toEqual(session);
     await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual(session);
     expect(Keychain.getGenericPassword).toHaveBeenCalledWith({
-      service: SERVICE,
-      username: ACCOUNT_ID,
+      service: serviceFor(ACCOUNT_ID),
     });
   });
 
@@ -345,8 +342,8 @@ describe('mobile secure session storage', () => {
       user: profileOnly.user,
     });
 
-    expect(Keychain.setGenericPassword).toHaveBeenCalledWith(ACCOUNT_ID, secretOf(session), {
-      service: SERVICE,
+    expect(Keychain.setGenericPassword).toHaveBeenCalledWith('session', secretOf(session), {
+      service: serviceFor(ACCOUNT_ID),
     });
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(profileOnly));
   });
@@ -358,10 +355,9 @@ describe('mobile secure session storage', () => {
     await api.removeAccount(ACCOUNT_ID);
 
     expect(Keychain.resetGenericPassword).toHaveBeenCalledWith({
-      service: SERVICE,
-      username: ACCOUNT_ID,
+      service: serviceFor(ACCOUNT_ID),
     });
-    expect(keychain.has(keychainKey(ACCOUNT_ID))).toBe(false);
+    expect(keychain.has(serviceFor(ACCOUNT_ID))).toBe(false);
     expect(readV3().accounts).toEqual({});
   });
 
@@ -372,10 +368,9 @@ describe('mobile secure session storage', () => {
     await api.saveSession(null);
 
     expect(Keychain.resetGenericPassword).toHaveBeenCalledWith({
-      service: SERVICE,
-      username: ACCOUNT_ID,
+      service: serviceFor(ACCOUNT_ID),
     });
-    expect(keychain.has(keychainKey(ACCOUNT_ID))).toBe(false);
+    expect(keychain.has(serviceFor(ACCOUNT_ID))).toBe(false);
     expect(readV3().accounts).toEqual({});
   });
 });

@@ -123,8 +123,8 @@ function withoutUserId(session: StoredSession): StoredSession {
 let values: Map<string, string>;
 let keychain: Map<string, string>;
 
-function keychainKey(username: string): string {
-  return `${KEYCHAIN_SERVICE}\u0000${username}`;
+function serviceFor(key: string): string {
+  return `${KEYCHAIN_SERVICE}.${encodeURIComponent(key)}`;
 }
 
 beforeEach(() => {
@@ -139,19 +139,17 @@ beforeEach(() => {
     values.delete(key);
   });
   jest.mocked(Keychain.getGenericPassword).mockImplementation(async (options) => {
-    const username = (options as { username?: string } | undefined)?.username ?? '';
-    const password = keychain.get(keychainKey(username));
-    return password
-      ? { username, password, service: KEYCHAIN_SERVICE, storage: 'keychain' }
-      : false;
+    const service = options?.service ?? '';
+    const password = keychain.get(service);
+    return password ? { username: 'session', password, service, storage: 'keychain' } : false;
   });
-  jest.mocked(Keychain.setGenericPassword).mockImplementation(async (username, password) => {
-    keychain.set(keychainKey(username), password);
-    return { service: KEYCHAIN_SERVICE, storage: 'keychain' };
+  jest.mocked(Keychain.setGenericPassword).mockImplementation(async (_username, password, options) => {
+    const service = options?.service ?? '';
+    keychain.set(service, password);
+    return { service, storage: 'keychain' };
   });
   jest.mocked(Keychain.resetGenericPassword).mockImplementation(async (options) => {
-    const username = (options as { username?: string } | undefined)?.username ?? '';
-    keychain.delete(keychainKey(username));
+    keychain.delete(options?.service ?? '');
     return true;
   });
 });
@@ -187,7 +185,7 @@ function seedSecureSession(session: StoredSession): void {
       accounts: { [accountId]: storedMetadataOf(session) },
     }),
   );
-  keychain.set(keychainKey(accountId), secretOf(session));
+  keychain.set(serviceFor(accountId), secretOf(session));
 }
 
 function readStoredAccountStore(): AccountStoreFixture {
@@ -635,13 +633,13 @@ describe('refresh coordination', () => {
     });
     seedSecureSession(refreshed);
     const refreshedStore = values.get(ACCOUNTS_V3_KEY) as string;
-    const refreshedSecret = keychain.get(keychainKey(CANONICAL_ID)) as string;
+    const refreshedSecret = keychain.get(serviceFor(CANONICAL_ID)) as string;
     seedSecureSession(session);
     storage.getItem.mockImplementationOnce(async (key) => {
       const staleValue = values.get(key) ?? null;
       if (key === ACCOUNTS_V3_KEY) {
         values.set(ACCOUNTS_V3_KEY, refreshedStore);
-        keychain.set(keychainKey(CANONICAL_ID), refreshedSecret);
+        keychain.set(serviceFor(CANONICAL_ID), refreshedSecret);
       }
       return staleValue;
     });

@@ -1618,6 +1618,31 @@ describe('mobile secure session storage', () => {
       expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
     });
 
+    test('persists an in-memory duplicate collapse for an unchanged storeSession', async () => {
+      const session = makeSession({ secret_key: 'shared-generation' });
+      values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: 'legacy-alias',
+          accounts: {
+            [ACCOUNT_ID]: metadataOf(session),
+            'legacy-alias': metadataOf(session),
+          },
+        }),
+      );
+      keychain.set(serviceFor('shared-generation'), secretOf(session));
+
+      await expect(api.storeSession(session, session)).resolves.toEqual(session);
+
+      const stored = readV3();
+      expect(Object.keys(stored.accounts)).toEqual([ACCOUNT_ID]);
+      expect(stored.activeAccountId).toBe(ACCOUNT_ID);
+      expect(stored.accounts[ACCOUNT_ID].secret_key).toBe('shared-generation');
+      expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
+      expect(keychain.get(serviceFor('shared-generation'))).toBe(secretOf(session));
+    });
+
     test('deduplicates a missing selected generation using the canonical account id fallback', async () => {
       const session = makeSession();
       values.set(

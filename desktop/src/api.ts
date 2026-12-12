@@ -1612,7 +1612,16 @@ export async function storeSession(
     }
 
     const current = existing;
-    const needsMigration = activeIsSameAccount || matchingKeys.length > 1;
+    // Reads collapse identical v3 duplicates in memory. Compare against raw v3 so
+    // an unchanged session still persists that collapse.
+    const persistedStore =
+      store.version === 3 ? parseAccountStore(localStorage.getItem(ACCOUNTS_V3_KEY)) : null;
+    const persistedMatchingCount =
+      persistedStore?.version === 3 ? findAccountKeys(persistedStore, id).length : 0;
+    const hasPersistedDuplicates =
+      persistedMatchingCount > 1 && persistedMatchingCount > matchingKeys.length;
+    const needsMigration =
+      activeIsSameAccount || matchingKeys.length > 1 || hasPersistedDuplicates;
     // The dashboard's own success path writes the fresh user back. Broadcasting
     // that write makes the window reload the very request that produced it,
     // forever, and the site answers the loop with 429s. Nothing changed here,

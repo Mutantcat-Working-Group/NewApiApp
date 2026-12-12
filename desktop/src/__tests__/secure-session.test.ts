@@ -1760,6 +1760,31 @@ describe('desktop secure session storage', () => {
       expect(secure.deleteSecret).not.toHaveBeenCalled();
     });
 
+    it('persists an in-memory duplicate collapse for an unchanged storeSession', async () => {
+      const session = makeSession({ secret_key: 'shared-generation' });
+      storage.values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: 'legacy-alias',
+          accounts: {
+            [ACCOUNT_ID]: metadataOf(session),
+            'legacy-alias': metadataOf(session),
+          },
+        }),
+      );
+      secure.secrets.set('shared-generation', secretOf(session));
+
+      await expect(api.storeSession(session, session)).resolves.toEqual(session);
+
+      const stored = readV3();
+      expect(Object.keys(stored.accounts)).toEqual([ACCOUNT_ID]);
+      expect(stored.activeAccountId).toBe(ACCOUNT_ID);
+      expect(stored.accounts[ACCOUNT_ID].secret_key).toBe('shared-generation');
+      expect(secure.writeSecret).not.toHaveBeenCalled();
+      expect(secure.secrets.get('shared-generation')).toBe(secretOf(session));
+    });
+
     it('deduplicates a missing selected generation using the canonical account id fallback', async () => {
       const session = makeSession();
       storage.values.set(

@@ -1,0 +1,194 @@
+import React from 'react';
+import ReactTestRenderer from 'react-test-renderer';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import App from '../App';
+import { __resetSecureMigrationStateForTests } from '../api';
+
+const secure = vi.hoisted(() => ({
+  secrets: new Map<string, string>(),
+  readSecret: vi.fn(),
+  writeSecret: vi.fn(),
+  deleteSecret: vi.fn(),
+}));
+
+vi.mock('../secure-store', () => secure);
+vi.mock('@tauri-apps/plugin-http', () => ({ fetch: vi.fn() }));
+vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
+vi.mock('@tauri-apps/api/webviewWindow', () => ({
+  getCurrentWebviewWindow: () => ({ label: 'main' }),
+  WebviewWindow: class {},
+}));
+vi.mock('antd', () => ({
+  ConfigProvider: ({ children }: { children: React.ReactNode }) => children,
+  Alert: () => null,
+  message: { warning: vi.fn() },
+}));
+vi.mock('../hooks/useSleepWatchdog', () => ({ useSleepWatchdog: vi.fn() }));
+vi.mock('../cache', () => ({
+  cacheKey: vi.fn((accountId: string, name: string) => `${accountId}:${name}`),
+  readCache: vi.fn(() => null),
+  writeCache: vi.fn(),
+  clearCachePrefix: vi.fn(),
+}));
+vi.mock('../rate-limit', () => ({
+  acquireSlot: vi.fn().mockResolvedValue(undefined),
+  noteLimited: vi.fn(),
+  noteServed: vi.fn(),
+  releaseSlot: vi.fn(),
+  subscribeRateLimit: vi.fn(() => () => undefined),
+}));
+vi.mock('../components/Dashboard', () => ({
+  default: () => React.createElement('dashboard'),
+}));
+vi.mock('../components/LoginCard', () => ({
+  default: () => React.createElement('login'),
+}));
+vi.mock('../components/FloatingBalance', () => ({
+  default: () => React.createElement('balance'),
+}));
+
+const V3_KEY = 'newapi.accounts.v3';
+const SITE = 'https://relay.example';
+const ACCOUNT_ID = `${SITE}|7`;
+
+function createStorage() {
+  const values = new Map<string, string>();
+  return {
+    values,
+    getItem: vi.fn((key: string) => values.get(key) ?? null),
+    setItem: vi.fn((key: string, value: string) => {
+      if (key === V3_KEY) {
+        throw new Error('metadata write failed');
+      }
+      values.set(key, value);
+    }),
+    removeItem: vi.fn((key: string) => {
+      values.delete(key);
+    }),
+  };
+}
+
+function createLockManager() {
+  const tails = new Map<string, Promise<void>>();
+  return {
+    request: vi.fn(async <T,>(_name: string, callback: () => Promise<T>): Promise<T> => {
+      const previous = tails.get(_name) ?? Promise.resolve();
+      let release!: () => void;
+      const tail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      tails.set(_name, tail);
+      await previous;
+      try {
+        return await callback();
+      } finally {
+        release();
+        if (tails.get(_name) === tail) tails.delete(_name);
+      }
+    }),
+  };
+}
+
+async function drainMicrotasks(): Promise<void> {
+  for (let i = 0; i < 100; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe('App expired secure-session recovery', () => {
+  let tree: ReactTestRenderer.ReactTestRenderer | undefined;
+  let storage: ReturnType<typeof createStorage>;
+  let accountReads: number;
+  let metadataWriteAttempts: number;
+
+  beforeEach(() => {
+    __resetSecureMigrationStateForTests();
+    vi.clearAllMocks();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const originalError = console.error;
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      if (typeof args[0] === 'string' && args[0].includes('react-test-renderer is deprecated')) {
+        return;
+      }
+      originalError(...args);
+    });
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    storage = createStorage();
+    accountReads = 0;
+    metadataWriteAttempts = 0;
+    storage.values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: {
+          [ACCOUNT_ID]: {
+            baseUrl: SITE,
+            access_expires_at: 4_000_000_000,
+            user: { id: 7, username: 'tester', display_name: 'Tester' },
+          },
+        },
+      }),
+    );
+    const originalSetItem = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key, value) => {
+      if (key === V3_KEY) metadataWriteAttempts += 1;
+      return originalSetItem(key, value);
+    });
+    secure.secrets.clear();
+    secure.readSecret.mockReset().mockImplementation(async () => {
+      accountReads += 1;
+      if (accountReads > 9) {
+        throw new Error('secure read limit exceeded');
+      }
+      return null;
+    });
+    secure.writeSecret.mockReset().mockImplementation(async (key: string, value: string) => {
+      secure.secrets.set(key, value);
+    });
+    secure.deleteSecret.mockReset().mockImplementation(async (key: string) => {
+      secure.secrets.delete(key);
+    });
+    vi.stubGlobal('localStorage', storage);
+    vi.stubGlobal('navigator', { locks: createLockManager() });
+    vi.stubGlobal('window', {
+      setTimeout,
+      clearTimeout,
+      __TAURI_INTERNALS__: {},
+    });
+  });
+
+  afterEach(async () => {
+    await ReactTestRenderer.act(async () => {
+      tree?.unmount();
+    });
+    tree = undefined;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('logs out with bounded secure reads even when metadata cleanup fails', async () => {
+    const { fetch } = await import('@tauri-apps/plugin-http');
+    const { emit, listen } = await import('@tauri-apps/api/event');
+    vi.mocked(listen).mockResolvedValue(() => undefined);
+    vi.mocked(emit).mockResolvedValue(undefined);
+    vi.mocked(fetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({ success: true, data: { version: 'test' } }),
+    } as unknown as Response);
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+
+    const hosts = tree!.root.findAll((node) => typeof node.type === 'string').map((node) => node.type);
+    expect(hosts).toContain('login');
+    expect(hosts).not.toContain('dashboard');
+    expect(metadataWriteAttempts).toBe(1);
+    expect(accountReads).toBeLessThanOrEqual(4);
+    expect(emit).not.toHaveBeenCalled();
+  });
+});

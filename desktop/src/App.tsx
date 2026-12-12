@@ -406,8 +406,30 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
       }
       if (loadError instanceof SessionExpiredError) {
         resetDashboardData();
-        setSession(loadSession());
-        setAccounts(listAccounts());
+        try {
+          // This window is deliberately transitioning to logged-out. Suppress
+          // the normal auto-switch event so another account cannot replace the
+          // stale session before the state transition below commits.
+          await removeAccount(activeAccountId, session, { notify: false });
+        } catch (cleanupError) {
+          // Missing secure material must not trap the window in a reload loop,
+          // even when local metadata cleanup cannot complete right now.
+          console.warn('Unable to remove the expired account metadata', cleanupError);
+        }
+        let savedAccounts: StoredSession[] = [];
+        try {
+          savedAccounts = listAccounts();
+        } catch (cleanupError) {
+          console.warn('Unable to refresh the account list after session expiry', cleanupError);
+        }
+        if (!requestGate.isCurrent(ticket)) {
+          return;
+        }
+        // Do not write the stale metadata session back into state: the effect
+        // would immediately retry the same unreadable secret forever.
+        sessionRef.current = null;
+        setSession(null);
+        setAccounts(savedAccounts.filter((account) => accountIdOf(account) !== activeAccountId));
         setError(loadError.message);
         return;
       }

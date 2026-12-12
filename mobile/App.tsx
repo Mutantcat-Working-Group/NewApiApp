@@ -208,17 +208,31 @@ function AppContent() {
         }
         controller.abort();
         if (loadError instanceof SessionExpiredError) {
-          const [nextSession, savedAccounts] = await Promise.all([
-            loadSession(),
-            listAccounts(),
-          ]);
+          resetDashboard();
+          try {
+            await removeAccount(activeAccountId, activeSession);
+          } catch (cleanupError) {
+            // The UI must still leave the expired session even when local
+            // metadata or secure-storage cleanup cannot complete right now.
+            console.warn('Unable to remove the expired account metadata', cleanupError);
+          }
           if (ticket !== refreshTokenRef.current) {
             return;
           }
-          setSession(nextSession);
-          setAccounts(savedAccounts);
-          resetDashboard();
-          setError('登录状态已失效，请重新登录');
+          let savedAccounts: StoredSession[] = [];
+          try {
+            savedAccounts = await listAccounts();
+          } catch (cleanupError) {
+            console.warn('Unable to refresh the account list after session expiry', cleanupError);
+          }
+          if (ticket !== refreshTokenRef.current) {
+            return;
+          }
+          // Never put the same stale metadata session back into React state:
+          // doing so restarts this effect and loops on the missing secret.
+          setSession(null);
+          setAccounts(savedAccounts.filter((account) => accountIdOf(account) !== activeAccountId));
+          setError(loadError.message);
           return;
         }
         if (loadError instanceof RateLimitError) {

@@ -2,6 +2,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { encryptLoginPassword } from './crypto/login-crypto';
 import { deleteSecret, readSecret, writeSecret } from './secure-store';
 import {
+  addKnownSecretKey,
+  reconcileKnownSecretKeys,
+  removeKnownSecretKey,
+} from './secret-manifest';
+import {
   SecretDeletionOutbox,
   createSecretKey,
   secretKeyOf,
@@ -56,7 +61,13 @@ type PendingSecureSession = {
 };
 
 type AccountStoreMigration =
-  | { kind: 'accounts'; key: string; snapshot: string | null; store: AccountStore }
+  | {
+      kind: 'accounts';
+      key: string;
+      snapshot: string | null;
+      store: AccountStore;
+      discardedSecretKeys?: string[];
+    }
   | {
       kind: 'legacy-session';
       accountKey: string;
@@ -75,7 +86,7 @@ const secretDeletionOutbox = new SecretDeletionOutbox({
     setItem: (key, value) => AsyncStorage.setItem(key, value),
     removeItem: (key) => AsyncStorage.removeItem(key),
   },
-  deleteSecret,
+  deleteSecret: deleteSecretAndRecordKey,
   referencedKeys: readReferencedSecretKeys,
 });
 
@@ -591,6 +602,19 @@ function secureStorageError(error: unknown): SessionNetworkError {
   return new SessionNetworkError(`Unable to save sessions to system secure storage${detail}`);
 }
 
+async function writeSecretAndRecordKey(key: string, value: string): Promise<void> {
+  // Record the name first. If the credential write then fails, startup can
+  // safely remove the idempotent manifest entry; the reverse order could leave
+  // an untracked Keychain secret after app-data deletion.
+  await addKnownSecretKey(key);
+  await writeSecret(key, value);
+}
+
+async function deleteSecretAndRecordKey(key: string): Promise<void> {
+  await deleteSecret(key);
+  await removeKnownSecretKey(key);
+}
+
 async function ensureSecureAccountStore(
   store: AccountStore,
   pending?: PendingSecureSession,
@@ -647,14 +671,14 @@ async function secureAccountStore(
         continue;
       }
       const secretKey = createSecretKey();
-      await writeSecret(secretKey, secretPayloadOf(session));
       writtenKeys.push(secretKey);
+      await writeSecretAndRecordKey(secretKey, secretPayloadOf(session));
       secureStore.accounts[key] = { ...metadataOf(session), secret_key: secretKey };
     }
     if (pending) {
       const secretKey = createSecretKey();
-      await writeSecret(secretKey, secretPayloadOf(pending.session));
       writtenKeys.push(secretKey);
+      await writeSecretAndRecordKey(secretKey, secretPayloadOf(pending.session));
       if (pending.replacedKey) {
         delete secureStore.accounts[pending.replacedKey];
       }
@@ -684,7 +708,15 @@ async function secureAccountStore(
   return secureStore;
 }
 
-function migrateAccountKeys(store: AccountStore): { store: AccountStore; changed: boolean } {
+function secretGenerationOf(session: StoredSession): string {
+  return secretKeyOf(session, accountIdOf(session));
+}
+
+function migrateAccountKeys(store: AccountStore): {
+  store: AccountStore;
+  changed: boolean;
+  discardedSecretKeys: string[];
+} {
   const groups = new Map<string, Array<{ key: string; session: StoredSession }>>();
   for (const [key, session] of Object.entries(store.accounts)) {
     const id = accountIdOf(session);
@@ -697,14 +729,27 @@ function migrateAccountKeys(store: AccountStore): { store: AccountStore; changed
   }
 
   const accounts: AccountStore['accounts'] = {};
+  const discardedSecretKeys: string[] = [];
   for (const [id, entries] of groups) {
-    const first = entries[0];
-    if (entries.some((entry) => !sessionsEqual(first.session, entry.session))) {
-      // 一个规范 key 不能代表两个不同登录；整个 store 保持原样，避免部分覆盖。
-      return { store, changed: false };
+    const selected = entries.find((entry) => entry.key === store.activeAccountId) ?? entries[0];
+    const selectedGeneration = secretGenerationOf(selected.session);
+    if (
+      entries.some(
+        (entry) =>
+          secretGenerationOf(entry.session) !== selectedGeneration ||
+          !sessionsEqual(selected.session, entry.session),
+      )
+    ) {
+      // 一个规范 key 不能代表两个登录或两代 secret；整个 store 保持原样，
+      // 避免任何一代凭据被静默丢弃。
+      return { store, changed: false, discardedSecretKeys: [] };
     }
-    const selected = entries.find((entry) => entry.key === store.activeAccountId) ?? first;
     accounts[id] = selected.session;
+    for (const entry of entries) {
+      if (entry === selected) continue;
+      const generation = secretGenerationOf(entry.session);
+      if (generation !== selectedGeneration) discardedSecretKeys.push(generation);
+    }
   }
 
   const oldActive = store.activeAccountId ? store.accounts[store.activeAccountId] : undefined;
@@ -717,6 +762,7 @@ function migrateAccountKeys(store: AccountStore): { store: AccountStore; changed
   return {
     store: changed ? { ...store, accounts, activeAccountId } : store,
     changed,
+    discardedSecretKeys,
   };
 }
 
@@ -777,14 +823,18 @@ function parseAccountStore(raw: string | null): AccountStore | null {
 async function readReferencedSecretKeys(): Promise<Set<string>> {
   const referenced = new Set<string>();
   const secureRaw = await AsyncStorage.getItem(ACCOUNTS_V3_KEY);
-  const store = parseAccountStore(
-    secureRaw !== null ? secureRaw : await AsyncStorage.getItem(ACCOUNTS_V2_KEY),
-  );
-  if (!store || (secureRaw !== null ? store.version !== 3 : store.version !== 2)) {
+  const raw = secureRaw !== null ? secureRaw : await AsyncStorage.getItem(ACCOUNTS_V2_KEY);
+  if (raw === null) {
     return referenced;
   }
-  for (const [key, session] of Object.entries(store.accounts)) {
-    referenced.add(secretKeyOf(session, key));
+  const store = parseAccountStore(raw);
+  if (!store || (secureRaw !== null ? store.version !== 3 : store.version !== 2)) {
+    throw new SessionNetworkError(
+      'Unable to validate account metadata; preserving pending secret deletions',
+    );
+  }
+  for (const session of Object.values(store.accounts)) {
+    referenced.add(secretKeyOf(session, accountIdOf(session)));
   }
   return referenced;
 }
@@ -797,7 +847,7 @@ async function queueSecretDeletions(keys: Iterable<string>): Promise<void> {
   // attempt to remove the orphan rather than leaving a known credential behind.
   for (const key of unique) {
     try {
-      await deleteSecret(key);
+      await deleteSecretAndRecordKey(key);
     } catch (error) {
       console.warn('Unable to delete an orphaned session secret', key, error);
     }
@@ -817,7 +867,7 @@ async function deleteSecretBestEffort(key: string): Promise<void> {
   // cannot permanently orphan the retired credential.
   await queueSecretDeletions([key]);
   try {
-    await deleteSecret(key);
+    await deleteSecretAndRecordKey(key);
   } catch (error) {
     console.warn('Unable to delete an old session secret; it remains queued for retry', key, error);
   }
@@ -869,6 +919,7 @@ async function readAccountStore(options: { scheduleMigrations?: boolean } = {}):
           key: ACCOUNTS_V3_KEY,
           snapshot: secureRaw,
           store: migration.store,
+          discardedSecretKeys: migration.discardedSecretKeys,
         });
       }
       return migration.store;
@@ -887,6 +938,7 @@ async function readAccountStore(options: { scheduleMigrations?: boolean } = {}):
         key: ACCOUNTS_V2_KEY,
         snapshot: raw,
         store: migration.store,
+        discardedSecretKeys: migration.discardedSecretKeys,
       });
     }
     return migration.store;
@@ -941,7 +993,9 @@ function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
         ) {
           return;
         }
+        await persistSecretDeletionIntent(migration.discardedSecretKeys ?? []);
         await AsyncStorage.setItem(migration.key, serializeAccountStore(migration.store));
+        await flushSecretDeletions();
         return;
       }
       if (
@@ -968,29 +1022,40 @@ function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
  */
 export async function migrateLegacyAccountStore(): Promise<SecureStorageMigrationStatus> {
   return serializeAccountWrite(async () => {
-    await flushSecretDeletions();
     const secureRaw = await AsyncStorage.getItem(ACCOUNTS_V3_KEY);
     if (secureRaw !== null) {
-      if (parseAccountStore(secureRaw)?.version === 3) {
-        const cleaned = await cleanupLegacyAccountKeys();
-        return { secureWriteFailed: false, cleanupPending: !cleaned };
+      const secureStore = parseAccountStore(secureRaw);
+      if (secureStore?.version !== 3) {
+        console.warn('Cannot migrate sessions because the v3 account store is invalid');
+        return { secureWriteFailed: true, cleanupPending: false };
       }
-      console.warn('Cannot migrate sessions because the v3 account store is invalid');
-      return { secureWriteFailed: true, cleanupPending: false };
+      const migration = migrateAccountKeys(secureStore);
+      if (migration.changed) {
+        await persistSecretDeletionIntent(migration.discardedSecretKeys);
+        await writeAccountStore(migration.store);
+      }
+      await reconcileKnownSecretKeys(await readReferencedSecretKeys());
+      await flushSecretDeletions();
+      const cleaned = await cleanupLegacyAccountKeys();
+      return { secureWriteFailed: false, cleanupPending: !cleaned };
     }
 
     const legacyAccountRaw = await AsyncStorage.getItem(ACCOUNTS_V2_KEY);
     const legacySessionRaw = await AsyncStorage.getItem(LEGACY_SESSION_KEY);
     if (legacyAccountRaw === null && legacySessionRaw === null) {
+      await reconcileKnownSecretKeys([]);
+      await flushSecretDeletions();
       legacyCleanupPending = false;
       return { secureWriteFailed: false, cleanupPending: false };
     }
     const legacyStore = await readAccountStore({ scheduleMigrations: false });
-    if (legacyStore.version === 3) {
+    if (legacyStore.version !== 2) {
       console.warn('Cannot migrate sessions because the legacy account store is invalid');
       return { secureWriteFailed: true, cleanupPending: false };
     }
+    await flushSecretDeletions();
     await secureAccountStore(legacyStore);
+    await reconcileKnownSecretKeys(await readReferencedSecretKeys());
     return { secureWriteFailed: false, cleanupPending: legacyCleanupPending };
   }).catch((error: unknown) => {
     blockPlaintextPersistence = true;
@@ -1031,7 +1096,7 @@ async function commitSession(
   store.accounts[accountId] = metadataOf(versioned);
   const previousKey = previous ? secretKeyOf(previous, accountIdOf(previous)) : null;
   try {
-    await writeSecret(secretKey, secretPayloadOf(versioned));
+    await writeSecretAndRecordKey(secretKey, secretPayloadOf(versioned));
   } catch (error) {
     await queueSecretDeletions([secretKey]);
     throw secureStorageError(error);
@@ -1067,11 +1132,20 @@ async function deleteSecretAndStore(
   await writeAccountStore(store);
   if (resolvedInspection.raw !== null) {
     try {
-      await deleteSecret(resolvedInspection.key);
+      await deleteSecretAndRecordKey(resolvedInspection.key);
     } catch (error) {
       const detail = error instanceof Error ? `: ${error.message}` : '';
       throw new SessionNetworkError(
         `Account metadata was removed, but the session secret could not be deleted from system secure storage${detail}`,
+      );
+    }
+  } else {
+    try {
+      await removeKnownSecretKey(resolvedInspection.key);
+    } catch (error) {
+      const detail = error instanceof Error ? `: ${error.message}` : '';
+      throw new SessionNetworkError(
+        `Account metadata was removed, but the known secret-key manifest could not be updated${detail}`,
       );
     }
   }
@@ -1525,8 +1599,18 @@ export class NewApiClient {
     init: Parameters<NewApiClient['rawRequest']>[1] & { auth?: boolean } = {},
   ): Promise<T> {
     const sendInit = { method: init.method, headers: init.headers, body: init.body };
+    if (init.auth === false) {
+      const response = await this.rawRequest(path, sendInit);
+      if (response.status === 429) {
+        throw new RateLimitError(retryAfterMsOf(response.headers));
+      }
+      if (!response.data.success) {
+        throw new Error(response.data.message || `请求失败 (${response.status})`);
+      }
+      return response.data.data as T;
+    }
     const session = await this.scopedSession();
-    if (init.auth !== false && !session?.access_token) {
+    if (!session?.access_token) {
       // 照样发出去只会换来 new-api 的“未登录且未提供 access token”，
       // 那句话会原样变成界面上刺眼的红色提示。
       throw new SessionExpiredError();

@@ -66,7 +66,13 @@ type PendingSecureSession = {
 };
 
 type AccountStoreMigration =
-  | { kind: 'accounts'; key: string; snapshot: string | null; store: AccountStore }
+  | {
+      kind: 'accounts';
+      key: string;
+      snapshot: string | null;
+      store: AccountStore;
+      discardedSecretKeys?: string[];
+    }
   | {
       kind: 'legacy-session';
       accountKey: string;
@@ -640,7 +646,15 @@ async function secureAccountStore(
   return secureStore;
 }
 
-function migrateAccountKeys(store: AccountStore): { store: AccountStore; changed: boolean } {
+function secretGenerationOf(session: StoredSession): string {
+  return secretKeyOf(session, accountIdOf(session));
+}
+
+function migrateAccountKeys(store: AccountStore): {
+  store: AccountStore;
+  changed: boolean;
+  discardedSecretKeys: string[];
+} {
   const groups = new Map<string, Array<{ key: string; session: StoredSession }>>();
   for (const [key, session] of Object.entries(store.accounts)) {
     const id = accountIdOf(session);
@@ -653,15 +667,27 @@ function migrateAccountKeys(store: AccountStore): { store: AccountStore; changed
   }
 
   const accounts: AccountStore['accounts'] = {};
+  const discardedSecretKeys: string[] = [];
   for (const [id, entries] of groups) {
-    const first = entries[0];
-    if (entries.some((entry) => !sessionsEqual(first.session, entry.session))) {
-      // A canonical key cannot represent two different logins. Leave the
-      // entire store untouched so no session is partially overwritten.
-      return { store, changed: false };
+    const selected = entries.find((entry) => entry.key === store.activeAccountId) ?? entries[0];
+    const selectedGeneration = secretGenerationOf(selected.session);
+    if (
+      entries.some(
+        (entry) =>
+          secretGenerationOf(entry.session) !== selectedGeneration ||
+          !sessionsEqual(selected.session, entry.session),
+      )
+    ) {
+      // A canonical key cannot represent two logins or two secret generations.
+      // Leave the entire store untouched so neither credential is orphaned.
+      return { store, changed: false, discardedSecretKeys: [] };
     }
-    const selected = entries.find((entry) => entry.key === store.activeAccountId) ?? first;
     accounts[id] = selected.session;
+    for (const entry of entries) {
+      if (entry === selected) continue;
+      const generation = secretGenerationOf(entry.session);
+      if (generation !== selectedGeneration) discardedSecretKeys.push(generation);
+    }
   }
 
   const oldActive = store.activeAccountId ? store.accounts[store.activeAccountId] : undefined;
@@ -674,6 +700,7 @@ function migrateAccountKeys(store: AccountStore): { store: AccountStore; changed
   return {
     store: changed ? { ...store, accounts, activeAccountId } : store,
     changed,
+    discardedSecretKeys,
   };
 }
 
@@ -734,14 +761,18 @@ function parseAccountStore(raw: string | null): AccountStore | null {
 function readReferencedSecretKeys(): Set<string> {
   const referenced = new Set<string>();
   const secureRaw = localStorage.getItem(ACCOUNTS_V3_KEY);
-  const store = parseAccountStore(
-    secureRaw !== null ? secureRaw : localStorage.getItem(ACCOUNTS_V2_KEY),
-  );
-  if (!store || (secureRaw !== null ? store.version !== 3 : store.version !== 2)) {
+  const raw = secureRaw !== null ? secureRaw : localStorage.getItem(ACCOUNTS_V2_KEY);
+  if (raw === null) {
     return referenced;
   }
-  for (const [key, session] of Object.entries(store.accounts)) {
-    referenced.add(secretKeyOf(session, key));
+  const store = parseAccountStore(raw);
+  if (!store || (secureRaw !== null ? store.version !== 3 : store.version !== 2)) {
+    throw new SessionNetworkError(
+      'Unable to validate account metadata; preserving pending secret deletions',
+    );
+  }
+  for (const session of Object.values(store.accounts)) {
+    referenced.add(secretKeyOf(session, accountIdOf(session)));
   }
   return referenced;
 }
@@ -826,6 +857,7 @@ function readAccountStore(options: { scheduleMigrations?: boolean } = {}): Accou
           key: ACCOUNTS_V3_KEY,
           snapshot: secureRaw,
           store: migration.store,
+          discardedSecretKeys: migration.discardedSecretKeys,
         });
       }
       return migration.store;
@@ -844,6 +876,7 @@ function readAccountStore(options: { scheduleMigrations?: boolean } = {}): Accou
         key: ACCOUNTS_V2_KEY,
         snapshot: raw,
         store: migration.store,
+        discardedSecretKeys: migration.discardedSecretKeys,
       });
     }
     return migration.store;
@@ -910,7 +943,9 @@ function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
           ) {
             return;
           }
+          await persistSecretDeletionIntent(migration.discardedSecretKeys ?? []);
           localStorage.setItem(migration.key, JSON.stringify(migration.store));
+          await flushSecretDeletions();
           return;
         }
         if (
@@ -971,28 +1006,36 @@ async function withAccountStoreLock<T>(mutation: () => T | Promise<T>): Promise<
 export async function migrateLegacyAccountStore(): Promise<SecureStorageMigrationStatus> {
   try {
     return await withAccountStoreLock(async () => {
-      await flushSecretDeletions();
       const secureRaw = localStorage.getItem(ACCOUNTS_V3_KEY);
       if (secureRaw !== null) {
-        if (parseAccountStore(secureRaw)?.version === 3) {
-          const cleaned = cleanupLegacyAccountKeys();
-          return { secureWriteFailed: false, cleanupPending: !cleaned };
+        const secureStore = parseAccountStore(secureRaw);
+        if (secureStore?.version !== 3) {
+          console.warn('Cannot migrate sessions because the v3 account store is invalid');
+          return { secureWriteFailed: true, cleanupPending: false };
         }
-        console.warn('Cannot migrate sessions because the v3 account store is invalid');
-        return { secureWriteFailed: true, cleanupPending: false };
+        const migration = migrateAccountKeys(secureStore);
+        if (migration.changed) {
+          await persistSecretDeletionIntent(migration.discardedSecretKeys);
+          writeAccountStore(migration.store);
+        }
+        await flushSecretDeletions();
+        const cleaned = cleanupLegacyAccountKeys();
+        return { secureWriteFailed: false, cleanupPending: !cleaned };
       }
 
       const legacyAccountRaw = localStorage.getItem(ACCOUNTS_V2_KEY);
       const legacySessionRaw = localStorage.getItem(LEGACY_SESSION_KEY);
       if (legacyAccountRaw === null && legacySessionRaw === null) {
+        await flushSecretDeletions();
         legacyCleanupPending = false;
         return { secureWriteFailed: false, cleanupPending: false };
       }
       const legacyStore = readAccountStore({ scheduleMigrations: false });
-      if (legacyStore.version === 3) {
+      if (legacyStore.version !== 2) {
         console.warn('Cannot migrate sessions because the legacy account store is invalid');
         return { secureWriteFailed: true, cleanupPending: false };
       }
+      await flushSecretDeletions();
       await secureAccountStore(legacyStore);
       notifyAccountsChanged();
       return { secureWriteFailed: false, cleanupPending: legacyCleanupPending };
@@ -1062,6 +1105,7 @@ async function deleteSecretAndStore(
   store: AccountStore,
   previous: StoredSession,
   inspection?: SecretInspection,
+  notify = true,
 ): Promise<void> {
   // The metadata write is the commit point. A missing secret is already clean;
   // a rejected read must abort before metadata is changed.
@@ -1069,7 +1113,7 @@ async function deleteSecretAndStore(
   if (resolvedInspection.raw !== null) {
     await persistSecretDeletionIntent([resolvedInspection.key]);
   }
-  writeAccountStore(store);
+  writeAccountStore(store, notify);
   if (resolvedInspection.raw !== null) {
     try {
       await deleteSecret(resolvedInspection.key);
@@ -1351,7 +1395,11 @@ export async function setActiveAccount(accountId: string): Promise<StoredSession
   });
 }
 
-export async function removeAccount(accountId: string, expected?: StoredSession): Promise<boolean> {
+export async function removeAccount(
+  accountId: string,
+  expected?: StoredSession,
+  options: { notify?: boolean } = {},
+): Promise<boolean> {
   return withAccountStoreLock(async () => {
     const store = readAccountStore({ scheduleMigrations: false });
     const key = findAccountKey(store, accountId);
@@ -1369,7 +1417,7 @@ export async function removeAccount(accountId: string, expected?: StoredSession)
       const remaining = Object.keys(store.accounts);
       store.activeAccountId = remaining[0] ?? null;
     }
-    await deleteSecretAndStore(store, previous, inspection);
+    await deleteSecretAndStore(store, previous, inspection, options.notify);
     return true;
   });
 }
@@ -1571,8 +1619,18 @@ export class NewApiClient {
     init: Parameters<NewApiClient['rawRequest']>[1] & { auth?: boolean } = {},
   ): Promise<T> {
     const sendInit = { method: init.method, headers: init.headers, body: init.body };
+    if (init.auth === false) {
+      const response = await this.rawRequest(path, sendInit);
+      if (response.status === 429) {
+        throw new RateLimitError(retryAfterMsOf(response.headers));
+      }
+      if (!response.data.success) {
+        throw new Error(response.data.message || `Request failed (${response.status})`);
+      }
+      return response.data.data as T;
+    }
     const session = await this.scopedSession();
-    if (init.auth !== false && !session?.access_token) {
+    if (!session?.access_token) {
       // Sending it anyway would only earn new-api's "未登录且未提供 access token"
       // reply, which used to surface as a raw red banner on the dashboard.
       throw new SessionExpiredError();

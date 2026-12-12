@@ -969,7 +969,186 @@ describe('desktop secure session storage', () => {
     },
   );
 
+  it('preserves the canonical active credential when a legacy v3 map key is queued after restart', async () => {
+    const session = makeSession();
+    storage.values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: 'legacy-map-key',
+        accounts: { 'legacy-map-key': metadataOf(session) },
+      }),
+    );
+    secure.secrets.set(ACCOUNT_ID, secretOf(session));
+    storage.values.set(OUTBOX_KEY, JSON.stringify([ACCOUNT_ID]));
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+
+    expect(secure.deleteSecret).not.toHaveBeenCalledWith(ACCOUNT_ID);
+    expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+    expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+  });
+
+  it('preserves the outbox and queued secrets when authoritative v3 metadata is invalid', async () => {
+    storage.values.set(V3_KEY, '{invalid-json');
+    storage.values.set(OUTBOX_KEY, JSON.stringify(['orphan-generation']));
+    secure.secrets.set('orphan-generation', 'orphan-secret');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
+
+    expect(storage.values.get(OUTBOX_KEY)).toBe(JSON.stringify(['orphan-generation']));
+    expect(secure.deleteSecret).not.toHaveBeenCalled();
+    expect(secure.secrets.get('orphan-generation')).toBe('orphan-secret');
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it('serves public status without resolving an unreadable active secret', async () => {
+    const session = makeSession();
+    seedV3(session);
+    secure.readSecret.mockRejectedValue(new Error('keychain unavailable'));
+    vi.mocked(tauriFetch).mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({ success: true, data: { version: 'test' } }),
+    } as unknown as Response);
+
+    await expect(new api.NewApiClient(SITE, ACCOUNT_ID).getStatus()).resolves.toEqual({ version: 'test' });
+
+    expect(secure.readSecret).not.toHaveBeenCalled();
+    expect(tauriFetch).toHaveBeenCalledWith(
+      `${SITE}/api/status`,
+      expect.objectContaining({ headers: expect.not.objectContaining({ Authorization: expect.anything() }) }),
+    );
+  });
+
+  it('allows password login without reading an unrelated unreadable active secret', async () => {
+    const active = makeSession();
+    seedV3(active);
+    secure.readSecret.mockRejectedValue(new Error('keychain unavailable'));
+    vi.mocked(tauriFetch)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({
+          success: true,
+          data: { password_login_enabled: true, password_login_encryption_enabled: false },
+        }),
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({
+          success: true,
+          data: {
+            access_token: 'new-login-token',
+            access_expires_at: 4_000_000_000,
+            user: makeUser({ id: 8, username: 'bob' }),
+          },
+        }),
+      } as unknown as Response);
+
+    await expect(new api.NewApiClient(SITE).passwordLogin('bob', 'password')).resolves.toMatchObject({
+      access_token: 'new-login-token',
+    });
+
+    expect(secure.readSecret).not.toHaveBeenCalled();
+    expect(tauriFetch).toHaveBeenCalledTimes(2);
+  });
+
   describe('versioned secret architecture', () => {
+    it('preserves conflicting v3 records when their secret generations differ', async () => {
+      const first = makeSession({ secret_key: 'generation-a' });
+      const second = makeSession({ secret_key: 'generation-b' });
+      const raw = JSON.stringify({
+        version: 3,
+        activeAccountId: 'legacy-alias',
+        accounts: {
+          [ACCOUNT_ID]: metadataOf(first),
+          'legacy-alias': metadataOf(second),
+        },
+      });
+      storage.values.set(V3_KEY, raw);
+      secure.secrets.set('generation-a', secretOf(first));
+      secure.secrets.set('generation-b', secretOf(second));
+      const locks = createLockManager();
+      vi.stubGlobal('navigator', { locks });
+
+      api.loadSession();
+      await Promise.allSettled(locks.request.mock.results.map((result) => result.value));
+
+      expect(storage.values.get(V3_KEY)).toBe(raw);
+      expect(secure.secrets.get('generation-a')).toBe(secretOf(first));
+      expect(secure.secrets.get('generation-b')).toBe(secretOf(second));
+      expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+      expect(secure.deleteSecret).not.toHaveBeenCalled();
+    });
+
+    it('deduplicates the same v3 secret generation without queueing the selected key', async () => {
+      const session = makeSession({ secret_key: 'shared-generation' });
+      storage.values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: 'legacy-alias',
+          accounts: {
+            [ACCOUNT_ID]: metadataOf(session),
+            'legacy-alias': metadataOf(session),
+          },
+        }),
+      );
+      secure.secrets.set('shared-generation', secretOf(session));
+      const locks = createLockManager();
+      vi.stubGlobal('navigator', { locks });
+
+      api.loadSession();
+      await Promise.allSettled(locks.request.mock.results.map((result) => result.value));
+
+      expect(readV3().activeAccountId).toBe(ACCOUNT_ID);
+      expect(Object.keys(readV3().accounts)).toEqual([ACCOUNT_ID]);
+      expect(readV3().accounts[ACCOUNT_ID].secret_key).toBe('shared-generation');
+      expect(secure.secrets.get('shared-generation')).toBe(secretOf(session));
+      expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+      expect(secure.deleteSecret).not.toHaveBeenCalled();
+    });
+
+    it('deduplicates a missing selected generation using the canonical account id fallback', async () => {
+      const session = makeSession();
+      storage.values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: 'legacy-alias',
+          accounts: {
+            [ACCOUNT_ID]: metadataOf(session),
+            'legacy-alias': metadataOf(session),
+          },
+        }),
+      );
+      secure.secrets.set(ACCOUNT_ID, secretOf(session));
+      const locks = createLockManager();
+      vi.stubGlobal('navigator', { locks });
+
+      api.loadSession();
+      await Promise.allSettled(locks.request.mock.results.map((result) => result.value));
+
+      expect(readV3().activeAccountId).toBe(ACCOUNT_ID);
+      expect(Object.keys(readV3().accounts)).toEqual([ACCOUNT_ID]);
+      expect(readV3().accounts[ACCOUNT_ID].secret_key).toBeUndefined();
+      expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+      expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+      expect(secure.deleteSecret).not.toHaveBeenCalled();
+    });
+
     it('rotates credentials into a fresh secret key and retires the legacy account key', async () => {
       const previous = makeSession();
       seedV3(previous);

@@ -19,6 +19,12 @@ jest.mock('react-native-keychain', () => ({
   resetGenericPassword: jest.fn(),
 }));
 
+jest.mock('../secret-manifest', () => ({
+  addKnownSecretKey: jest.fn(async () => undefined),
+  removeKnownSecretKey: jest.fn(async () => undefined),
+  reconcileKnownSecretKeys: jest.fn(async () => undefined),
+}));
+
 jest.mock('../rate-limit', () => ({
   acquireSlot: jest.fn().mockResolvedValue(undefined),
   noteLimited: jest.fn(),
@@ -954,7 +960,181 @@ describe('mobile secure session storage', () => {
     },
   );
 
+  test('preserves the canonical active credential when a legacy v3 map key is queued after restart', async () => {
+    const session = makeSession();
+    values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: 'legacy-map-key',
+        accounts: { 'legacy-map-key': metadataOf(session) },
+      }),
+    );
+    keychain.set(serviceFor(ACCOUNT_ID), secretOf(session));
+    values.set(OUTBOX_KEY, JSON.stringify([ACCOUNT_ID]));
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+
+    expect(Keychain.resetGenericPassword).not.toHaveBeenCalledWith({ service: serviceFor(ACCOUNT_ID) });
+    expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(session));
+    expect(values.has(OUTBOX_KEY)).toBe(false);
+  });
+
+  test('preserves the outbox and queued secrets when authoritative v3 metadata is invalid', async () => {
+    values.set(V3_KEY, '{invalid-json');
+    values.set(OUTBOX_KEY, JSON.stringify(['orphan-generation']));
+    keychain.set(serviceFor('orphan-generation'), 'orphan-secret');
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
+
+    expect(values.get(OUTBOX_KEY)).toBe(JSON.stringify(['orphan-generation']));
+    expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
+    expect(keychain.get(serviceFor('orphan-generation'))).toBe('orphan-secret');
+    expect(warn).toHaveBeenCalled();
+  });
+
+  test('serves public status without resolving an unreadable active secret', async () => {
+    const session = makeSession();
+    seedV3(session);
+    jest.mocked(Keychain.getGenericPassword).mockRejectedValue(new Error('keychain unavailable'));
+    global.fetch = jest.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({ success: true, data: { version: 'test' } }),
+    });
+
+    await expect(new api.NewApiClient(SITE, ACCOUNT_ID).getStatus()).resolves.toEqual({ version: 'test' });
+
+    expect(Keychain.getGenericPassword).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledWith(
+      `${SITE}/api/status`,
+      expect.objectContaining({ headers: expect.not.objectContaining({ Authorization: expect.anything() }) }),
+    );
+  });
+
+  test('allows password login without reading an unrelated unreadable active secret', async () => {
+    const active = makeSession();
+    seedV3(active);
+    jest.mocked(Keychain.getGenericPassword).mockRejectedValue(new Error('keychain unavailable'));
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({
+          success: true,
+          data: { password_login_enabled: true, password_login_encryption_enabled: false },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({
+          success: true,
+          data: {
+            access_token: 'new-login-token',
+            access_expires_at: 4_000_000_000,
+            user: makeUser({ id: 8, username: 'bob' }),
+          },
+        }),
+      });
+
+    await expect(new api.NewApiClient(SITE).passwordLogin('bob', 'password')).resolves.toMatchObject({
+      access_token: 'new-login-token',
+    });
+
+    expect(Keychain.getGenericPassword).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
   describe('versioned secret architecture', () => {
+    test('preserves conflicting v3 records when their secret generations differ', async () => {
+      const first = makeSession({ secret_key: 'generation-a' });
+      const second = makeSession({ secret_key: 'generation-b' });
+      const raw = JSON.stringify({
+        version: 3,
+        activeAccountId: 'legacy-alias',
+        accounts: {
+          [ACCOUNT_ID]: metadataOf(first),
+          'legacy-alias': metadataOf(second),
+        },
+      });
+      values.set(V3_KEY, raw);
+      keychain.set(serviceFor('generation-a'), secretOf(first));
+      keychain.set(serviceFor('generation-b'), secretOf(second));
+
+      await api.loadSession();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      expect(values.get(V3_KEY)).toBe(raw);
+      expect(keychain.get(serviceFor('generation-a'))).toBe(secretOf(first));
+      expect(keychain.get(serviceFor('generation-b'))).toBe(secretOf(second));
+      expect(values.has(OUTBOX_KEY)).toBe(false);
+      expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
+    });
+
+    test('deduplicates the same v3 secret generation without queueing the selected key', async () => {
+      const session = makeSession({ secret_key: 'shared-generation' });
+      values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: 'legacy-alias',
+          accounts: {
+            [ACCOUNT_ID]: metadataOf(session),
+            'legacy-alias': metadataOf(session),
+          },
+        }),
+      );
+      keychain.set(serviceFor('shared-generation'), secretOf(session));
+
+      await api.loadSession();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      expect(readV3().activeAccountId).toBe(ACCOUNT_ID);
+      expect(Object.keys(readV3().accounts)).toEqual([ACCOUNT_ID]);
+      expect(readV3().accounts[ACCOUNT_ID].secret_key).toBe('shared-generation');
+      expect(keychain.get(serviceFor('shared-generation'))).toBe(secretOf(session));
+      expect(values.has(OUTBOX_KEY)).toBe(false);
+      expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
+    });
+
+    test('deduplicates a missing selected generation using the canonical account id fallback', async () => {
+      const session = makeSession();
+      values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: 'legacy-alias',
+          accounts: {
+            [ACCOUNT_ID]: metadataOf(session),
+            'legacy-alias': metadataOf(session),
+          },
+        }),
+      );
+      keychain.set(serviceFor(ACCOUNT_ID), secretOf(session));
+
+      await api.loadSession();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      expect(readV3().activeAccountId).toBe(ACCOUNT_ID);
+      expect(Object.keys(readV3().accounts)).toEqual([ACCOUNT_ID]);
+      expect(readV3().accounts[ACCOUNT_ID].secret_key).toBeUndefined();
+      expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(session));
+      expect(values.has(OUTBOX_KEY)).toBe(false);
+      expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
+    });
+
     test('rotates credentials into a fresh secret key and retires the legacy account key', async () => {
       const previous = makeSession();
       seedV3(previous);

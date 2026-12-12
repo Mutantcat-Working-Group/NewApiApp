@@ -13,6 +13,12 @@ jest.mock('../rate-limit', () => ({
   releaseSlot: jest.fn(),
 }));
 
+jest.mock('../secret-manifest', () => ({
+  addKnownSecretKey: jest.fn(async () => undefined),
+  removeKnownSecretKey: jest.fn(async () => undefined),
+  reconcileKnownSecretKeys: jest.fn(async () => undefined),
+}));
+
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Keychain from 'react-native-keychain';
 import {

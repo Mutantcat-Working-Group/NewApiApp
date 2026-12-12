@@ -590,7 +590,62 @@ describe('desktop secure session storage', () => {
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(merged));
   });
 
-  it('fails closed when the expected v3 secret cannot be read for a profile CAS', async () => {
+  it('prefers a fresh profile when an explicit CAS profile update requests it', async () => {
+    const session = makeSession();
+    seedV3(session);
+    const metadataExpected = api.loadSession()!;
+    const fresh = {
+      ...session,
+      user: makeUser({ display_name: 'Alice Updated' }),
+    };
+
+    await expect(
+      api.storeSession(fresh, metadataExpected, { preferSessionProfile: true }),
+    ).resolves.toEqual(fresh);
+
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(fresh));
+  });
+
+  it('preserves the latest profile by default during a refresh CAS', async () => {
+    const latest = makeSession({ user: makeUser({ display_name: 'Alice Latest' }) });
+    seedV3(latest);
+    const refreshed = {
+      ...latest,
+      access_expires_at: latest.access_expires_at + 60,
+      user: makeUser({ display_name: 'Alice Stale' }),
+    };
+
+    await expect(api.storeSession(refreshed, latest)).resolves.toEqual({
+      ...refreshed,
+      user: latest.user,
+    });
+
+    expect(readV3().accounts[ACCOUNT_ID].user).toEqual(latest.user);
+  });
+
+  it('rejects a profile CAS when the expected v3 secret cannot be read', async () => {
+    const session = makeSession();
+    seedV3(session);
+    const metadataExpected = api.loadSession()!;
+    secure.readSecret
+      .mockResolvedValueOnce(secretOf(session))
+      .mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const merged = {
+      ...metadataExpected,
+      user: makeUser({ display_name: 'Alice Updated' }),
+    };
+
+    await expect(api.storeSession(merged, metadataExpected)).rejects.toBeInstanceOf(
+      api.SessionNetworkError,
+    );
+
+    expect(secure.readSecret).toHaveBeenCalledTimes(2);
+    expect(secure.writeSecret).not.toHaveBeenCalled();
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('rejects a profile CAS when the latest v3 secret cannot be read', async () => {
     const session = makeSession();
     seedV3(session);
     const metadataExpected = api.loadSession()!;
@@ -601,9 +656,11 @@ describe('desktop secure session storage', () => {
       user: makeUser({ display_name: 'Alice Updated' }),
     };
 
-    const result = await api.storeSession(merged, metadataExpected);
+    await expect(api.storeSession(merged, metadataExpected)).rejects.toBeInstanceOf(
+      api.SessionNetworkError,
+    );
 
-    expect(result?.user).toEqual(session.user);
+    expect(secure.readSecret).toHaveBeenCalledTimes(1);
     expect(secure.writeSecret).not.toHaveBeenCalled();
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
   });
@@ -745,7 +802,7 @@ describe('desktop secure session storage', () => {
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
   });
 
-  it('restores the known secure backup when deletion metadata persistence fails', async () => {
+  it('keeps the secure secret when deletion metadata persistence fails', async () => {
     const session = makeSession();
     seedV3(session);
     storage.setItem.mockImplementationOnce(() => {
@@ -754,9 +811,24 @@ describe('desktop secure session storage', () => {
 
     await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow('metadata write failed');
 
-    expect(secure.writeSecret).toHaveBeenCalledWith(ACCOUNT_ID, secretOf(session));
+    expect(secure.deleteSecret).not.toHaveBeenCalled();
+    expect(secure.writeSecret).not.toHaveBeenCalled();
     expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('keeps metadata removed and surfaces an error when secure deletion fails', async () => {
+    const session = makeSession();
+    seedV3(session);
+    secure.deleteSecret.mockRejectedValueOnce(new Error('delete failed'));
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(
+      'Account metadata was removed, but the session secret could not be deleted',
+    );
+
+    expect(readV3().accounts).toEqual({});
+    expect(readV3().activeAccountId).toBeNull();
+    expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
   });
 
   it('reattaches the refreshed secret when CAS falls back after an account key change', async () => {

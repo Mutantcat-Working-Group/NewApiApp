@@ -192,7 +192,7 @@ function AppContent() {
         if (stored && ticket === refreshTokenRef.current) {
           const merged = { ...stored, user: nextUser };
           if (!sessionsEqual(stored, merged)) {
-            await storeSession(merged, stored);
+            await storeSession(merged, stored, { preferSessionProfile: true });
           }
         }
       } catch (loadError) {
@@ -413,6 +413,7 @@ function AppContent() {
         onLoggedIn={handleLoggedIn}
         onCancel={addingAccount && session ? () => setAddingAccount(false) : undefined}
         notice={error}
+        secureStorageWarning={secureStorageWarning}
         accounts={accounts}
         activeAccountId={session ? accountIdOf(session) : null}
         onSwitchAccount={handleSwitchAccount}

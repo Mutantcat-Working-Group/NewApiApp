@@ -368,7 +368,7 @@ function MainApp({ secureStorageWarning }: { secureStorageWarning: boolean }) {
       if (stored) {
         const merged = { ...stored, user: nextUser };
         if (!sessionsEqual(stored, merged)) {
-          await storeSession(merged, stored);
+          await storeSession(merged, stored, { preferSessionProfile: true });
         }
       }
       if (!requestGate.isCurrent(ticket)) {

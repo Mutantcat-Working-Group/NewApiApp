@@ -372,16 +372,25 @@ export function sessionsEqual(a: StoredSession, b: StoredSession): boolean {
   return JSON.stringify(a.user ?? null) === JSON.stringify(b.user ?? null);
 }
 
-function mergeLatestProfile(session: StoredSession, latest: StoredSession): StoredSession {
+function mergeLatestProfile(
+  session: StoredSession,
+  latest: StoredSession,
+  preferSessionProfile = false,
+): StoredSession {
   if (!latest.user) {
     return session;
   }
   return {
     ...session,
-    user: {
-      ...session.user,
-      ...latest.user,
-    },
+    user: preferSessionProfile
+      ? {
+          ...latest.user,
+          ...session.user,
+        }
+      : {
+          ...session.user,
+          ...latest.user,
+        },
   };
 }
 
@@ -959,20 +968,17 @@ async function deleteSecretAndStore(
   accountId: string,
   previous: StoredSession,
 ): Promise<void> {
-  const previousSecret = await secretBackupOf(accountId, previous);
-  await deleteSecret(accountId);
+  // Confirm the credential is readable before committing metadata removal. The
+  // metadata write is the commit point: never delete the secret before it succeeds.
+  await secretBackupOf(accountId, previous);
+  await writeAccountStore(store);
   try {
-    await writeAccountStore(store);
+    await deleteSecret(accountId);
   } catch (error) {
-    if (!previousSecret) {
-      throw error;
-    }
-    try {
-      await writeSecret(accountId, previousSecret);
-    } catch {
-      // Preserve the metadata error; the secure read already proved a backup existed.
-    }
-    throw error;
+    const detail = error instanceof Error ? `: ${error.message}` : '';
+    throw new SessionNetworkError(
+      `Account metadata was removed, but the session secret could not be deleted from system secure storage${detail}`,
+    );
   }
 }
 
@@ -996,11 +1002,12 @@ export async function loadSessionById(accountId: string): Promise<StoredSession 
  * 更新账号数据但不改变当前活跃账号（后台刷新时使用）。
  * 传入 `expected` 时按认证状态执行 compare-and-swap：账号已删除则返回 null，
  * 认证状态并发变化则返回最新会话，避免旧刷新结果覆盖新登录；仅资料变化时
- * 将最新资料合并到刷新后的会话。
+ * 将最新资料合并到刷新后的会话，除非调用方明确标记传入资料为最新。
  */
 export async function storeSession(
   session: StoredSession,
   expected?: StoredSession,
+  options?: { preferSessionProfile?: boolean },
 ): Promise<StoredSession | null> {
   return serializeAccountWrite(async () => {
     const store = await readAccountStore({ scheduleMigrations: false });
@@ -1017,11 +1024,16 @@ export async function storeSession(
         }
         return store.version === 3 ? await reattachSecretOrThrow(fallback) : fallback;
       }
-      const latest = store.version === 3 ? await reattachSecret(store.accounts[key]) : store.accounts[key];
-      if (!latest || !authStateEqual(expected, latest)) {
+      const latest =
+        store.version === 3
+          ? await reattachSecretOrThrow(store.accounts[key])
+          : store.accounts[key];
+      const expectedWithSecret =
+        store.version === 3 ? await reattachSecretOrThrow(expected) : expected;
+      if (!latest || !expectedWithSecret || !authStateEqual(expectedWithSecret, latest)) {
         return latest;
       }
-      nextSession = mergeLatestProfile(session, latest);
+      nextSession = mergeLatestProfile(session, latest, options?.preferSessionProfile);
     }
 
     const id = accountIdOf(nextSession);

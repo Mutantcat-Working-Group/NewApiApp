@@ -1,4 +1,5 @@
 import React from 'react';
+import { Text as RNText } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import App from '../App';
 import DashboardScreen from '../src/components/DashboardScreen';
@@ -161,6 +162,24 @@ describe('App current request errors', () => {
     const dashboard = await renderDashboard();
 
     expect(dashboard.props.secureStorageWarning).toBe(true);
+  });
+
+  test('shows the startup secure-storage warning alongside a login-screen error', async () => {
+    jest.mocked(migrateLegacyAccountStore).mockResolvedValue(false);
+    jest.mocked(loadSession).mockRejectedValueOnce(new Error('session load failed'));
+    jest.mocked(listAccounts).mockResolvedValue([]);
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+    });
+    await ReactTestRenderer.act(async () => {
+      await Promise.resolve();
+    });
+
+    const texts = tree!.root.findAllByType(RNText).map((node) => node.props.children);
+    expect(texts).toContain('安全存储不可用');
+    expect(texts).toContain('旧数据已保留，下次启动将重试迁移与清理。');
+    expect(texts).toContain('session load failed');
   });
 
   test('shows a current network timeout and clears loading', async () => {

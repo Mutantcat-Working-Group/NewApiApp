@@ -144,17 +144,17 @@ beforeEach(() => {
   storage.removeItem.mockImplementation(async (key) => {
     values.delete(key);
   });
-  jest.mocked(Keychain.getGenericPassword).mockImplementation(async (options) => {
+  jest.mocked(Keychain.getGenericPassword).mockReset().mockImplementation(async (options) => {
     const service = options?.service ?? '';
     const password = keychain.get(service);
     return password ? { username: 'session', password, service, storage: 'keychain' } : false;
   });
-  jest.mocked(Keychain.setGenericPassword).mockImplementation(async (_username, password, options) => {
+  jest.mocked(Keychain.setGenericPassword).mockReset().mockImplementation(async (_username, password, options) => {
     const service = options?.service ?? '';
     keychain.set(service, password);
     return { service, storage: 'keychain' };
   });
-  jest.mocked(Keychain.resetGenericPassword).mockImplementation(async (options) => {
+  jest.mocked(Keychain.resetGenericPassword).mockReset().mockImplementation(async (options) => {
     keychain.delete(options?.service ?? '');
     return true;
   });
@@ -585,6 +585,88 @@ describe('mobile secure session storage', () => {
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(profileOnly));
   });
 
+  test('prefers a fresh profile when an explicit CAS profile update requests it', async () => {
+    const session = makeSession();
+    seedV3(session);
+    const fresh = {
+      ...session,
+      user: makeUser({ display_name: 'Alice Updated' }),
+    };
+
+    await expect(
+      api.storeSession(fresh, session, { preferSessionProfile: true }),
+    ).resolves.toEqual(fresh);
+
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(fresh));
+  });
+
+  test('preserves the latest profile by default during a refresh CAS', async () => {
+    const latest = makeSession({ user: makeUser({ display_name: 'Alice Latest' }) });
+    seedV3(latest);
+    const refreshed = {
+      ...latest,
+      access_expires_at: latest.access_expires_at + 60,
+      user: makeUser({ display_name: 'Alice Stale' }),
+    };
+
+    await expect(api.storeSession(refreshed, latest)).resolves.toEqual({
+      ...refreshed,
+      user: latest.user,
+    });
+
+    expect(readV3().accounts[ACCOUNT_ID].user).toEqual(latest.user);
+  });
+
+  test('rejects a profile CAS when the expected v3 secret cannot be read', async () => {
+    const session = makeSession();
+    seedV3(session);
+    const metadataExpected = {
+      ...session,
+      access_token: '',
+      refresh_token: '',
+      session_id: '',
+    };
+    jest
+      .mocked(Keychain.getGenericPassword)
+      .mockResolvedValueOnce({
+        username: 'session',
+        password: secretOf(session),
+        service: serviceFor(ACCOUNT_ID),
+        storage: 'keychain',
+      })
+      .mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const merged = {
+      ...metadataExpected,
+      user: makeUser({ display_name: 'Alice Updated' }),
+    };
+
+    await expect(api.storeSession(merged, metadataExpected)).rejects.toBeInstanceOf(
+      api.SessionNetworkError,
+    );
+
+    expect(Keychain.getGenericPassword).toHaveBeenCalledTimes(2);
+    expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  test('rejects a profile CAS when the latest v3 secret cannot be read', async () => {
+    const session = makeSession();
+    seedV3(session);
+    jest.mocked(Keychain.getGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const merged = {
+      ...session,
+      user: makeUser({ display_name: 'Alice Updated' }),
+    };
+
+    await expect(api.storeSession(merged, session)).rejects.toBeInstanceOf(api.SessionNetworkError);
+
+    expect(Keychain.getGenericPassword).toHaveBeenCalledTimes(1);
+    expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
   test('removeAccount deletes the Keychain secret and metadata in the write queue', async () => {
     const session = makeSession();
     seedV3(session);
@@ -705,18 +787,31 @@ describe('mobile secure session storage', () => {
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
   });
 
-  test('restores the known secure backup when deletion metadata persistence fails', async () => {
+  test('keeps the secure secret when deletion metadata persistence fails', async () => {
     const session = makeSession();
     seedV3(session);
     storage.setItem.mockRejectedValueOnce(new Error('metadata write failed'));
 
     await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow('metadata write failed');
 
-    expect(Keychain.setGenericPassword).toHaveBeenCalledWith('session', secretOf(session), {
-      service: serviceFor(ACCOUNT_ID),
-    });
+    expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
+    expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
     expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(session));
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  test('keeps metadata removed and surfaces an error when secure deletion fails', async () => {
+    const session = makeSession();
+    seedV3(session);
+    jest.mocked(Keychain.resetGenericPassword).mockRejectedValueOnce(new Error('delete failed'));
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(
+      'Account metadata was removed, but the session secret could not be deleted',
+    );
+
+    expect(readV3().accounts).toEqual({});
+    expect(readV3().activeAccountId).toBeNull();
+    expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(session));
   });
 
   test('reattaches the refreshed secret when CAS falls back after an account key change', async () => {

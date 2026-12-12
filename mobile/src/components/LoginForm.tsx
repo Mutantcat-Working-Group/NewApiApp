@@ -43,6 +43,8 @@ export type LoginFormProps = {
   onSwitchAccount?: (accountId: string) => void;
   /** 从看板进入“添加账号”时显示返回入口。 */
   onCancel?: () => void;
+  /** 安全存储迁移失败时保留旧数据，并在登录页提示。 */
+  secureStorageWarning?: boolean;
 };
 
 type PendingVerification = {
@@ -59,6 +61,7 @@ export default function LoginForm({
   activeAccountId = null,
   onSwitchAccount,
   onCancel,
+  secureStorageWarning = false,
 }: LoginFormProps) {
   const [baseUrl, setBaseUrl] = useState('https://');
   const [username, setUsername] = useState('');
@@ -201,6 +204,12 @@ export default function LoginForm({
           {notice ? (
             <View style={styles.alert}>
               <Text style={styles.alertText}>{notice}</Text>
+            </View>
+          ) : null}
+          {secureStorageWarning ? (
+            <View style={styles.degraded}>
+              <Text style={styles.degradedTitle}>安全存储不可用</Text>
+              <Text style={styles.degradedText}>旧数据已保留，下次启动将重试迁移与清理。</Text>
             </View>
           ) : null}
 
@@ -420,6 +429,23 @@ const styles = StyleSheet.create({
   alertText: {
     color: colors.danger,
     fontSize: 13,
+    lineHeight: 18,
+  },
+  degraded: {
+    backgroundColor: colors.warningSoft,
+    borderRadius: radius.sm,
+    padding: spacing.md,
+    marginBottom: spacing.sm,
+    gap: 2,
+  },
+  degradedTitle: {
+    color: colors.warning,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  degradedText: {
+    color: colors.warning,
+    fontSize: 12,
     lineHeight: 18,
   },
   summaryText: {

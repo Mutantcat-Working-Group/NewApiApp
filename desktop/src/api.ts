@@ -262,22 +262,28 @@ export function sessionsEqual(a: StoredSession, b: StoredSession): boolean {
   return JSON.stringify(a.user ?? null) === JSON.stringify(b.user ?? null);
 }
 
-function mergeLatestProfile(session: StoredSession, latest: StoredSession): StoredSession {
+function mergeLatestProfile(
+  session: StoredSession,
+  latest: StoredSession,
+  preferSessionProfile = false,
+): StoredSession {
   if (!latest.user) {
     return session;
   }
-  // Profile-only desktop writes carry a freshly fetched profile. Refreshed
-  // credentials can carry a stale profile, so those preserve the latest one.
+  // Dashboard profile writes carry a freshly fetched profile. Refreshed
+  // credentials can carry a stale profile, so those preserve the latest one
+  // unless the caller explicitly marks the incoming profile as fresh.
+  const sessionProfileWins = preferSessionProfile || !session.access_token;
   return {
     ...session,
-    user: session.access_token
+    user: sessionProfileWins
       ? {
-          ...session.user,
           ...latest.user,
+          ...session.user,
         }
       : {
-          ...latest.user,
           ...session.user,
+          ...latest.user,
         },
   };
 }
@@ -970,20 +976,17 @@ async function deleteSecretAndStore(
   accountId: string,
   previous: StoredSession,
 ): Promise<void> {
-  const previousSecret = await secretBackupOf(accountId, previous);
-  await deleteSecret(accountId);
+  // Confirm the credential is readable before committing metadata removal. The
+  // metadata write is the commit point: never delete the secret before it succeeds.
+  await secretBackupOf(accountId, previous);
+  writeAccountStore(store);
   try {
-    writeAccountStore(store);
+    await deleteSecret(accountId);
   } catch (error) {
-    if (!previousSecret) {
-      throw error;
-    }
-    try {
-      await writeSecret(accountId, previousSecret);
-    } catch {
-      // Preserve the metadata error; the secure read already proved a backup existed.
-    }
-    throw error;
+    const detail = error instanceof Error ? `: ${error.message}` : '';
+    throw new SessionNetworkError(
+      `Account metadata was removed, but the session secret could not be deleted from system secure storage${detail}`,
+    );
   }
 }
 
@@ -1006,11 +1009,13 @@ export function loadSessionById(accountId: string): StoredSession | null {
  * Upserts a session without changing which account is active (background refresh).
  * When `expected` is provided, the read/compare/write is an auth-state CAS: a
  * missing account returns null and concurrently changed credentials are returned
- * unchanged. Profile-only changes are merged into the refreshed session.
+ * unchanged. Profile-only changes are merged into the refreshed session unless
+ * `preferSessionProfile` marks the incoming profile as fresh.
  */
 export async function storeSession(
   session: StoredSession,
   expected?: StoredSession,
+  options?: { preferSessionProfile?: boolean },
 ): Promise<StoredSession | null> {
   return withAccountStoreLock(async () => {
     const store = readAccountStore({ scheduleMigrations: false });
@@ -1027,12 +1032,16 @@ export async function storeSession(
         }
         return store.version === 3 ? await reattachSecretOrThrow(fallback) : fallback;
       }
-      const latest = store.version === 3 ? await reattachSecret(store.accounts[key]) : store.accounts[key];
-      const expectedWithSecret = store.version === 3 ? await reattachSecret(expected) : expected;
+      const latest =
+        store.version === 3
+          ? await reattachSecretOrThrow(store.accounts[key])
+          : store.accounts[key];
+      const expectedWithSecret =
+        store.version === 3 ? await reattachSecretOrThrow(expected) : expected;
       if (!latest || !expectedWithSecret || !authStateEqual(expectedWithSecret, latest)) {
         return latest;
       }
-      nextSession = mergeLatestProfile(session, latest);
+      nextSession = mergeLatestProfile(session, latest, options?.preferSessionProfile);
     }
 
     const id = accountIdOf(nextSession);

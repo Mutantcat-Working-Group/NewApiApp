@@ -1341,6 +1341,45 @@ describe('mobile secure session storage', () => {
   });
 
   describe('versioned secret architecture', () => {
+    test('loads the active alias instead of a conflicting canonical duplicate', async () => {
+      const canonical = makeSession({
+        access_token: 'canonical-access',
+        refresh_token: 'canonical-refresh',
+        session_id: 'canonical-session',
+        secret_key: 'generation-a',
+      });
+      const active = makeSession({
+        access_token: 'alias-access',
+        refresh_token: 'alias-refresh',
+        session_id: 'alias-session',
+        secret_key: 'generation-b',
+      });
+      values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: 'legacy-alias',
+          accounts: {
+            [ACCOUNT_ID]: metadataOf(canonical),
+            'legacy-alias': metadataOf(active),
+          },
+        }),
+      );
+      keychain.set(serviceFor('generation-a'), secretOf(canonical));
+      keychain.set(serviceFor('generation-b'), secretOf(active));
+
+      await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual(active);
+      await expect(api.setActiveAccount(ACCOUNT_ID)).resolves.toEqual(active);
+      expect(readV3().activeAccountId).toBe('legacy-alias');
+
+      await expect(api.removeAccount(ACCOUNT_ID, active)).resolves.toBe(true);
+
+      expect(Object.keys(readV3().accounts)).toEqual([ACCOUNT_ID]);
+      expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(canonical));
+      expect(keychain.has(serviceFor('generation-b'))).toBe(false);
+      expect(keychain.get(serviceFor('generation-a'))).toBe(secretOf(canonical));
+    });
+
     test('preserves conflicting v3 records when their secret generations differ', async () => {
       const first = makeSession({ secret_key: 'generation-a' });
       const second = makeSession({ secret_key: 'generation-b' });
@@ -1469,14 +1508,21 @@ describe('mobile secure session storage', () => {
     test('queues both generations before a failed metadata commit and cleans only the new orphan', async () => {
       const previous = makeSession();
       seedV3(previous);
-      const updated = makeSession({ access_token: 'updated-token' });
+      const updated = makeSession({
+        access_token: 'rotated-access',
+        refresh_token: 'rotated-refresh',
+        session_id: 'rotated-session',
+      });
       const persist = storage.setItem.getMockImplementation()!;
       storage.setItem.mockImplementation(async (key, value) => {
         if (key === V3_KEY) throw new Error('metadata write failed');
         await persist(key, value);
       });
+      jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-      await expect(api.storeSession(updated)).rejects.toThrow('metadata write failed');
+      await expect(api.storeSession(updated, previous)).resolves.toEqual(updated);
+      await expect(api.loadSession()).resolves.toEqual(updated);
+      await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual(updated);
 
       const queued = JSON.parse(values.get(OUTBOX_KEY)!) as string[];
       expect(queued).toHaveLength(2);
@@ -1498,7 +1544,11 @@ describe('mobile secure session storage', () => {
     test('aborts credential rotation before metadata commit when deletion intent cannot be persisted', async () => {
       const previous = makeSession();
       seedV3(previous);
-      const updated = makeSession({ access_token: 'updated-token' });
+      const updated = makeSession({
+        access_token: 'rotated-access',
+        refresh_token: 'rotated-refresh',
+        session_id: 'rotated-session',
+      });
       const persist = storage.setItem.getMockImplementation()!;
       storage.setItem.mockImplementation(async (key, value) => {
         if (key === OUTBOX_KEY) throw new Error('outbox write failed');
@@ -1506,7 +1556,9 @@ describe('mobile secure session storage', () => {
       });
       jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-      await expect(api.storeSession(updated)).rejects.toThrow(/deletion intent/);
+      await expect(api.storeSession(updated, previous)).resolves.toEqual(updated);
+      await expect(api.loadSession()).resolves.toEqual(updated);
+      await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual(updated);
 
       expect(storage.setItem).not.toHaveBeenCalledWith(V3_KEY, expect.any(String));
       expect(Keychain.resetGenericPassword).not.toHaveBeenCalledWith({ service: serviceFor(ACCOUNT_ID) });
@@ -1524,7 +1576,9 @@ describe('mobile secure session storage', () => {
         if (key === V3_KEY) throw new Error('simulated crash after metadata commit');
       });
 
-      await expect(api.storeSession(updated)).rejects.toThrow('simulated crash after metadata commit');
+      jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      await expect(api.storeSession(updated, previous)).resolves.toEqual(updated);
+      await expect(api.loadSession()).resolves.toEqual(updated);
 
       const metadata = readV3().accounts[ACCOUNT_ID];
       const newKey = metadata.secret_key as string;

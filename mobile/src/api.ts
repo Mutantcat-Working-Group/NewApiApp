@@ -964,10 +964,12 @@ async function queueSecretDeletions(keys: Iterable<string>): Promise<void> {
 }
 
 async function persistSecretDeletionIntent(keys: Iterable<string>): Promise<void> {
-  if (!(await secretDeletionOutbox.queue(keys))) {
-    throw new SessionNetworkError(
-      'Unable to persist secret deletion intent before committing account metadata',
-    );
+  try {
+    if (!(await secretDeletionOutbox.queue(keys))) {
+      throw new Error('Unable to persist secret deletion intent before committing account metadata');
+    }
+  } catch (error) {
+    throw secureStorageWriteError(error);
   }
 }
 
@@ -1001,18 +1003,13 @@ function parseLegacySession(raw: string | null): StoredSession | null {
 }
 
 function findAccountKey(store: AccountStore, accountId: string): string | null {
-  if (Object.prototype.hasOwnProperty.call(store.accounts, accountId)) {
-    return accountId;
-  }
   const matches = Object.keys(store.accounts).filter(
     (key) => accountIdOf(store.accounts[key]) === accountId,
   );
-  if (matches.length === 0) {
-    return null;
+  if (store.activeAccountId && matches.includes(store.activeAccountId)) {
+    return store.activeAccountId;
   }
-  return store.activeAccountId && matches.includes(store.activeAccountId)
-    ? store.activeAccountId
-    : matches[0];
+  return matches.includes(accountId) ? accountId : (matches[0] ?? null);
 }
 
 async function readAccountStoreUnlocked(
@@ -1175,14 +1172,18 @@ async function writeAccountStore(
     throw new SessionNetworkError('Refusing to overwrite an invalid secure account store');
   }
   const persistedStore = existing ? parseAccountStore(existing) : null;
-  await AsyncStorage.setItem(
-    key,
-    serializeAccountStore(
-      store,
-      includeMemoryAccountIds,
-      persistedStore ?? emptyAccountStore(store.version),
-    ),
-  );
+  try {
+    await AsyncStorage.setItem(
+      key,
+      serializeAccountStore(
+        store,
+        includeMemoryAccountIds,
+        persistedStore ?? emptyAccountStore(store.version),
+      ),
+    );
+  } catch (error) {
+    throw secureStorageWriteError(error);
+  }
 }
 
 /** 迁移写入排在同一串行队列中，并在锁内重读快照，避免覆盖更新的账号状态。 */

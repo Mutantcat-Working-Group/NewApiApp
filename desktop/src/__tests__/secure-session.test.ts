@@ -1495,6 +1495,45 @@ describe('desktop secure session storage', () => {
   });
 
   describe('versioned secret architecture', () => {
+    it('loads the active alias instead of a conflicting canonical duplicate', async () => {
+      const canonical = makeSession({
+        access_token: 'canonical-access',
+        refresh_token: 'canonical-refresh',
+        session_id: 'canonical-session',
+        secret_key: 'generation-a',
+      });
+      const active = makeSession({
+        access_token: 'alias-access',
+        refresh_token: 'alias-refresh',
+        session_id: 'alias-session',
+        secret_key: 'generation-b',
+      });
+      storage.values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: 'legacy-alias',
+          accounts: {
+            [ACCOUNT_ID]: metadataOf(canonical),
+            'legacy-alias': metadataOf(active),
+          },
+        }),
+      );
+      secure.secrets.set('generation-a', secretOf(canonical));
+      secure.secrets.set('generation-b', secretOf(active));
+
+      expect(api.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(active));
+      await expect(api.setActiveAccount(ACCOUNT_ID)).resolves.toEqual(active);
+      expect(readV3().activeAccountId).toBe('legacy-alias');
+
+      await expect(api.removeAccount(ACCOUNT_ID, active)).resolves.toBe(true);
+
+      expect(Object.keys(readV3().accounts)).toEqual([ACCOUNT_ID]);
+      expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(canonical));
+      expect(secure.secrets.has('generation-b')).toBe(false);
+      expect(secure.secrets.get('generation-a')).toBe(secretOf(canonical));
+    });
+
     it('preserves conflicting v3 records when their secret generations differ', async () => {
       const first = makeSession({ secret_key: 'generation-a' });
       const second = makeSession({ secret_key: 'generation-b' });
@@ -1641,14 +1680,21 @@ describe('desktop secure session storage', () => {
     it('queues both generations before a failed metadata commit and cleans only the new orphan', async () => {
       const previous = makeSession();
       seedV3(previous);
-      const updated = makeSession({ access_token: 'updated-token' });
+      const updated = makeSession({
+        access_token: 'rotated-access',
+        refresh_token: 'rotated-refresh',
+        session_id: 'rotated-session',
+      });
       const persist = storage.setItem.getMockImplementation()!;
       storage.setItem.mockImplementation((key, value) => {
         if (key === V3_KEY) throw new Error('metadata write failed');
         persist(key, value);
       });
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-      await expect(api.storeSession(updated)).rejects.toThrow('metadata write failed');
+      await expect(api.storeSession(updated, previous)).resolves.toEqual(updated);
+      expect(api.loadSession()).toEqual(updated);
+      expect(api.loadSessionById(ACCOUNT_ID)).toEqual(updated);
 
       const queued = JSON.parse(storage.values.get(OUTBOX_KEY)!) as string[];
       expect(queued).toHaveLength(2);
@@ -1670,7 +1716,11 @@ describe('desktop secure session storage', () => {
     it('aborts credential rotation before metadata commit when deletion intent cannot be persisted', async () => {
       const previous = makeSession();
       seedV3(previous);
-      const updated = makeSession({ access_token: 'updated-token' });
+      const updated = makeSession({
+        access_token: 'rotated-access',
+        refresh_token: 'rotated-refresh',
+        session_id: 'rotated-session',
+      });
       const persist = storage.setItem.getMockImplementation()!;
       storage.setItem.mockImplementation((key, value) => {
         if (key === OUTBOX_KEY) throw new Error('outbox write failed');
@@ -1678,7 +1728,9 @@ describe('desktop secure session storage', () => {
       });
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-      await expect(api.storeSession(updated)).rejects.toThrow(/deletion intent/);
+      await expect(api.storeSession(updated, previous)).resolves.toEqual(updated);
+      expect(api.loadSession()).toEqual(updated);
+      expect(api.loadSessionById(ACCOUNT_ID)).toEqual(updated);
 
       expect(storage.setItem).not.toHaveBeenCalledWith(V3_KEY, expect.any(String));
       expect(secure.writeSecret).not.toHaveBeenCalled();
@@ -1697,7 +1749,9 @@ describe('desktop secure session storage', () => {
         if (key === V3_KEY) throw new Error('simulated crash after metadata commit');
       });
 
-      await expect(api.storeSession(updated)).rejects.toThrow('simulated crash after metadata commit');
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      await expect(api.storeSession(updated, previous)).resolves.toEqual(updated);
+      expect(api.loadSession()).toEqual(updated);
 
       const metadata = readV3().accounts[ACCOUNT_ID];
       const newKey = metadata.secret_key!;

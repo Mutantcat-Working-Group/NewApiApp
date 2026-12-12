@@ -1310,7 +1310,10 @@ async function withAccountStoreLock<T>(mutation: () => T | Promise<T>): Promise<
 export async function migrateLegacyAccountStore(): Promise<SecureStorageMigrationStatus> {
   try {
     return await withAccountStoreLock(async () => {
-      await persistMemorySessions();
+      await retryMemorySessionsAfterWrite();
+      if (memorySessions.size > 0) {
+        return { secureWriteFailed: true, cleanupPending: false };
+      }
       const secureRaw = localStorage.getItem(ACCOUNTS_V3_KEY);
       if (secureRaw !== null) {
         const secureStore = parseAccountStore(secureRaw);

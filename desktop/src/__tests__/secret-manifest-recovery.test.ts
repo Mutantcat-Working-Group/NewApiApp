@@ -197,6 +197,38 @@ describe('desktop known-secret manifest recovery', () => {
     expect(secure.deleteSecret).not.toHaveBeenCalled();
   });
 
+  it('preserves outbox and manifest entries when a memory-session retry fails', async () => {
+    const session = makeSession();
+    secure.writeSecret
+      .mockImplementationOnce(async (key: string, value: string) => {
+        secure.secrets.set(key, value);
+      })
+      .mockRejectedValueOnce(new Error('initial secure write failed'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(session)).resolves.toEqual(session);
+    const pendingOutbox = JSON.parse(storage.values.get('newapi.pending-secret-deletions.v1')!) as string[];
+    const pendingManifest = manifestKeys();
+    expect(pendingOutbox.length).toBeGreaterThan(0);
+    expect(pendingManifest.length).toBeGreaterThan(0);
+
+    secure.writeSecret
+      .mockImplementationOnce(async (key: string, value: string) => {
+        secure.secrets.set(key, value);
+      })
+      .mockRejectedValueOnce(new Error('retry secure write failed'));
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
+
+    const outbox = JSON.parse(storage.values.get('newapi.pending-secret-deletions.v1')!) as string[];
+    expect(outbox).toEqual(expect.arrayContaining(pendingOutbox));
+    expect(manifestKeys()).toEqual(expect.arrayContaining(pendingManifest));
+    expect(secure.deleteSecret).not.toHaveBeenCalled();
+  });
+
   it('records a versioned key in the manifest before writing its secret', async () => {
     const writes: string[] = [];
     secure.writeSecret.mockImplementation(async (key: string, value: string) => {

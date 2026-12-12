@@ -210,6 +210,44 @@ describe('mobile known-secret manifest recovery', () => {
     expect(keychain.get(serviceFor('orphan-generation'))).toBe('orphan-secret');
   });
 
+  test('preserves outbox and manifest entries when a memory-session retry fails', async () => {
+    const session = makeSession();
+    jest
+      .mocked(Keychain.setGenericPassword)
+      .mockImplementationOnce(async (_username, password, options) => {
+        const service = options?.service ?? '';
+        keychain.set(service, password);
+        return { service, storage: 'keychain' };
+      })
+      .mockRejectedValueOnce(new Error('initial secure write failed'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(session)).resolves.toEqual(session);
+    const pendingOutbox = JSON.parse(values.get(OUTBOX_KEY)!) as string[];
+    const pendingManifest = manifestKeys();
+    expect(pendingOutbox.length).toBeGreaterThan(0);
+    expect(pendingManifest.length).toBeGreaterThan(0);
+
+    jest
+      .mocked(Keychain.setGenericPassword)
+      .mockImplementationOnce(async (_username, password, options) => {
+        const service = options?.service ?? '';
+        keychain.set(service, password);
+        return { service, storage: 'keychain' };
+      })
+      .mockRejectedValueOnce(new Error('retry secure write failed'));
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
+
+    const outbox = JSON.parse(values.get(OUTBOX_KEY)!) as string[];
+    expect(outbox).toEqual(expect.arrayContaining(pendingOutbox));
+    expect(manifestKeys()).toEqual(expect.arrayContaining(pendingManifest));
+    expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
+  });
+
   test('updates the manifest on versioned secret writes and deletions', async () => {
     const session = makeSession();
     await api.saveSession(session);

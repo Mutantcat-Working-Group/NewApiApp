@@ -1257,7 +1257,10 @@ function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
  */
 export async function migrateLegacyAccountStore(): Promise<SecureStorageMigrationStatus> {
   return serializeAccountWrite(async () => {
-    await persistMemorySessions();
+    await retryMemorySessionsAfterWrite();
+    if (memorySessions.size > 0) {
+      return { secureWriteFailed: true, cleanupPending: false };
+    }
     const secureRaw = await AsyncStorage.getItem(ACCOUNTS_V3_KEY);
     if (secureRaw !== null) {
       const secureStore = parseAccountStore(secureRaw);

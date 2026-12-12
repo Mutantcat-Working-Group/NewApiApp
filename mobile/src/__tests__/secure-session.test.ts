@@ -33,6 +33,7 @@ const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const SITE = 'https://a.example';
 const ACCOUNT_ID = `${SITE}|7`;
 const storage = jest.mocked(AsyncStorage);
+const originalFetch = global.fetch;
 
 function makeUser(overrides: Partial<SelfUser> = {}): SelfUser {
   return {
@@ -160,6 +161,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  global.fetch = originalFetch;
   jest.restoreAllMocks();
 });
 
@@ -398,7 +400,61 @@ describe('mobile secure session storage', () => {
     await expect(migrate()).resolves.toBe(true);
 
     expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
+    expect(values.has(V2_KEY)).toBe(false);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  test('removes both plaintext keys when a valid v3 store already exists', async () => {
+    const session = makeSession();
+    seedV3(session);
+    values.set(V2_KEY, JSON.stringify({ version: 2, activeAccountId: null, accounts: {} }));
+    values.set(LEGACY_SESSION_KEY, JSON.stringify(session));
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(true);
+
+    expect(values.has(V2_KEY)).toBe(false);
+    expect(values.has(LEGACY_SESSION_KEY)).toBe(false);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  test('keeps valid v3 usable and retries plaintext cleanup after a removal failure', async () => {
+    const session = makeSession();
+    seedV3(session);
+    values.set(V2_KEY, JSON.stringify({ version: 2, activeAccountId: null, accounts: {} }));
+    values.set(LEGACY_SESSION_KEY, JSON.stringify(session));
+    storage.removeItem.mockRejectedValueOnce(new Error('storage unavailable'));
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(false);
+
     expect(values.has(V2_KEY)).toBe(true);
+    expect(values.has(LEGACY_SESSION_KEY)).toBe(false);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+    expect(warn).toHaveBeenCalled();
+
+    await expect(migrate()).resolves.toBe(true);
+    expect(values.has(V2_KEY)).toBe(false);
+    expect(values.has(LEGACY_SESSION_KEY)).toBe(false);
+  });
+
+  test('removes both plaintext keys after a successful v2 migration', async () => {
+    const session = makeSession();
+    seedV2(session);
+    values.set(LEGACY_SESSION_KEY, JSON.stringify(session));
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(true);
+
+    expect(values.has(V2_KEY)).toBe(false);
+    expect(values.has(LEGACY_SESSION_KEY)).toBe(false);
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
   });
 
@@ -554,4 +610,204 @@ describe('mobile secure session storage', () => {
     expect(keychain.has(serviceFor(ACCOUNT_ID))).toBe(false);
     expect(readV3().accounts).toEqual({});
   });
+
+  test('fails an explicit account request closed when only that account secret is unreadable', async () => {
+    const accountA = makeSession({ access_token: 'account-a-token' });
+    const accountB = makeSession({
+      access_token: 'account-b-token',
+      user: makeUser({ id: 8, username: 'bob' }),
+    });
+    const accountBId = api.accountIdOf(accountB);
+    values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: accountBId,
+        accounts: {
+          [ACCOUNT_ID]: metadataOf(accountA),
+          [accountBId]: metadataOf(accountB),
+        },
+      }),
+    );
+    keychain.set(serviceFor(accountBId), secretOf(accountB));
+    jest.mocked(Keychain.getGenericPassword).mockImplementation(async (options) => {
+      const service = options?.service ?? '';
+      if (service === serviceFor(ACCOUNT_ID)) {
+        throw new Error('keychain unavailable');
+      }
+      const password = keychain.get(service);
+      return password ? { username: 'session', password, service, storage: 'keychain' } : false;
+    });
+    const fetchMock = jest.fn();
+    global.fetch = fetchMock;
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(new api.NewApiClient(SITE, ACCOUNT_ID).getSelf()).rejects.toBeInstanceOf(
+      api.SessionNetworkError,
+    );
+
+    expect(Keychain.getGenericPassword).toHaveBeenCalledWith({ service: serviceFor(ACCOUNT_ID) });
+    expect(Keychain.getGenericPassword).not.toHaveBeenCalledWith({ service: serviceFor(accountBId) });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(keychain.get(serviceFor(accountBId))).toBe(secretOf(accountB));
+  });
+
+  test('aborts a session update before writing when the previous secret is unreadable', async () => {
+    const session = makeSession();
+    seedV3(session);
+    jest.mocked(Keychain.getGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const updated = makeSession({ access_token: 'updated-token' });
+
+    await expect(api.storeSession(updated)).rejects.toBeInstanceOf(api.SessionNetworkError);
+
+    expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
+    expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
+    expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(session));
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  test('aborts account deletion before deleting when the previous secret is unreadable', async () => {
+    const session = makeSession();
+    seedV3(session);
+    jest.mocked(Keychain.getGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toBeInstanceOf(api.SessionNetworkError);
+
+    expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
+    expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(session));
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  test('restores the known secure backup when an updated credential write fails', async () => {
+    const session = makeSession();
+    const updated = makeSession({ access_token: 'updated-token' });
+    seedV3(session);
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('write failed'));
+
+    await expect(api.storeSession(updated)).rejects.toThrow('write failed');
+
+    expect(Keychain.setGenericPassword).toHaveBeenNthCalledWith(
+      1,
+      'session',
+      secretOf(updated),
+      { service: serviceFor(ACCOUNT_ID) },
+    );
+    expect(Keychain.setGenericPassword).toHaveBeenNthCalledWith(
+      2,
+      'session',
+      secretOf(session),
+      { service: serviceFor(ACCOUNT_ID) },
+    );
+    expect(Keychain.resetGenericPassword).not.toHaveBeenCalled();
+    expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(session));
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  test('restores the known secure backup when deletion metadata persistence fails', async () => {
+    const session = makeSession();
+    seedV3(session);
+    storage.setItem.mockRejectedValueOnce(new Error('metadata write failed'));
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow('metadata write failed');
+
+    expect(Keychain.setGenericPassword).toHaveBeenCalledWith('session', secretOf(session), {
+      service: serviceFor(ACCOUNT_ID),
+    });
+    expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(session));
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  test('reattaches the refreshed secret when CAS falls back after an account key change', async () => {
+    const refreshed = makeSession({ access_token: 'refreshed-token' });
+    const legacyExpected = makeSession({
+      access_token: 'stale-token',
+      user: makeUser({ username: 'alice' }),
+    });
+    Reflect.deleteProperty(legacyExpected.user!, 'id');
+    values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: { [ACCOUNT_ID]: metadataOf(refreshed) },
+      }),
+    );
+    keychain.set(serviceFor(ACCOUNT_ID), secretOf(refreshed));
+
+    await expect(api.storeSession(legacyExpected, legacyExpected)).resolves.toEqual(refreshed);
+
+    expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
+    expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(refreshed));
+  });
+
+  test('normalizes a missing legacy v2 expiry instead of rejecting the store', async () => {
+    const legacy = makeSession();
+    Reflect.deleteProperty(legacy, 'access_expires_at');
+    seedV2(legacy);
+
+    await expect(api.loadSession()).resolves.toEqual({ ...legacy, access_expires_at: 0 });
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(true);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf({ ...legacy, access_expires_at: 0 }));
+  });
+
+  test('normalizes a missing verification expiry before writing v3 metadata', async () => {
+    global.fetch = jest.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({
+        success: true,
+        data: { access_token: 'verified-token', user: makeUser() },
+      }),
+    });
+
+    await new api.NewApiClient(SITE).verifyLogin('flow-token', '123456');
+
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(
+      metadataOf(makeSession({ access_token: 'verified-token', access_expires_at: 0 })),
+    );
+  });
+
+  test.each([undefined, Number.NaN, 0, -1])(
+    'normalizes malformed login expiry %s before writing v3 metadata',
+    async (accessExpiresAt) => {
+      const fetchMock = jest
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: {},
+          json: async () => ({
+            success: true,
+            data: { password_login_enabled: true, password_login_encryption_enabled: false },
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: {},
+          json: async () => ({
+            success: true,
+            data: {
+              access_token: 'login-token',
+              access_expires_at: accessExpiresAt,
+              user: makeUser(),
+            },
+          }),
+        });
+      global.fetch = fetchMock;
+
+      await new api.NewApiClient(SITE).passwordLogin('alice', 'password');
+
+      expect(readV3().accounts[ACCOUNT_ID]).toEqual(
+        metadataOf(makeSession({ access_token: 'login-token', access_expires_at: 0 })),
+      );
+    },
+  );
 });

@@ -414,7 +414,63 @@ describe('desktop secure session storage', () => {
 
     expect(secure.writeSecret).not.toHaveBeenCalled();
     expect(secure.readSecret).not.toHaveBeenCalled();
+    expect(storage.values.has(V2_KEY)).toBe(false);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('removes both plaintext keys when a valid v3 store already exists', async () => {
+    const session = makeSession();
+    seedV3(session);
+    storage.values.set(V2_KEY, JSON.stringify({ version: 2, activeAccountId: null, accounts: {} }));
+    storage.values.set(LEGACY_SESSION_KEY, JSON.stringify(session));
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(true);
+
+    expect(storage.values.has(V2_KEY)).toBe(false);
+    expect(storage.values.has(LEGACY_SESSION_KEY)).toBe(false);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('keeps valid v3 usable and retries plaintext cleanup after a removal failure', async () => {
+    const session = makeSession();
+    seedV3(session);
+    storage.values.set(V2_KEY, JSON.stringify({ version: 2, activeAccountId: null, accounts: {} }));
+    storage.values.set(LEGACY_SESSION_KEY, JSON.stringify(session));
+    storage.removeItem.mockImplementationOnce(() => {
+      throw new Error('storage unavailable');
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(false);
+
     expect(storage.values.has(V2_KEY)).toBe(true);
+    expect(storage.values.has(LEGACY_SESSION_KEY)).toBe(false);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+    expect(warn).toHaveBeenCalled();
+
+    await expect(migrate()).resolves.toBe(true);
+    expect(storage.values.has(V2_KEY)).toBe(false);
+    expect(storage.values.has(LEGACY_SESSION_KEY)).toBe(false);
+  });
+
+  it('removes both plaintext keys after a successful v2 migration', async () => {
+    const session = makeSession();
+    seedV2(session);
+    storage.values.set(LEGACY_SESSION_KEY, JSON.stringify(session));
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(true);
+
+    expect(storage.values.has(V2_KEY)).toBe(false);
+    expect(storage.values.has(LEGACY_SESSION_KEY)).toBe(false);
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
   });
 
@@ -608,4 +664,188 @@ describe('desktop secure session storage', () => {
       }),
     );
   });
+
+  it('fails an explicit account request closed when only that account secret is unreadable', async () => {
+    const accountA = makeSession({ access_token: 'account-a-token' });
+    const accountB = makeSession({
+      access_token: 'account-b-token',
+      user: makeUser({ id: 8, username: 'bob' }),
+    });
+    const accountBId = api.accountIdOf(accountB);
+    storage.values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: accountBId,
+        accounts: {
+          [ACCOUNT_ID]: metadataOf(accountA),
+          [accountBId]: metadataOf(accountB),
+        },
+      }),
+    );
+    secure.secrets.set(accountBId, secretOf(accountB));
+    secure.readSecret.mockImplementation(async (key: string) => {
+      if (key === ACCOUNT_ID) {
+        throw new Error('keychain unavailable');
+      }
+      return secure.secrets.get(key) ?? null;
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(new api.NewApiClient(SITE, ACCOUNT_ID).getSelf()).rejects.toBeInstanceOf(
+      api.SessionNetworkError,
+    );
+
+    expect(secure.readSecret).toHaveBeenCalledWith(ACCOUNT_ID);
+    expect(secure.readSecret).not.toHaveBeenCalledWith(accountBId);
+    expect(tauriFetch).not.toHaveBeenCalled();
+    expect(secure.secrets.get(accountBId)).toBe(secretOf(accountB));
+  });
+
+  it('aborts a session update before writing when the previous secret is unreadable', async () => {
+    const session = makeSession();
+    seedV3(session);
+    secure.readSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const updated = makeSession({ access_token: 'updated-token' });
+
+    await expect(api.storeSession(updated)).rejects.toBeInstanceOf(api.SessionNetworkError);
+
+    expect(secure.writeSecret).not.toHaveBeenCalled();
+    expect(secure.deleteSecret).not.toHaveBeenCalled();
+    expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('aborts account deletion before deleting when the previous secret is unreadable', async () => {
+    const session = makeSession();
+    seedV3(session);
+    secure.readSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toBeInstanceOf(api.SessionNetworkError);
+
+    expect(secure.deleteSecret).not.toHaveBeenCalled();
+    expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('restores the known secure backup when an updated credential write fails', async () => {
+    const session = makeSession();
+    const updated = makeSession({ access_token: 'updated-token' });
+    seedV3(session);
+    secure.writeSecret.mockRejectedValueOnce(new Error('write failed'));
+
+    await expect(api.storeSession(updated)).rejects.toThrow('write failed');
+
+    expect(secure.writeSecret).toHaveBeenNthCalledWith(1, ACCOUNT_ID, secretOf(updated));
+    expect(secure.writeSecret).toHaveBeenNthCalledWith(2, ACCOUNT_ID, secretOf(session));
+    expect(secure.deleteSecret).not.toHaveBeenCalled();
+    expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('restores the known secure backup when deletion metadata persistence fails', async () => {
+    const session = makeSession();
+    seedV3(session);
+    storage.setItem.mockImplementationOnce(() => {
+      throw new Error('metadata write failed');
+    });
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow('metadata write failed');
+
+    expect(secure.writeSecret).toHaveBeenCalledWith(ACCOUNT_ID, secretOf(session));
+    expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('reattaches the refreshed secret when CAS falls back after an account key change', async () => {
+    const refreshed = makeSession({ access_token: 'refreshed-token' });
+    const legacyExpected = makeSession({
+      access_token: 'stale-token',
+      user: makeUser({ username: 'alice' }),
+    });
+    Reflect.deleteProperty(legacyExpected.user!, 'id');
+    storage.values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: { [ACCOUNT_ID]: metadataOf(refreshed) },
+      }),
+    );
+    secure.secrets.set(ACCOUNT_ID, secretOf(refreshed));
+
+    await expect(api.storeSession(legacyExpected, legacyExpected)).resolves.toEqual(refreshed);
+
+    expect(secure.writeSecret).not.toHaveBeenCalled();
+    expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(refreshed));
+  });
+
+  it('normalizes a missing legacy v2 expiry instead of rejecting the store', async () => {
+    const legacy = makeSession();
+    Reflect.deleteProperty(legacy, 'access_expires_at');
+    seedV2(legacy);
+
+    expect(api.loadSession()).toEqual({ ...legacy, access_expires_at: 0 });
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(true);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf({ ...legacy, access_expires_at: 0 }));
+  });
+
+  it('normalizes a missing verification expiry before writing v3 metadata', async () => {
+    vi.mocked(tauriFetch).mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({
+        success: true,
+        data: { access_token: 'verified-token', user: makeUser() },
+      }),
+    } as unknown as Response);
+
+    await new api.NewApiClient(SITE).verifyLogin('flow-token', '123456');
+
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(
+      metadataOf(makeSession({ access_token: 'verified-token', access_expires_at: 0 })),
+    );
+  });
+
+  it.each([undefined, Number.NaN, 0, -1])(
+    'normalizes malformed login expiry %s before writing v3 metadata',
+    async (accessExpiresAt) => {
+      vi.mocked(tauriFetch)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: {},
+          json: async () => ({
+            success: true,
+            data: { password_login_enabled: true, password_login_encryption_enabled: false },
+          }),
+        } as unknown as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: {},
+          json: async () => ({
+            success: true,
+            data: {
+              access_token: 'login-token',
+              access_expires_at: accessExpiresAt,
+              user: makeUser(),
+            },
+          }),
+        } as unknown as Response);
+
+      await new api.NewApiClient(SITE).passwordLogin('alice', 'password');
+
+      expect(readV3().accounts[ACCOUNT_ID]).toEqual(
+        metadataOf(makeSession({ access_token: 'login-token', access_expires_at: 0 })),
+      );
+    },
+  );
 });

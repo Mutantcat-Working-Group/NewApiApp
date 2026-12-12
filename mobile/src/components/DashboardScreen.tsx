@@ -33,6 +33,7 @@ export type DashboardScreenProps = {
   activeAccountId: string | null;
   loading: boolean;
   error: string;
+  secureStorageWarning: boolean;
   /** 界面当前显示的数据取自缓存时的时间戳；null 表示本轮是实时数据。 */
   dataSavedAt: number | null;
   rateLimit: RateLimitStatus | null;
@@ -89,6 +90,7 @@ export default function DashboardScreen({
   activeAccountId,
   loading,
   error,
+  secureStorageWarning,
   dataSavedAt,
   rateLimit,
   onRefresh,
@@ -162,6 +164,12 @@ export default function DashboardScreen({
       {error ? (
         <View style={styles.alert}>
           <Text style={styles.alertText}>{error}</Text>
+        </View>
+      ) : null}
+      {secureStorageWarning ? (
+        <View style={styles.degraded}>
+          <Text style={styles.degradedTitle}>安全存储不可用</Text>
+          <Text style={styles.degradedText}>旧数据已保留，下次启动将重试迁移与清理。</Text>
         </View>
       ) : null}
       {degraded ? (

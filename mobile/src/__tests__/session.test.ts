@@ -285,7 +285,7 @@ describe('account store migration', () => {
     expect(values.has(LEGACY_SESSION_KEY)).toBe(false);
   });
 
-  test('serializes migration persistence and skips a stale snapshot after newer state is stored', async () => {
+  test('serializes migration persistence and cleans plaintext legacy after v3 is stored', async () => {
     const blockerSession = makeSession({ access_token: 'blocker-token' });
     seedActiveSession(blockerSession);
     const writeStarted = deferred<void>();
@@ -312,7 +312,7 @@ describe('account store migration', () => {
     await flushAccountWrites();
 
     expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(storedMetadataOf(blockerSession));
-    expect(values.get(LEGACY_SESSION_KEY)).toBe(JSON.stringify(legacy));
+    expect(values.has(LEGACY_SESSION_KEY)).toBe(false);
   });
 
   test('does not fall back to the legacy single-session path when migration persistence fails', async () => {

@@ -9,6 +9,7 @@ import {
   listAccounts,
   loadSession,
   loadSessionById,
+  migrateLegacyAccountStore,
   removeAccount,
   setActiveAccount,
 } from '../src/api';
@@ -51,6 +52,7 @@ jest.mock('../src/api', () => {
     loadSession: jest.fn(),
     listAccounts: jest.fn(),
     loadSessionById: jest.fn(),
+    migrateLegacyAccountStore: jest.fn(),
     removeAccount: jest.fn(),
     setActiveAccount: jest.fn(),
   };
@@ -128,6 +130,7 @@ describe('App current request errors', () => {
     jest.mocked(loadSession).mockResolvedValue(session);
     jest.mocked(listAccounts).mockResolvedValue([session]);
     jest.mocked(loadSessionById).mockResolvedValue(session);
+    jest.mocked(migrateLegacyAccountStore).mockResolvedValue(true);
     jest.mocked(removeAccount).mockResolvedValue(undefined);
     jest.mocked(setActiveAccount).mockResolvedValue(session);
   });
@@ -150,6 +153,15 @@ describe('App current request errors', () => {
   function currentDashboard(): ReactTestRenderer.ReactTestInstance {
     return tree!.root.findByType(DashboardScreen);
   }
+
+  test('surfaces a startup secure-storage migration warning in dashboard state', async () => {
+    mockClientSuccess();
+    jest.mocked(migrateLegacyAccountStore).mockResolvedValue(false);
+
+    const dashboard = await renderDashboard();
+
+    expect(dashboard.props.secureStorageWarning).toBe(true);
+  });
 
   test('shows a current network timeout and clears loading', async () => {
     mockClientFailure(new SessionNetworkError('请求超时，请检查网络'));

@@ -48,7 +48,7 @@ type BalanceSnapshot = {
 
 const SNAPSHOT_NAME = 'balance';
 
-export default function FloatingBalance() {
+export default function FloatingBalance({ secureStorageWarning }: { secureStorageWarning: boolean }) {
   const [session, setSession] = useState<StoredSession | null>(() => loadSession());
   const [accounts, setAccounts] = useState<StoredSession[]>(() => listAccounts());
   const [status, setStatus] = useState<NewApiStatus | null>(null);
@@ -271,6 +271,11 @@ export default function FloatingBalance() {
   if (!session) {
     return (
       <div className="floating-root" data-tauri-drag-region>
+        {secureStorageWarning ? (
+          <Typography.Text type="warning" className="floating-error">
+            安全存储不可用；旧数据已保留，重启后重试。
+          </Typography.Text>
+        ) : null}
         <Typography.Text type="secondary">未登录</Typography.Text>
         <Button size="small" type="text" onClick={() => void handleClose()}>
           关闭
@@ -308,6 +313,11 @@ export default function FloatingBalance() {
           />
         </Space>
       </div>
+      {secureStorageWarning ? (
+        <Typography.Text type="warning" className="floating-error">
+          安全存储不可用；旧数据已保留，重启后重试。
+        </Typography.Text>
+      ) : null}
       {error ? (
         <Typography.Text type="danger" className="floating-error">
           {error}

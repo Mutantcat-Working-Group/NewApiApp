@@ -9,10 +9,10 @@ import "./App.css";
 async function bootstrap() {
   // Both the main and floating WebViews use this entry point. Finish the
   // non-destructive migration before React can read legacy plaintext tokens.
-  await migrateLegacyAccountStore();
+  const migrated = await migrateLegacyAccountStore();
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>
-      <App />
+      <App secureStorageWarning={!migrated} />
     </React.StrictMode>,
   );
 }

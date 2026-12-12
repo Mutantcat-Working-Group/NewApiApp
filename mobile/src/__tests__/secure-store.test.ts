@@ -18,7 +18,7 @@ const ACCOUNTS = [
 ];
 
 beforeEach(() => {
-  jest.clearAllMocks();
+  jest.resetAllMocks();
 });
 
 test.each(ACCOUNTS)('reads a secret using only the service for $key', async ({ key, service }) => {
@@ -50,6 +50,12 @@ test.each(ACCOUNTS)('writes a secret using only the service for $key', async ({ 
   expect(Keychain.setGenericPassword).toHaveBeenCalledWith('session', 'secret', { service });
 });
 
+test('throws when Keychain reports a false write result', async () => {
+  jest.mocked(Keychain.setGenericPassword).mockResolvedValue(false);
+
+  await expect(writeSecret(ACCOUNT_ID, 'secret')).rejects.toThrow(/secure storage/i);
+});
+
 test('derives distinct services for different account keys', async () => {
   await writeSecret(ACCOUNT_ID, 'first-secret');
   await writeSecret(OTHER_ACCOUNT_ID, 'second-secret');
@@ -68,4 +74,10 @@ test.each(ACCOUNTS)('deletes a secret using only the service for $key', async ({
   await deleteSecret(key);
 
   expect(Keychain.resetGenericPassword).toHaveBeenCalledWith({ service });
+});
+
+test('keeps deletion idempotent when Keychain reports a false reset result', async () => {
+  jest.mocked(Keychain.resetGenericPassword).mockResolvedValue(false);
+
+  await expect(deleteSecret(ACCOUNT_ID)).resolves.toBeUndefined();
 });

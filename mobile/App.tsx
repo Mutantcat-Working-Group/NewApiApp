@@ -69,6 +69,7 @@ function AppContent() {
   const [accounts, setAccounts] = useState<StoredSession[]>([]);
   const [addingAccount, setAddingAccount] = useState(false);
   const [booting, setBooting] = useState(true);
+  const [secureStorageWarning, setSecureStorageWarning] = useState(false);
   const [status, setStatus] = useState<NewApiStatus | null>(null);
   const [user, setUser] = useState<SelfUser | null>(null);
   const [logStat, setLogStat] = useState<LogStat | null>(null);
@@ -191,7 +192,7 @@ function AppContent() {
         if (stored && ticket === refreshTokenRef.current) {
           const merged = { ...stored, user: nextUser };
           if (!sessionsEqual(stored, merged)) {
-            await storeSession(merged);
+            await storeSession(merged, stored);
           }
         }
       } catch (loadError) {
@@ -241,7 +242,10 @@ function AppContent() {
     let active = true;
     void (async () => {
       try {
-        await migrateLegacyAccountStore();
+        const migrated = await migrateLegacyAccountStore();
+        if (active) {
+          setSecureStorageWarning(!migrated);
+        }
         const [stored, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
         if (!active) {
           return;
@@ -428,6 +432,7 @@ function AppContent() {
       activeAccountId={accountIdOf(session)}
       loading={loading}
       error={error}
+      secureStorageWarning={secureStorageWarning}
       dataSavedAt={dataSavedAt}
       rateLimit={rateLimit}
       onRefresh={handleRefresh}

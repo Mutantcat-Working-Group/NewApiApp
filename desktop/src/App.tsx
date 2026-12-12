@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ConfigProvider, message } from 'antd';
+import { Alert, ConfigProvider, message } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import { getCurrentWebviewWindow, WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { listen } from '@tauri-apps/api/event';
@@ -86,7 +86,7 @@ function currentWindowLabel(): string | null {
   }
 }
 
-function App() {
+function App({ secureStorageWarning = false }: { secureStorageWarning?: boolean }) {
   const isBalanceWindow = currentWindowLabel() === 'balance';
 
   return (
@@ -99,12 +99,27 @@ function App() {
         },
       }}
     >
-      {isBalanceWindow ? <FloatingBalance /> : <MainApp />}
+      {isBalanceWindow ? (
+        <FloatingBalance secureStorageWarning={secureStorageWarning} />
+      ) : (
+        <MainApp secureStorageWarning={secureStorageWarning} />
+      )}
     </ConfigProvider>
   );
 }
 
-function MainApp() {
+function SecureStorageWarning() {
+  return (
+    <Alert
+      type="warning"
+      showIcon
+      message="安全存储不可用，旧数据已保留；下次启动将重试迁移与清理。"
+      style={{ marginBottom: 12 }}
+    />
+  );
+}
+
+function MainApp({ secureStorageWarning }: { secureStorageWarning: boolean }) {
   const [session, setSession] = useState<StoredSession | null>(() => loadSession());
   const [accounts, setAccounts] = useState<StoredSession[]>(() => listAccounts());
   const [addingAccount, setAddingAccount] = useState(false);
@@ -605,19 +620,37 @@ function MainApp() {
 
   if (!session || addingAccount) {
     return (
-      <LoginCard
-        onLoggedIn={handleLoggedIn}
-        onCancel={addingAccount && session ? handleCancelAddAccount : undefined}
-        notice={error}
-        accounts={accounts}
-        activeAccountId={session ? accountIdOf(session) : null}
-        onSwitchAccount={handleSwitchAccount}
-      />
+      <>
+        {secureStorageWarning ? (
+          <div
+            style={{
+              position: 'fixed',
+              top: 16,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              width: 'min(640px, calc(100% - 32px))',
+              zIndex: 2000,
+            }}
+          >
+            <SecureStorageWarning />
+          </div>
+        ) : null}
+        <LoginCard
+          onLoggedIn={handleLoggedIn}
+          onCancel={addingAccount && session ? handleCancelAddAccount : undefined}
+          notice={error}
+          accounts={accounts}
+          activeAccountId={session ? accountIdOf(session) : null}
+          onSwitchAccount={handleSwitchAccount}
+        />
+      </>
     );
   }
 
   return (
-    <Dashboard
+    <>
+      {secureStorageWarning ? <SecureStorageWarning /> : null}
+      <Dashboard
       session={session}
       accounts={accounts}
       activeAccountId={accountIdOf(session)}
@@ -646,7 +679,8 @@ function MainApp() {
       onRemoveAccount={handleRemoveAccount}
       onAddAccount={handleAddAccount}
       onOpenFloatingWindow={() => void handleOpenFloatingWindow()}
-    />
+      />
+    </>
   );
 }
 

@@ -66,6 +66,7 @@ function persistsPlaintext(migration: AccountStoreMigration): boolean {
 // A failed secure write makes plaintext the fallback; do not rewrite that
 // fallback until secure persistence succeeds again.
 let blockPlaintextPersistence = false;
+let legacyCleanupPending = false;
 
 function assertPlaintextAccountStoreMutationAllowed(store: AccountStore): void {
   if (blockPlaintextPersistence && store.version === 2) {
@@ -333,6 +334,7 @@ export function __resetRefreshCoordinatorForTests(): void {
 
 export function __resetSecureMigrationStateForTests(): void {
   blockPlaintextPersistence = false;
+  legacyCleanupPending = false;
 }
 
 export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
@@ -465,10 +467,15 @@ function secretPayloadOf(session: StoredSession): string {
   });
 }
 
+function normalizeAccessExpiry(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 /** In-memory metadata keeps the StoredSession shape; persistence omits secrets. */
 function metadataOf(session: StoredSession): StoredSession {
   return {
     ...session,
+    access_expires_at: normalizeAccessExpiry(session.access_expires_at),
     access_token: '',
     refresh_token: '',
     session_id: '',
@@ -478,7 +485,7 @@ function metadataOf(session: StoredSession): StoredSession {
 function metadataForStorage(session: StoredSession): Omit<StoredSession, 'access_token' | 'refresh_token' | 'session_id'> {
   const metadata: Omit<StoredSession, 'access_token' | 'refresh_token' | 'session_id'> = {
     baseUrl: session.baseUrl,
-    access_expires_at: session.access_expires_at,
+    access_expires_at: normalizeAccessExpiry(session.access_expires_at),
   };
   if (session.user !== undefined) {
     metadata.user = session.user;
@@ -517,19 +524,49 @@ async function reattachSecret(session: StoredSession | null): Promise<StoredSess
     if (!raw) {
       return session;
     }
-    const secret = JSON.parse(raw) as Partial<StoredSession>;
-    if (typeof secret.access_token !== 'string') {
-      throw new Error('Secure session payload is missing an access token');
-    }
-    return {
-      ...session,
-      access_token: secret.access_token,
-      refresh_token: typeof secret.refresh_token === 'string' ? secret.refresh_token : '',
-      session_id: typeof secret.session_id === 'string' ? secret.session_id : '',
-    };
+    return sessionWithSecret(session, raw);
   } catch (error) {
     console.warn('Unable to read the saved session from secure storage', error);
     return session;
+  }
+}
+
+function sessionWithSecret(session: StoredSession, raw: string): StoredSession {
+  const secret = JSON.parse(raw) as Partial<StoredSession>;
+  if (typeof secret.access_token !== 'string' || !secret.access_token) {
+    throw new Error('Secure session payload is missing an access token');
+  }
+  return {
+    ...session,
+    access_token: secret.access_token,
+    refresh_token: typeof secret.refresh_token === 'string' ? secret.refresh_token : '',
+    session_id: typeof secret.session_id === 'string' ? secret.session_id : '',
+  };
+}
+
+function secureStorageReadError(error: unknown): SessionNetworkError {
+  const detail = error instanceof Error ? `: ${error.message}` : '';
+  return new SessionNetworkError(`Unable to read the saved session from system secure storage${detail}`);
+}
+
+/** Request and mutation paths must not continue with metadata after a secure-read failure. */
+async function reattachSecretOrThrow(session: StoredSession | null): Promise<StoredSession | null> {
+  if (!session || session.access_token) {
+    return session;
+  }
+  let raw: string | null;
+  try {
+    raw = await readSecret(accountIdOf(session));
+  } catch (error) {
+    throw secureStorageReadError(error);
+  }
+  if (!raw) {
+    throw new SessionNetworkError('Unable to read the saved session from system secure storage');
+  }
+  try {
+    return sessionWithSecret(session, raw);
+  } catch (error) {
+    throw secureStorageReadError(error);
   }
 }
 
@@ -548,6 +585,21 @@ async function ensureSecureAccountStore(
     blockPlaintextPersistence = true;
     throw secureStorageError(error);
   }
+}
+
+/** Plaintext cleanup is best-effort; valid v3 remains authoritative on failure. */
+async function cleanupLegacyAccountKeys(): Promise<boolean> {
+  let cleaned = true;
+  for (const key of [ACCOUNTS_V2_KEY, LEGACY_SESSION_KEY]) {
+    try {
+      await AsyncStorage.removeItem(key);
+    } catch (error) {
+      cleaned = false;
+      console.warn('Unable to remove a plaintext legacy session key; retrying on next startup', key, error);
+    }
+  }
+  legacyCleanupPending = !cleaned;
+  return cleaned;
 }
 
 /** Moves a legacy store only after every credential has been stored securely. */
@@ -587,7 +639,7 @@ async function secureAccountStore(
     }
   }
   await writeAccountStore(secureStore);
-  await AsyncStorage.removeItem(ACCOUNTS_V2_KEY);
+  await cleanupLegacyAccountKeys();
   blockPlaintextPersistence = false;
   return secureStore;
 }
@@ -633,7 +685,7 @@ function isStoredSession(value: unknown, version: 2 | 3): value is StoredSession
     return false;
   }
   const session = value as Partial<StoredSession>;
-  if (typeof session.baseUrl !== 'string' || typeof session.access_expires_at !== 'number') {
+  if (typeof session.baseUrl !== 'string') {
     return false;
   }
   if (version === 2) {
@@ -670,7 +722,9 @@ function parseAccountStore(raw: string | null): AccountStore | null {
       accounts: Object.fromEntries(
         Object.entries(parsed.accounts).map(([key, session]) => [
           key,
-          version === 3 ? metadataOf(session) : session,
+          version === 3
+            ? metadataOf(session)
+            : { ...session, access_expires_at: normalizeAccessExpiry(session.access_expires_at) },
         ]),
       ),
     };
@@ -685,7 +739,9 @@ function parseLegacySession(raw: string | null): StoredSession | null {
   }
   try {
     const parsed = JSON.parse(raw) as unknown;
-    return isStoredSession(parsed, 2) && parsed.baseUrl && parsed.access_token ? parsed : null;
+    return isStoredSession(parsed, 2) && parsed.baseUrl && parsed.access_token
+      ? { ...parsed, access_expires_at: normalizeAccessExpiry(parsed.access_expires_at) }
+      : null;
   } catch {
     return null;
   }
@@ -821,7 +877,7 @@ export async function migrateLegacyAccountStore(): Promise<boolean> {
     const secureRaw = await AsyncStorage.getItem(ACCOUNTS_V3_KEY);
     if (secureRaw !== null) {
       if (parseAccountStore(secureRaw)?.version === 3) {
-        return true;
+        return cleanupLegacyAccountKeys();
       }
       console.warn('Cannot migrate sessions because the v3 account store is invalid');
       return false;
@@ -838,15 +894,34 @@ export async function migrateLegacyAccountStore(): Promise<boolean> {
       return false;
     }
     await secureAccountStore(legacyStore);
-    if (legacyAccountRaw === null && legacySessionRaw !== null) {
-      await AsyncStorage.removeItem(LEGACY_SESSION_KEY);
-    }
-    return true;
+    return !legacyCleanupPending;
   }).catch((error: unknown) => {
     blockPlaintextPersistence = true;
     console.warn('Session secure-storage migration was skipped; legacy data was preserved', error);
     return false;
   });
+}
+
+async function secretBackupOf(
+  accountId: string,
+  previous: StoredSession | null,
+): Promise<string | null> {
+  if (!previous) {
+    return null;
+  }
+  if (previous.access_token) {
+    return secretPayloadOf(previous);
+  }
+  let raw: string | null;
+  try {
+    raw = await readSecret(accountId);
+  } catch (error) {
+    throw secureStorageReadError(error);
+  }
+  if (!raw) {
+    throw new SessionNetworkError('Unable to read the previous session from system secure storage');
+  }
+  return raw;
 }
 
 async function commitSession(
@@ -855,13 +930,19 @@ async function commitSession(
   session: StoredSession,
   previous: StoredSession | null,
 ): Promise<void> {
-  const previousSecret = previous?.access_token ? secretPayloadOf(previous) : null;
+  // Read the rollback credential before touching the only saved copy. A failed
+  // read is fatal; null here means there was no previous account, not an
+  // unavailable backup.
+  const previousSecret = await secretBackupOf(accountId, previous);
   try {
     await writeSecret(accountId, secretPayloadOf(session));
     await writeAccountStore(store);
   } catch (error) {
     try {
-      if (previousSecret) {
+      if (previous) {
+        if (!previousSecret) {
+          throw new Error('Previous session backup is unavailable');
+        }
         await writeSecret(accountId, previousSecret);
       } else {
         await deleteSecret(accountId);
@@ -873,23 +954,23 @@ async function commitSession(
   }
 }
 
-async function deleteSecretAndStore(store: AccountStore, accountId: string): Promise<void> {
-  let previousSecret: string | null = null;
-  try {
-    previousSecret = await readSecret(accountId);
-  } catch {
-    // The legacy metadata remains available if restoration is impossible.
-  }
+async function deleteSecretAndStore(
+  store: AccountStore,
+  accountId: string,
+  previous: StoredSession,
+): Promise<void> {
+  const previousSecret = await secretBackupOf(accountId, previous);
   await deleteSecret(accountId);
   try {
     await writeAccountStore(store);
   } catch (error) {
-    if (previousSecret) {
-      try {
-        await writeSecret(accountId, previousSecret);
-      } catch {
-        // Preserve the metadata error; the legacy record remains available.
-      }
+    if (!previousSecret) {
+      throw error;
+    }
+    try {
+      await writeSecret(accountId, previousSecret);
+    } catch {
+      // Preserve the metadata error; the secure read already proved a backup existed.
     }
     throw error;
   }
@@ -928,10 +1009,13 @@ export async function storeSession(
       const expectedId = accountIdOf(expected);
       const key = findAccountKey(store, expectedId);
       if (!key) {
-        return (
-          Object.values(store.accounts).find((candidate) => isSameAccount(candidate, expected)) ??
-          null
+        const fallback = Object.values(store.accounts).find((candidate) =>
+          isSameAccount(candidate, expected),
         );
+        if (!fallback) {
+          return null;
+        }
+        return store.version === 3 ? await reattachSecretOrThrow(fallback) : fallback;
       }
       const latest = store.version === 3 ? await reattachSecret(store.accounts[key]) : store.accounts[key];
       if (!latest || !authStateEqual(expected, latest)) {
@@ -946,7 +1030,8 @@ export async function storeSession(
       activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, nextSession),
     );
     const source = store.accounts[id] ?? (activeIsSameAccount ? activeEntry : null);
-    const existing = await reattachSecret(source ?? null);
+    const existing =
+      store.version === 3 ? await reattachSecretOrThrow(source ?? null) : (source ?? null);
     if (!nextSession.access_token) {
       if (!existing?.access_token) {
         throw secureStorageError(new Error('The existing secure session secret is unavailable'));
@@ -960,7 +1045,10 @@ export async function storeSession(
       };
     }
 
-    const current = await reattachSecret(store.accounts[id] ?? null);
+    const current =
+      store.version === 3
+        ? await reattachSecretOrThrow(store.accounts[id] ?? null)
+        : (store.accounts[id] ?? null);
     const needsMigration = activeIsSameAccount;
     if (current && sessionsEqual(current, nextSession) && !needsMigration) {
       if (store.version === 2) {
@@ -1005,7 +1093,8 @@ export async function saveSession(session: StoredSession | null): Promise<void> 
         activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, session),
       );
       const source = store.accounts[id] ?? (activeIsSameAccount ? activeEntry : null);
-      const existing = await reattachSecret(source ?? null);
+      const existing =
+        store.version === 3 ? await reattachSecretOrThrow(source ?? null) : (source ?? null);
       let nextSession = session;
       if (!nextSession.access_token) {
         if (!existing?.access_token) {
@@ -1053,7 +1142,7 @@ export async function saveSession(session: StoredSession | null): Promise<void> 
         await deleteSecret(secretId);
         await ensureSecureAccountStore(store);
       } else {
-        await deleteSecretAndStore(store, secretId);
+        await deleteSecretAndStore(store, secretId, active);
       }
       return;
     }
@@ -1089,11 +1178,14 @@ export async function removeAccount(accountId: string, expected?: StoredSession)
     if (!key) {
       return;
     }
-    const latest = store.version === 3 ? await reattachSecret(store.accounts[key]) : store.accounts[key];
-    if (expected && (!latest || !sessionsEqual(expected, latest))) {
-      return;
+    const previous = store.accounts[key];
+    if (expected) {
+      const latest = store.version === 3 ? await reattachSecretOrThrow(previous) : previous;
+      if (!latest || !sessionsEqual(expected, latest)) {
+        return;
+      }
     }
-    const secretId = accountIdOf(store.accounts[key]);
+    const secretId = accountIdOf(previous);
     delete store.accounts[key];
     if (store.activeAccountId === key) {
       const remaining = Object.keys(store.accounts);
@@ -1104,7 +1196,7 @@ export async function removeAccount(accountId: string, expected?: StoredSession)
       await writeAccountStore(store);
       return;
     }
-    await deleteSecretAndStore(store, secretId);
+    await deleteSecretAndStore(store, secretId, previous);
   });
 }
 
@@ -1161,27 +1253,19 @@ export class NewApiClient {
 
   private async scopedSession(): Promise<StoredSession | null> {
     const store = await readAccountStore();
-    const key = this.accountId ? findAccountKey(store, this.accountId) : null;
-    const direct = key ? store.accounts[key] : null;
-    // 直接账号和活跃回退必须来自同一快照，避免读取之间重新登录后被误登出。
+    if (this.accountId) {
+      const key = findAccountKey(store, this.accountId);
+      if (!key) {
+        return null;
+      }
+      const direct = store.accounts[key];
+      return direct.access_token ? direct : await reattachSecretOrThrow(direct);
+    }
     const active = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
-    const candidates = this.accountId
-      ? [direct, active && normalizeBaseUrl(active.baseUrl) === this.baseUrl ? active : null]
-      : [active];
-    for (const candidate of candidates) {
-      if (candidate?.access_token) {
-        return candidate;
-      }
+    if (!active) {
+      return null;
     }
-    for (const candidate of candidates) {
-      if (candidate) {
-        const attached = await reattachSecret(candidate);
-        if (attached?.access_token) {
-          return attached;
-        }
-      }
-    }
-    return direct;
+    return active.access_token ? active : await reattachSecretOrThrow(active);
   }
 
   /** 只清除失效会话所属的账号，不牵连其它账号。 */
@@ -1448,7 +1532,7 @@ export class NewApiClient {
     await saveSession({
       baseUrl: this.baseUrl,
       access_token: data.access_token,
-      access_expires_at: data.access_expires_at,
+      access_expires_at: normalizeAccessExpiry(data.access_expires_at),
       refresh_token: refreshToken,
       session_id: data.session?.sid,
       user: data.user,
@@ -1478,7 +1562,7 @@ export class NewApiClient {
     await saveSession({
       baseUrl: this.baseUrl,
       access_token: data.access_token,
-      access_expires_at: data.access_expires_at,
+      access_expires_at: normalizeAccessExpiry(data.access_expires_at),
       refresh_token: refreshToken,
       session_id: data.session?.sid,
       user: data.user,
@@ -1557,7 +1641,7 @@ export class NewApiClient {
     const next: StoredSession = {
       ...session,
       access_token: data.access_token,
-      access_expires_at: data.access_expires_at,
+      access_expires_at: normalizeAccessExpiry(data.access_expires_at),
       refresh_token: nextRefreshToken,
       session_id: data.session?.sid ?? session.session_id,
       user: data.user ?? session.user,

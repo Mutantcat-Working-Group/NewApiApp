@@ -872,7 +872,13 @@ describe('refresh coordination', () => {
         { 'set-cookie': 'new_api_refresh=new-refresh-token' },
       ),
     );
-    await saveSession({ ...session, user: updatedUser });
+    await saveSession({
+      ...session,
+      access_token: '',
+      refresh_token: '',
+      session_id: '',
+      user: updatedUser,
+    });
 
     const stored = await pending;
     expect(stored).toEqual({

@@ -697,6 +697,14 @@ function forgetMemorySession(accountId: string): void {
   }
 }
 
+function reconcileMemorySessionMarkers(): void {
+  for (const accountId of readMemorySessionAccountIds()) {
+    if (!memorySessions.has(accountId)) {
+      forgetMemorySession(accountId);
+    }
+  }
+}
+
 function accountRequiresLocalMemory(accountId: string): boolean {
   if (memorySessions.has(accountId)) return false;
   try {
@@ -1271,6 +1279,7 @@ async function withAccountStoreLock<T>(mutation: () => T | Promise<T>): Promise<
 export async function migrateLegacyAccountStore(): Promise<SecureStorageMigrationStatus> {
   try {
     return await withAccountStoreLock(async () => {
+      reconcileMemorySessionMarkers();
       await persistMemorySessions();
       const secureRaw = localStorage.getItem(ACCOUNTS_V3_KEY);
       if (secureRaw !== null) {
@@ -1624,15 +1633,20 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
   return withAccountStoreLock(async () => {
     const store = readRuntimeAccountStore({ scheduleMigrations: false });
     if (session) {
-      assertAccountAvailableInThisRealm(accountIdOf(session));
       const id = accountIdOf(session);
+      if (session.access_token && !memorySessions.has(id)) {
+        removeMemorySessionAccount(id);
+      }
+      assertAccountAvailableInThisRealm(id);
       const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
       const activeIsSameAccount = Boolean(
         activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, session),
       );
       const source = store.accounts[id] ?? (activeIsSameAccount ? activeEntry : null);
       const existing =
-        store.version === 3 ? await reattachSecretOrThrow(source ?? null) : (source ?? null);
+        store.version === 3 && !session.access_token
+          ? await reattachSecretOrThrow(source ?? null)
+          : (source ?? null);
       let nextSession = session;
       if (!nextSession.access_token) {
         if (!existing?.access_token) {

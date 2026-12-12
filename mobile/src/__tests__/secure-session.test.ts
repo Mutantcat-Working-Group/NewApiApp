@@ -487,6 +487,40 @@ describe('mobile secure session storage', () => {
     expect(values.get(V3_KEY)).not.toContain('session-id');
   });
 
+  test.each(['missing', 'rejecting'] as const)(
+    'saves a fresh login without reading the previous secret when it is %s',
+    async (failure) => {
+      const previous = makeSession({ secret_key: 'old-generation' });
+      values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: ACCOUNT_ID,
+          accounts: { [ACCOUNT_ID]: metadataOf(previous) },
+        }),
+      );
+      if (failure === 'rejecting') {
+        keychain.set(serviceFor('old-generation'), secretOf(previous));
+        jest.mocked(Keychain.getGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+      }
+      const login = makeSession({
+        access_token: 'fresh-login-token',
+        refresh_token: 'fresh-refresh-token',
+        session_id: 'fresh-session-id',
+      });
+
+      await expect(api.saveSession(login)).resolves.toEqual(login);
+
+      expect(Keychain.getGenericPassword).not.toHaveBeenCalled();
+      const stored = readV3().accounts[ACCOUNT_ID];
+      expect(stored.secret_key).not.toBe('old-generation');
+      expect(keychain.get(serviceFor(stored.secret_key as string))).toBe(secretOf(login));
+      expect(Keychain.resetGenericPassword).toHaveBeenCalledWith({
+        service: serviceFor('old-generation'),
+      });
+    },
+  );
+
   test('keeps a new login in memory when the secure write fails', async () => {
     const session = makeSession();
     jest.mocked(Keychain.setGenericPassword).mockRejectedValue(new Error('keychain unavailable'));

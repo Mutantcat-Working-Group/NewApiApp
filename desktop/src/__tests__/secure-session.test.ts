@@ -531,6 +531,38 @@ describe('desktop secure session storage', () => {
     expect(storage.values.get(V3_KEY)).not.toContain('session-id');
   });
 
+  it.each(['missing', 'rejecting'] as const)(
+    'saves a fresh login without reading the previous secret when it is %s',
+    async (failure) => {
+      const previous = makeSession({ secret_key: 'old-generation' });
+      storage.values.set(
+        V3_KEY,
+        JSON.stringify({
+          version: 3,
+          activeAccountId: ACCOUNT_ID,
+          accounts: { [ACCOUNT_ID]: metadataOf(previous) },
+        }),
+      );
+      if (failure === 'rejecting') {
+        secure.secrets.set('old-generation', secretOf(previous));
+        secure.readSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+      }
+      const login = makeSession({
+        access_token: 'fresh-login-token',
+        refresh_token: 'fresh-refresh-token',
+        session_id: 'fresh-session-id',
+      });
+
+      await expect(api.saveSession(login)).resolves.toEqual(login);
+
+      expect(secure.readSecret).not.toHaveBeenCalled();
+      const stored = readV3().accounts[ACCOUNT_ID];
+      expect(stored.secret_key).not.toBe('old-generation');
+      expect(secure.secrets.get(stored.secret_key!)).toBe(secretOf(login));
+      expect(secure.deleteSecret).toHaveBeenCalledWith('old-generation');
+    },
+  );
+
   it('keeps a new login in memory when the secure write fails', async () => {
     const session = makeSession();
     secure.writeSecret.mockRejectedValue(new Error('keychain unavailable'));
@@ -590,6 +622,60 @@ describe('desktop secure session storage', () => {
     await expect(api.saveSession(memory)).resolves.toEqual(memory);
     expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
     expect(staleRealm.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(memory));
+  });
+
+  it('clears stale memory-session markers during startup migration', async () => {
+    const persisted = makeSession({ access_token: 'persisted-access' });
+    seedV3(persisted);
+    storage.values.set(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([ACCOUNT_ID]));
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
+    expect(api.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(persisted));
+  });
+
+  it('reconciles stale markers while preserving memory held in the current realm', async () => {
+    const persisted = makeSession({ access_token: 'persisted-access' });
+    seedV3(persisted);
+    const memory = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'memory-access',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const memoryId = api.accountIdOf(memory);
+    secure.writeSecret.mockRejectedValue(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await expect(api.saveSession(memory)).resolves.toEqual(memory);
+    storage.values.set(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([ACCOUNT_ID, memoryId]));
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
+
+    expect(JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!)).toEqual([memoryId]);
+    expect(api.loadSessionById(memoryId)).toEqual(memory);
+  });
+
+  it('allows an explicit fresh login to clear a stale memory-session marker', async () => {
+    const persisted = makeSession({ access_token: 'persisted-access' });
+    seedV3(persisted);
+    storage.values.set(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([ACCOUNT_ID]));
+    const login = makeSession({
+      access_token: 'fresh-login-token',
+      refresh_token: 'fresh-refresh-token',
+      session_id: 'fresh-session-id',
+    });
+
+    await expect(api.saveSession(login)).resolves.toEqual(login);
+
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(login));
+    expect(secure.secrets.get(readV3().accounts[ACCOUNT_ID].secret_key!)).toBe(secretOf(login));
   });
 
   it('clears a memory fallback when its account is removed', async () => {

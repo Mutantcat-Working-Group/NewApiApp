@@ -1598,7 +1598,9 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
       const source =
         (sourceKey ? store.accounts[sourceKey] : null) ?? (activeIsSameAccount ? activeEntry : null);
       const existing =
-        store.version === 3 ? await reattachSecretOrThrow(source ?? null) : (source ?? null);
+        store.version === 3 && !session.access_token
+          ? await reattachSecretOrThrow(source ?? null)
+          : (source ?? null);
       let nextSession = session;
       if (!nextSession.access_token) {
         if (!existing?.access_token) {

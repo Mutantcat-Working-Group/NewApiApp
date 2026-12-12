@@ -220,7 +220,16 @@ describe('App expired secure-session recovery', () => {
     ).toBe(true);
   });
 
-  it('logs out with bounded secure reads even when metadata cleanup fails', async () => {
+  it('notifies other windows after a successful expired-account removal', async () => {
+    const setItem = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key, value) => {
+      if (key === V3_KEY) {
+        metadataWriteAttempts += 1;
+        storage.values.set(key, value);
+        return;
+      }
+      setItem(key, value);
+    });
     const { fetch } = await import('@tauri-apps/plugin-http');
     const { emit, listen } = await import('@tauri-apps/api/event');
     vi.mocked(listen).mockResolvedValue(() => undefined);
@@ -240,12 +249,44 @@ describe('App expired secure-session recovery', () => {
     const hosts = tree!.root.findAll((node) => typeof node.type === 'string').map((node) => node.type);
     expect(hosts).toContain('login');
     expect(hosts).not.toContain('dashboard');
-    expect(metadataWriteAttempts).toBe(1);
-    expect(accountReads).toBeLessThanOrEqual(4);
-    expect(emit).not.toHaveBeenCalled();
+    expect(JSON.parse(storage.values.get(V3_KEY)!).accounts).toEqual({});
+    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', null);
   });
 
-  it('keeps a concurrent re-login visible when expiry cleanup loses its CAS', async () => {
+  it('logs out and notifies other windows even when metadata cleanup fails', async () => {
+    const { fetch } = await import('@tauri-apps/plugin-http');
+    const { emit, listen } = await import('@tauri-apps/api/event');
+    let accountsChangedListener: (() => void) | undefined;
+    vi.mocked(listen).mockImplementation(async (event, listener) => {
+      if (event === 'accounts-changed') {
+        accountsChangedListener = listener as () => void;
+      }
+      return () => undefined;
+    });
+    vi.mocked(emit).mockImplementation(async () => {
+      accountsChangedListener?.();
+    });
+    vi.mocked(fetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({ success: true, data: { version: 'test' } }),
+    } as unknown as Response);
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+
+    const hosts = tree!.root.findAll((node) => typeof node.type === 'string').map((node) => node.type);
+    expect(hosts).toContain('login');
+    expect(hosts).not.toContain('dashboard');
+    expect(metadataWriteAttempts).toBe(1);
+    expect(accountReads).toBeLessThanOrEqual(4);
+    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', null);
+  });
+
+  it('reloads and notifies other windows when expiry cleanup loses its CAS', async () => {
     const { fetch } = await import('@tauri-apps/plugin-http');
     const { emit, listen } = await import('@tauri-apps/api/event');
     vi.mocked(listen).mockResolvedValue(() => undefined);
@@ -320,5 +361,9 @@ describe('App expired secure-session recovery', () => {
     expect(hosts).not.toContain('login');
     expect(metadataWriteAttempts).toBe(0);
     expect(accountReads).toBeLessThanOrEqual(30);
+    expect(JSON.parse(storage.values.get(V3_KEY)!).accounts[ACCOUNT_ID].secret_key).toBe(
+      'new-generation',
+    );
+    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', null);
   });
 });

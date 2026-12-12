@@ -18,6 +18,7 @@ import {
   loadSession,
   loadSessionById,
   migrateLegacyAccountStore,
+  notifyAccountsChanged,
   removeAccount,
   setActiveAccount,
   storeSession,
@@ -200,6 +201,7 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
   const [persistTick, setPersistTick] = useState(0);
   /** 跨窗口切换时对比用：监听回调里拿不到最新的 session state。 */
   const sessionRef = useRef<StoredSession | null>(loadSession());
+  const selfAccountChangeNotificationRef = useRef(false);
   const [requestGate] = useState(createRequestGate);
 
   const invalidatePendingRequests = useCallback(() => {
@@ -211,6 +213,13 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
       rateLimitRetryRef.current = null;
     }
   }, [requestGate]);
+
+  const notifyAfterExpiryTransition = useCallback(() => {
+    selfAccountChangeNotificationRef.current = true;
+    void notifyAccountsChanged().finally(() => {
+      selfAccountChangeNotificationRef.current = false;
+    });
+  }, []);
 
   useEffect(() => subscribeRateLimit(setRateLimit), []);
 
@@ -240,6 +249,12 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
     let unlisten: (() => void) | null = null;
     void listen('accounts-changed', () => {
       if (disposed) {
+        return;
+      }
+      // Expiry cleanup broadcasts after committing its local logout. Ignore
+      // this window's own event so unreadable stale metadata cannot log it back in.
+      if (selfAccountChangeNotificationRef.current) {
+        selfAccountChangeNotificationRef.current = false;
         return;
       }
       const nextAccounts = listAccounts();
@@ -475,6 +490,7 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
               ? '账号状态已变化，已刷新当前登录状态。'
               : '账号状态已变化，但当前会话无法读取。',
           );
+          notifyAfterExpiryTransition();
           return;
         }
         let savedAccounts: StoredSession[] = [];
@@ -496,6 +512,7 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
             ? `无法清理失效会话：${cleanupError.message}`
             : loadError.message,
         );
+        notifyAfterExpiryTransition();
         return;
       }
       if (loadError instanceof RateLimitError) {
@@ -522,7 +539,7 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
         }
       }
     }
-  }, [session, invalidatePendingRequests, requestGate]);
+  }, [session, invalidatePendingRequests, notifyAfterExpiryTransition, requestGate]);
 
   // 每次成功刷新后把看板快照落盘；下次冷启动或限流时用它顶着。
   useEffect(() => {

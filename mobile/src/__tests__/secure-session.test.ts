@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Keychain from 'react-native-keychain';
 import * as api from '../api';
+import * as secretManifest from '../secret-manifest';
 import type { StoredSession } from '../api';
 import type { SelfUser } from '../types';
 
@@ -541,6 +542,36 @@ describe('mobile secure session storage', () => {
     expect([...values.values()].join('\n')).not.toContain('refresh-token');
     expect(warn).toHaveBeenCalled();
   });
+
+  test.each(['login', 'refresh'] as const)(
+    'keeps a %s in memory when recording the secret manifest fails',
+    async (operation) => {
+      const persisted = makeSession({ access_token: 'persisted-token' });
+      if (operation === 'refresh') {
+        seedV3(persisted);
+      }
+      const updated = makeSession({ access_token: `${operation}-token` });
+      jest.mocked(secretManifest.addKnownSecretKey).mockRejectedValueOnce(new Error('manifest unavailable'));
+      jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const listener = jest.fn();
+      const unsubscribe = api.subscribeSecureStorageStatus(listener);
+      try {
+        const save =
+          operation === 'login'
+            ? api.saveSession(updated)
+            : api.storeSession(updated, persisted);
+
+        await expect(save).resolves.toEqual(updated);
+        await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual(updated);
+        expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
+        expect(listener).toHaveBeenLastCalledWith(
+          expect.objectContaining({ secureWriteFailed: true, memorySessionActive: true }),
+        );
+      } finally {
+        unsubscribe();
+      }
+    },
+  );
 
   test('publishes secure-storage status when memory fallback starts and clears after persistence', async () => {
     expect(typeof api.subscribeSecureStorageStatus).toBe('function');

@@ -696,8 +696,8 @@ async function writeSecretAndRecordKey(key: string, value: string): Promise<void
   // Record the name first. If the credential write then fails, startup can
   // safely remove the idempotent manifest entry; the reverse order could leave
   // an untracked Keychain secret after app-data deletion.
-  await addKnownSecretKey(key);
   try {
+    await addKnownSecretKey(key);
     await writeSecret(key, value);
   } catch (error) {
     throw secureStorageWriteError(error);

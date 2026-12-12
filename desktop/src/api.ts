@@ -513,10 +513,10 @@ function rateLimitClassOf(path: string): RateLimitClass {
   return CRITICAL_ROUTE_PATTERN.test(path) ? 'critical' : 'global';
 }
 
-function notifyAccountsChanged(): void {
+export async function notifyAccountsChanged(): Promise<void> {
   try {
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-      void emit('accounts-changed', null);
+      await emit('accounts-changed', null);
     }
   } catch {
     // Non-Tauri contexts have no other windows to notify.

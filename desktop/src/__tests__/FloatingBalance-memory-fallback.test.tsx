@@ -2,7 +2,12 @@ import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import FloatingBalance from '../components/FloatingBalance';
-import { NewApiClient, __resetSecureMigrationStateForTests } from '../api';
+import {
+  NewApiClient,
+  __resetSecureMigrationStateForTests,
+  notifyAccountsChanged,
+  removeAccount,
+} from '../api';
 import type { StoredSession } from '../api';
 import type { NewApiStatus, SelfUser } from '../types';
 
@@ -192,6 +197,41 @@ describe('FloatingBalance memory fallback', () => {
     tree = undefined;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('clears stale balance after a suppressed expiry removal is followed by a change notification', async () => {
+    secure.secrets.set(
+      ACCOUNT_ID,
+      JSON.stringify({
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+        session_id: session.session_id,
+      }),
+    );
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(
+        <FloatingBalance secureStorageStatus={{ secureWriteFailed: false, cleanupPending: false }} />,
+      );
+      await drainMicrotasks();
+    });
+    expect(renderedText(tree!)).toContain('12345');
+
+    await ReactTestRenderer.act(async () => {
+      await removeAccount(ACCOUNT_ID, undefined, { notify: false });
+      await drainMicrotasks();
+    });
+    expect(renderedText(tree!)).toContain('12345');
+
+    await ReactTestRenderer.act(async () => {
+      notifyAccountsChanged();
+      accountsChangedListener?.();
+      await drainMicrotasks();
+    });
+
+    const text = renderedText(tree!);
+    expect(text).toContain('未登录');
+    expect(text).not.toContain('Alice');
+    expect(text).not.toContain('12345');
   });
 
   it('clears stale balance and shows the memory-only warning after another window falls back', async () => {

@@ -231,7 +231,7 @@ describe('mobile known-secret manifest recovery', () => {
     expect(keychain.has(serviceFor(secretKey))).toBe(false);
   });
 
-  test('does not write a secret when its manifest cannot be updated', async () => {
+  test('keeps the session in memory without writing a secret when its manifest cannot be updated', async () => {
     jest.mocked(Keychain.setGenericPassword).mockImplementation(async (_username, password, options) => {
       const service = options?.service ?? '';
       if (service === MANIFEST_SERVICE) {
@@ -241,13 +241,20 @@ describe('mobile known-secret manifest recovery', () => {
       return { service, storage: 'keychain' };
     });
     jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const session = makeSession();
 
-    await expect(api.saveSession(makeSession())).rejects.toBeInstanceOf(api.SessionNetworkError);
+    await expect(api.saveSession(session)).resolves.toEqual(session);
+    await expect(api.loadSession()).resolves.toEqual(session);
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
 
     const secretServices = [...keychain.keys()].filter(
       (service) => service.startsWith(`${SERVICE}.`) && service !== MANIFEST_SERVICE,
     );
     expect(secretServices).toEqual([]);
+    expect(values.has(V3_KEY)).toBe(false);
   });
 
   test('removes a known manifest key when metadata is deleted but the secret is already missing', async () => {

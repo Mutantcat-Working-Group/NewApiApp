@@ -7,6 +7,8 @@ import {
   __resetSecureMigrationStateForTests,
   notifyAccountsChanged,
   removeAccount,
+  saveSession,
+  secureStorageWarningText,
 } from '../api';
 import type { StoredSession } from '../api';
 import type { NewApiStatus, SelfUser } from '../types';
@@ -233,6 +235,33 @@ describe('FloatingBalance memory fallback', () => {
     expect(text).toContain('未登录');
     expect(text).not.toContain('Alice');
     expect(text).not.toContain('12345');
+  });
+
+  it('renders the computed memory-only warning while logged in', async () => {
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+
+    await ReactTestRenderer.act(async () => {
+      await saveSession({
+        ...session,
+        access_token: 'memory-access',
+        refresh_token: 'memory-refresh',
+        session_id: 'memory-session',
+      });
+      tree = ReactTestRenderer.create(
+        <FloatingBalance secureStorageStatus={{ secureWriteFailed: false, cleanupPending: false }} />,
+      );
+      await drainMicrotasks();
+    });
+
+    const text = renderedText(tree!);
+    const warning = secureStorageWarningText({
+      secureWriteFailed: true,
+      cleanupPending: false,
+      memorySessionActive: true,
+    });
+    expect(text).toContain('Alice');
+    expect(text).toContain(warning!);
+    expect(text).not.toContain('旧数据已保留');
   });
 
   it('clears stale balance and shows the memory-only warning after another window falls back', async () => {

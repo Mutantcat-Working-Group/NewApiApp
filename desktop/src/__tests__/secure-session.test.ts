@@ -149,6 +149,35 @@ function seedV3(session: StoredSession): void {
   secure.secrets.set(ACCOUNT_ID, secretOf(session));
 }
 
+function seedConflictingV3Duplicates() {
+  const canonical = makeSession({
+    access_token: 'canonical-access',
+    refresh_token: 'canonical-refresh',
+    session_id: 'canonical-session',
+    secret_key: 'generation-a',
+  });
+  const active = makeSession({
+    access_token: 'alias-access',
+    refresh_token: 'alias-refresh',
+    session_id: 'alias-session',
+    secret_key: 'generation-b',
+  });
+  storage.values.set(
+    V3_KEY,
+    JSON.stringify({
+      version: 3,
+      activeAccountId: 'legacy-alias',
+      accounts: {
+        [ACCOUNT_ID]: metadataOf(canonical),
+        'legacy-alias': metadataOf(active),
+      },
+    }),
+  );
+  secure.secrets.set('generation-a', secretOf(canonical));
+  secure.secrets.set('generation-b', secretOf(active));
+  return { canonical, active };
+}
+
 function readV3(): {
   version: number;
   activeAccountId: string | null;
@@ -1495,43 +1524,69 @@ describe('desktop secure session storage', () => {
   });
 
   describe('versioned secret architecture', () => {
-    it('loads the active alias instead of a conflicting canonical duplicate', async () => {
-      const canonical = makeSession({
-        access_token: 'canonical-access',
-        refresh_token: 'canonical-refresh',
-        session_id: 'canonical-session',
-        secret_key: 'generation-a',
-      });
-      const active = makeSession({
-        access_token: 'alias-access',
-        refresh_token: 'alias-refresh',
-        session_id: 'alias-session',
-        secret_key: 'generation-b',
-      });
-      storage.values.set(
-        V3_KEY,
-        JSON.stringify({
-          version: 3,
-          activeAccountId: 'legacy-alias',
-          accounts: {
-            [ACCOUNT_ID]: metadataOf(canonical),
-            'legacy-alias': metadataOf(active),
-          },
-        }),
-      );
-      secure.secrets.set('generation-a', secretOf(canonical));
-      secure.secrets.set('generation-b', secretOf(active));
+    it('removes the active alias and canonical duplicate with every secret generation', async () => {
+      const { canonical, active } = seedConflictingV3Duplicates();
 
       expect(api.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(active));
       await expect(api.setActiveAccount(ACCOUNT_ID)).resolves.toEqual(active);
       expect(readV3().activeAccountId).toBe('legacy-alias');
+      await expect(api.removeAccount(ACCOUNT_ID, canonical)).resolves.toBe(false);
+      expect(Object.keys(readV3().accounts)).toEqual([ACCOUNT_ID, 'legacy-alias']);
+
+      const persist = storage.setItem.getMockImplementation()!;
+      storage.setItem.mockImplementation((key, value) => {
+        if (key === V3_KEY) {
+          expect(JSON.parse(storage.values.get(OUTBOX_KEY) ?? '[]')).toEqual(
+            expect.arrayContaining(['generation-a', 'generation-b']),
+          );
+        }
+        persist(key, value);
+      });
 
       await expect(api.removeAccount(ACCOUNT_ID, active)).resolves.toBe(true);
 
-      expect(Object.keys(readV3().accounts)).toEqual([ACCOUNT_ID]);
-      expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(canonical));
+      expect(readV3().accounts).toEqual({});
+      expect(readV3().activeAccountId).toBeNull();
+      expect(secure.secrets.has('generation-a')).toBe(false);
       expect(secure.secrets.has('generation-b')).toBe(false);
+      expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+    });
+
+    it('removes every duplicate and secret generation during logout', async () => {
+      seedConflictingV3Duplicates();
+      vi.mocked(tauriFetch).mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({ success: true, data: {} }),
+      } as unknown as Response);
+
+      await expect(new api.NewApiClient(SITE, ACCOUNT_ID).logout()).resolves.toBeUndefined();
+
+      expect(tauriFetch).toHaveBeenCalledTimes(1);
+      expect(readV3().accounts).toEqual({});
+      expect(readV3().activeAccountId).toBeNull();
+      expect(secure.secrets.has('generation-a')).toBe(false);
+      expect(secure.secrets.has('generation-b')).toBe(false);
+      expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+    });
+
+    it('fails closed when any duplicate secret generation cannot be read', async () => {
+      const { canonical, active } = seedConflictingV3Duplicates();
+      secure.readSecret.mockImplementation(async (key: string) => {
+        if (key === 'generation-a') throw new Error('keychain unavailable');
+        return secure.secrets.get(key) ?? null;
+      });
+
+      await expect(api.removeAccount(ACCOUNT_ID, active)).rejects.toBeInstanceOf(
+        api.SessionNetworkError,
+      );
+
+      expect(Object.keys(readV3().accounts)).toEqual([ACCOUNT_ID, 'legacy-alias']);
+      expect(readV3().activeAccountId).toBe('legacy-alias');
       expect(secure.secrets.get('generation-a')).toBe(secretOf(canonical));
+      expect(secure.secrets.has('generation-b')).toBe(true);
+      expect(secure.deleteSecret).not.toHaveBeenCalled();
     });
 
     it('preserves conflicting v3 records when their secret generations differ', async () => {

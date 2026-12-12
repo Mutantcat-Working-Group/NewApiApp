@@ -1036,10 +1036,14 @@ function parseLegacySession(raw: string | null): StoredSession | null {
   }
 }
 
-function findAccountKey(store: AccountStore, accountId: string): string | null {
-  const matches = Object.keys(store.accounts).filter(
+function findAccountKeys(store: AccountStore, accountId: string): string[] {
+  return Object.keys(store.accounts).filter(
     (key) => accountIdOf(store.accounts[key]) === accountId,
   );
+}
+
+function findAccountKey(store: AccountStore, accountId: string): string | null {
+  const matches = findAccountKeys(store, accountId);
   if (store.activeAccountId && matches.includes(store.activeAccountId)) {
     return store.activeAccountId;
   }
@@ -1347,6 +1351,11 @@ type SecretInspection = {
   raw: string | null;
 };
 
+type SessionSecretRemoval = {
+  session: StoredSession;
+  inspection?: SecretInspection;
+};
+
 async function inspectSecret(session: StoredSession): Promise<SecretInspection> {
   const key = secretKeyOf(session, accountIdOf(session));
   if (session.access_token) {
@@ -1401,25 +1410,34 @@ async function commitSession(
 
 async function deleteSecretAndStore(
   store: AccountStore,
-  previous: StoredSession,
-  inspection?: SecretInspection,
+  removals: SessionSecretRemoval | SessionSecretRemoval[],
   notify = true,
 ): Promise<void> {
-  // The metadata write is the commit point. A missing secret is already clean;
-  // a rejected read must abort before metadata is changed.
-  const resolvedInspection = inspection ?? (await inspectSecret(previous));
-  if (resolvedInspection.raw !== null) {
-    await persistSecretDeletionIntent([resolvedInspection.key]);
+  const entries = Array.isArray(removals) ? removals : [removals];
+  const inspectionsByKey = new Map<string, SecretInspection>();
+  // Inspect every generation before the metadata commit. A missing secret is
+  // already clean; any rejected read preserves the complete account state.
+  for (const entry of entries) {
+    const inspection = entry.inspection ?? (await inspectSecret(entry.session));
+    const existing = inspectionsByKey.get(inspection.key);
+    if (!existing || (existing.raw === null && inspection.raw !== null)) {
+      inspectionsByKey.set(inspection.key, inspection);
+    }
   }
+  const inspections = [...inspectionsByKey.values()];
+  await persistSecretDeletionIntent(
+    inspections.filter((inspection) => inspection.raw !== null).map((inspection) => inspection.key),
+  );
   writeAccountStore(store, notify);
-  const removedAccountId = accountIdOf(previous);
+  const removedAccountId = accountIdOf(entries[0].session);
   forgetMemorySession(removedAccountId);
   if (memoryActiveAccountId === removedAccountId) {
     memoryActiveAccountId = null;
   }
-  if (resolvedInspection.raw !== null) {
+  for (const inspection of inspections) {
+    if (inspection.raw === null) continue;
     try {
-      await deleteSecretAndRecordKey(resolvedInspection.key);
+      await deleteSecretAndRecordKey(inspection.key);
     } catch (error) {
       const detail = error instanceof Error ? `: ${error.message}` : '';
       throw new SessionNetworkError(
@@ -1745,7 +1763,7 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
         });
         store.activeAccountId = remaining[0] ?? null;
       }
-      await deleteSecretAndStore(store, active);
+      await deleteSecretAndStore(store, { session: active });
       if (store.version === 2) {
         await ensureSecureAccountStore(store);
         notifyAccountsChanged();
@@ -1805,6 +1823,10 @@ export async function removeAccount(
       }
       return true;
     }
+    const matchingKeys = findAccountKeys(store, accountId);
+    // Ambiguous plaintext v2 collisions cannot yet be represented by secure
+    // migration, so retain the legacy single-record removal contract for v2.
+    const keys = store.version === 3 ? matchingKeys : [key];
     const previous = store.accounts[key];
     if (store.version === 2 && isPlaintextPersistenceBlocked()) {
       const diskStore = readAccountStore({ scheduleMigrations: false });
@@ -1821,15 +1843,21 @@ export async function removeAccount(
     if (expected && !(await removalCasMatches(store, previous, expected, inspection))) {
       return false;
     }
-    delete store.accounts[key];
-    if (store.activeAccountId === key) {
+    const removals = keys.map((removalKey) => ({
+      session: store.accounts[removalKey],
+      inspection: removalKey === key ? inspection : undefined,
+    }));
+    for (const removalKey of keys) {
+      delete store.accounts[removalKey];
+    }
+    if (store.activeAccountId !== null && keys.includes(store.activeAccountId)) {
       const remaining = Object.keys(store.accounts).filter((remainingKey) => {
         const sessionEntry = store.accounts[remainingKey];
         return !memorySessions.has(accountIdOf(sessionEntry));
       });
       store.activeAccountId = remaining[0] ?? null;
     }
-    await deleteSecretAndStore(store, previous, inspection, options.notify);
+    await deleteSecretAndStore(store, removals, options.notify);
     return true;
   });
 }

@@ -342,7 +342,7 @@ export default function FloatingBalance({
       </div>
       {secureStorageWarning ? (
         <Typography.Text type="warning" className="floating-error">
-          安全存储不可用；旧数据已保留，重启后重试。
+          {secureStorageWarning}
         </Typography.Text>
       ) : null}
       {error ? (

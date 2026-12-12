@@ -8,6 +8,7 @@ import {
   removeKnownSecretKey,
 } from './secret-manifest';
 import {
+  MEMORY_SESSION_ACCOUNTS_KEY,
   PLAINTEXT_PERSISTENCE_BLOCKED_KEY,
   SecretDeletionOutbox,
   addMemorySessionAccount,
@@ -541,6 +542,18 @@ export async function notifyAccountsChanged(options?: {
   }
 }
 
+function onMemorySessionMarkerStorage(event: StorageEvent): void {
+  if (event.key !== null && event.key !== MEMORY_SESSION_ACCOUNTS_KEY) {
+    return;
+  }
+  syncMemorySessionsWithSharedMarker();
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', onMemorySessionMarkerStorage);
+}
+syncMemorySessionsWithSharedMarker();
+
 function emptyAccountStore(version: 2 | 3 = 3): AccountStore {
   return { version, activeAccountId: null, accounts: {} };
 }
@@ -720,6 +733,42 @@ function forgetMemorySession(accountId: string): void {
   if (removedMemorySession) {
     notifyAccountsChanged();
   }
+}
+
+function evictMemorySession(accountId: string): boolean {
+  const removed = memorySessions.delete(accountId);
+  if (memoryActiveAccountId === accountId) {
+    memoryActiveAccountId = null;
+  }
+  return removed;
+}
+
+/** Drop local fallback credentials as soon as another realm retires their marker. */
+function syncMemorySessionsWithSharedMarker(): void {
+  if (memorySessions.size === 0) {
+    return;
+  }
+  let sharedAccountIds: Set<string>;
+  try {
+    sharedAccountIds = readMemorySessionAccountIds();
+  } catch (error) {
+    console.warn('Unable to read the shared memory-session marker; keeping local memory sessions', error);
+    return;
+  }
+  let evicted = false;
+  for (const accountId of [...memorySessions.keys()]) {
+    if (sharedAccountIds.has(accountId)) {
+      continue;
+    }
+    if (evictMemorySession(accountId)) {
+      evicted = true;
+    }
+  }
+  if (!evicted) {
+    return;
+  }
+  notifySecureStorageStatus();
+  void notifyAccountsChanged();
 }
 
 function accountRequiresLocalMemory(accountId: string): boolean {
@@ -1128,6 +1177,7 @@ function readAccountStore(options: { scheduleMigrations?: boolean } = {}): Accou
 }
 
 function readRuntimeAccountStore(options: { scheduleMigrations?: boolean } = {}): AccountStore {
+  syncMemorySessionsWithSharedMarker();
   const store = readAccountStore(options);
   if (memorySessions.size === 0) {
     return store;
@@ -1311,6 +1361,7 @@ async function withAccountStoreLock<T>(mutation: () => T | Promise<T>): Promise<
   try {
     return await navigator.locks.request(ACCOUNT_STORE_LOCK_NAME, async () => {
       callbackEntered = true;
+      syncMemorySessionsWithSharedMarker();
       return mutation();
     });
   } catch (error) {
@@ -1537,6 +1588,7 @@ export function listAccounts(): StoredSession[] {
 }
 
 export function loadSession(): StoredSession | null {
+  syncMemorySessionsWithSharedMarker();
   if (memoryActiveAccountId) {
     const activeMemory = memorySessions.get(memoryActiveAccountId);
     if (activeMemory) {

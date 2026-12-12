@@ -3,6 +3,7 @@ import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../api';
 import type { StoredSession } from '../api';
+import { SECURE_STORAGE_STATUS_EVENT } from '../secure-session-storage';
 import type { SelfUser } from '../types';
 
 const secure = vi.hoisted(() => ({
@@ -118,6 +119,44 @@ function createLockManager() {
       }
     }),
   };
+}
+
+function createWindow() {
+  const listeners = new Map<string, Set<(event: Event) => void>>();
+  return {
+    setTimeout,
+    clearTimeout,
+    __TAURI_INTERNALS__: {},
+    addEventListener: vi.fn((type: string, listener: (event: Event) => void) => {
+      const entries = listeners.get(type) ?? new Set();
+      entries.add(listener);
+      listeners.set(type, entries);
+    }),
+    removeEventListener: vi.fn((type: string, listener: (event: Event) => void) => {
+      listeners.get(type)?.delete(listener);
+    }),
+    dispatchEvent: vi.fn((event: Event) => {
+      for (const listener of listeners.get(event.type) ?? []) {
+        listener(event);
+      }
+      return true;
+    }),
+  };
+}
+
+function dispatchStorageEvent(
+  target: ReturnType<typeof createWindow>,
+  key: string | null,
+  newValue: string | null,
+  oldValue: string | null,
+): void {
+  target.dispatchEvent({
+    type: 'storage',
+    key,
+    newValue,
+    oldValue,
+    storageArea: storage,
+  } as unknown as Event);
 }
 
 function seedV2Accounts(
@@ -780,6 +819,97 @@ describe('desktop secure session storage', () => {
     expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(login));
     expect(secure.secrets.get(readV3().accounts[ACCOUNT_ID].secret_key!)).toBe(secretOf(login));
+  });
+
+  it('evicts a stale memory holder after another module realm freshly logs in', async () => {
+    const persisted = makeSession({ access_token: 'persisted-access' });
+    seedV3(persisted);
+    const staleMemory = makeSession({
+      access_token: 'stale-memory-access',
+      refresh_token: 'stale-memory-refresh',
+      session_id: 'stale-memory-session',
+    });
+    const windowMock = createWindow();
+    vi.stubGlobal('window', windowMock);
+    vi.resetModules();
+    const realmA = await import('../api');
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(realmA.saveSession(staleMemory)).resolves.toEqual(staleMemory);
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe(JSON.stringify([ACCOUNT_ID]));
+    expect(realmA.loadSession()).toEqual(staleMemory);
+
+    vi.resetModules();
+    const realmB = await import('../api');
+    const freshLogin = makeSession({
+      access_token: 'fresh-login-access',
+      refresh_token: 'fresh-login-refresh',
+      session_id: 'fresh-login-session',
+    });
+
+    await expect(realmB.saveSession(freshLogin)).resolves.toEqual(freshLogin);
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
+    const stored = readV3().accounts[ACCOUNT_ID];
+    const freshSecretKey = stored.secret_key!;
+    const persistedRaw = storage.values.get(V3_KEY);
+    expect(secure.secrets.get(freshSecretKey)).toBe(secretOf(freshLogin));
+
+    vi.mocked(emit).mockClear();
+    windowMock.dispatchEvent.mockClear();
+    secure.deleteSecret.mockClear();
+    dispatchStorageEvent(
+      windowMock,
+      MEMORY_SESSION_ACCOUNTS_KEY,
+      '[]',
+      JSON.stringify([ACCOUNT_ID]),
+    );
+
+    expect(realmA.loadSession()).toEqual(metadataOf(freshLogin));
+    expect(realmA.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(freshLogin));
+    expect(realmA.listAccounts()).toEqual([metadataOf(freshLogin)]);
+    expect(windowMock.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({
+      type: SECURE_STORAGE_STATUS_EVENT,
+      detail: expect.objectContaining({ memorySessionActive: false }),
+    }));
+    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', {
+      source: expect.any(String),
+      ignoreSelf: undefined,
+    });
+
+    await expect(realmA.removeAccount(ACCOUNT_ID, staleMemory)).resolves.toBe(false);
+    expect(storage.values.get(V3_KEY)).toBe(persistedRaw);
+    expect(secure.secrets.get(freshSecretKey)).toBe(secretOf(freshLogin));
+    expect(secure.deleteSecret).not.toHaveBeenCalledWith(freshSecretKey);
+  });
+
+  it('preserves local memory sessions still present in the shared marker', async () => {
+    const memory = makeSession();
+    const otherMemoryId = 'https://b.example|9';
+    const windowMock = createWindow();
+    vi.stubGlobal('window', windowMock);
+    vi.resetModules();
+    const realm = await import('../api');
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(realm.saveSession(memory)).resolves.toEqual(memory);
+    expect(windowMock.addEventListener).toHaveBeenCalledWith('storage', expect.any(Function));
+
+    vi.mocked(emit).mockClear();
+    windowMock.dispatchEvent.mockClear();
+    dispatchStorageEvent(
+      windowMock,
+      MEMORY_SESSION_ACCOUNTS_KEY,
+      JSON.stringify([ACCOUNT_ID, otherMemoryId]),
+      JSON.stringify([ACCOUNT_ID]),
+    );
+
+    expect(realm.loadSession()).toEqual(memory);
+    expect(realm.loadSessionById(ACCOUNT_ID)).toEqual(memory);
+    expect(realm.listAccounts()).toEqual([memory]);
+    expect(emit).not.toHaveBeenCalled();
+    expect(windowMock.dispatchEvent).toHaveBeenCalledTimes(1);
   });
 
   it('clears a memory fallback when its account is removed', async () => {

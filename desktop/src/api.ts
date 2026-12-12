@@ -74,9 +74,18 @@ const ACCOUNT_STORE_LOCK_NAME = 'newapi-account-store';
 function persistsPlaintext(migration: AccountStoreMigration): boolean {
   return migration.kind === 'legacy-session' || migration.key === ACCOUNTS_V2_KEY;
 }
-// A failed secure write makes plaintext the fallback; do not let background
-// migrations rewrite that fallback until secure persistence succeeds again.
+// A failed secure write makes plaintext the fallback; do not rewrite that
+// fallback until secure persistence succeeds again.
 let blockPlaintextPersistence = false;
+
+function assertPlaintextAccountStoreMutationAllowed(store: AccountStore): void {
+  if (blockPlaintextPersistence && store.version === 2) {
+    throw new SessionNetworkError(
+      'Refusing to modify plaintext account storage after a secure-storage failure; retry secure persistence first',
+    );
+  }
+}
+
 const PAGE_SIZE = 100;
 const MAX_TOKEN_PAGES = 20;
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -718,6 +727,7 @@ function readAccountStore(options: { scheduleMigrations?: boolean } = {}): Accou
 }
 
 function writeAccountStore(store: AccountStore, notify = true): void {
+  assertPlaintextAccountStoreMutationAllowed(store);
   if (store.version === 3) {
     const existing = localStorage.getItem(ACCOUNTS_V3_KEY);
     if (existing !== null && parseAccountStore(existing)?.version !== 3) {
@@ -1079,6 +1089,7 @@ export async function saveSession(session: StoredSession | null): Promise<void> 
 export async function setActiveAccount(accountId: string): Promise<StoredSession | null> {
   return withAccountStoreLock(async () => {
     const store = readAccountStore({ scheduleMigrations: false });
+    assertPlaintextAccountStoreMutationAllowed(store);
     const key = findAccountKey(store, accountId);
     if (!key) {
       return null;
@@ -1094,6 +1105,7 @@ export async function setActiveAccount(accountId: string): Promise<StoredSession
 export async function removeAccount(accountId: string, expected?: StoredSession): Promise<void> {
   return withAccountStoreLock(async () => {
     const store = readAccountStore({ scheduleMigrations: false });
+    assertPlaintextAccountStoreMutationAllowed(store);
     const key = findAccountKey(store, accountId);
     if (!key) {
       return;

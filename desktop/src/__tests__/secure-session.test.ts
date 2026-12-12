@@ -108,14 +108,21 @@ function createLockManager() {
   };
 }
 
-function seedV2(session: StoredSession): string {
+function seedV2Accounts(
+  activeAccountId: string,
+  accounts: Record<string, StoredSession>,
+): string {
   const raw = JSON.stringify({
     version: 2,
-    activeAccountId: ACCOUNT_ID,
-    accounts: { [ACCOUNT_ID]: session },
+    activeAccountId,
+    accounts,
   });
   storage.values.set(V2_KEY, raw);
   return raw;
+}
+
+function seedV2(session: StoredSession): string {
+  return seedV2Accounts(ACCOUNT_ID, { [ACCOUNT_ID]: session });
 }
 
 function seedV3(session: StoredSession): void {
@@ -226,6 +233,75 @@ describe('desktop secure session storage', () => {
     expect(storage.values.has(V3_KEY)).toBe(false);
     expect(emit).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalled();
+  });
+
+  it('rejects active-account changes after a failed secure migration without rewriting v2', async () => {
+    const active = makeSession();
+    const target = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'second-access',
+      refresh_token: 'second-refresh',
+      session_id: 'second-session',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const targetId = api.accountIdOf(target);
+    const original = seedV2Accounts(ACCOUNT_ID, {
+      [ACCOUNT_ID]: active,
+      [targetId]: target,
+    });
+    secure.writeSecret
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(false);
+
+    const activation = api.setActiveAccount(targetId);
+    await expect(activation).rejects.toBeInstanceOf(api.SessionNetworkError);
+    await expect(activation).rejects.toThrow(/plaintext account storage/i);
+
+    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.has(V3_KEY)).toBe(false);
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('rejects account removal after a failed secure migration without deleting secrets or rewriting v2', async () => {
+    const active = makeSession();
+    const other = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'second-access',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const otherId = api.accountIdOf(other);
+    const original = seedV2Accounts(ACCOUNT_ID, {
+      [ACCOUNT_ID]: active,
+      [otherId]: other,
+    });
+    secure.writeSecret
+      .mockImplementationOnce(async (key: string, value: string) => {
+        secure.secrets.set(key, value);
+      })
+      .mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(false);
+    expect(secure.secrets.has(ACCOUNT_ID)).toBe(true);
+
+    const removal = api.removeAccount(ACCOUNT_ID);
+    await expect(removal).rejects.toBeInstanceOf(api.SessionNetworkError);
+    await expect(removal).rejects.toThrow(/plaintext account storage/i);
+
+    expect(secure.deleteSecret).not.toHaveBeenCalled();
+    expect(secure.secrets.has(ACCOUNT_ID)).toBe(true);
+    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.has(V3_KEY)).toBe(false);
+    expect(storage.setItem).not.toHaveBeenCalled();
   });
 
   it('does not normalize plaintext v2 after a failed secure migration', async () => {

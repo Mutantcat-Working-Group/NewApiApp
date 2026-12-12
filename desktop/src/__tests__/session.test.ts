@@ -2,6 +2,7 @@ import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   __resetRefreshCoordinatorForTests,
+  __resetSecureMigrationStateForTests,
   NewApiClient,
   RateLimitError,
   SessionExpiredError,
@@ -145,6 +146,7 @@ function createStorage() {
 let storage: ReturnType<typeof createStorage>;
 
 beforeEach(() => {
+  __resetSecureMigrationStateForTests();
   storage = createStorage();
   secure.secrets.clear();
   secure.readSecret.mockReset().mockImplementation(async (key: string) => secure.secrets.get(key) ?? null);

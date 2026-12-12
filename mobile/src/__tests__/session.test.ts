@@ -17,6 +17,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Keychain from 'react-native-keychain';
 import {
   __resetRefreshCoordinatorForTests,
+  __resetSecureMigrationStateForTests,
   NewApiClient,
   RateLimitError,
   SessionExpiredError,
@@ -128,6 +129,7 @@ function serviceFor(key: string): string {
 }
 
 beforeEach(() => {
+  __resetSecureMigrationStateForTests();
   jest.clearAllMocks();
   values = new Map<string, string>();
   keychain = new Map<string, string>();

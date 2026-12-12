@@ -855,6 +855,15 @@ function secretGenerationOf(session: StoredSession): string {
   return secretKeyOf(session, accountIdOf(session));
 }
 
+function secretGenerationKeys(
+  sessions: Iterable<StoredSession>,
+  preservedKey?: string,
+): string[] {
+  return [
+    ...new Set([...sessions].map(secretGenerationOf).filter((key) => key !== preservedKey)),
+  ];
+}
+
 function migrateAccountKeys(store: AccountStore): {
   store: AccountStore;
   changed: boolean;
@@ -1375,6 +1384,7 @@ async function commitSession(
   accountId: string,
   session: StoredSession,
   previous: StoredSession | null,
+  retiredSecretKeys: Iterable<string> = [],
 ): Promise<void> {
   // A credential change always gets a new generation, even if the caller's
   // session object still carries the previous metadata key.
@@ -1385,8 +1395,11 @@ async function commitSession(
   }
   store.accounts[accountId] = metadataOf(versioned);
   const previousKey = previous ? secretKeyOf(previous, accountIdOf(previous)) : null;
-  const deletionKeys =
-    previousKey && previousKey !== secretKey ? [secretKey, previousKey] : [secretKey];
+  const deletionKeys = [...new Set([
+    secretKey,
+    ...(previousKey ? [previousKey] : []),
+    ...retiredSecretKeys,
+  ])];
   await persistSecretDeletionIntent(deletionKeys);
   try {
     await writeSecretOrThrow(secretKey, secretPayloadOf(versioned));
@@ -1574,6 +1587,8 @@ export async function storeSession(
     }
 
     const id = accountIdOf(nextSession);
+    const matchingKeys = store.version === 3 ? findAccountKeys(store, id) : [];
+    const matchingSessions = matchingKeys.map((key) => store.accounts[key]);
     const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
     const activeIsSameAccount = Boolean(
       activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, nextSession),
@@ -1597,7 +1612,7 @@ export async function storeSession(
     }
 
     const current = existing;
-    const needsMigration = activeIsSameAccount;
+    const needsMigration = activeIsSameAccount || matchingKeys.length > 1;
     // The dashboard's own success path writes the fresh user back. Broadcasting
     // that write makes the window reload the very request that produced it,
     // forever, and the site answers the loop with 429s. Nothing changed here,
@@ -1633,6 +1648,15 @@ export async function storeSession(
           isSameAccount(previous, nextSession) &&
           authStateEqual(previous, nextSession),
         );
+        const preservedGeneration =
+          reuseSecret && previous ? secretGenerationOf(previous) : undefined;
+        const retiredSecretKeys = secretGenerationKeys(
+          [...matchingSessions, ...(previous ? [previous] : [])],
+          preservedGeneration,
+        );
+        for (const matchingKey of matchingKeys) {
+          delete store.accounts[matchingKey];
+        }
         if (oldActiveId && oldActiveId !== id) {
           delete store.accounts[oldActiveId];
           store.activeAccountId = id;
@@ -1644,6 +1668,7 @@ export async function storeSession(
           const preservedKey =
             previous.secret_key ??
             (id === accountIdOf(previous) ? undefined : accountIdOf(previous));
+          await persistSecretDeletionIntent(retiredSecretKeys);
           store.accounts[id] = metadataOf({ ...nextSession, secret_key: preservedKey });
           writeAccountStore(store, true, [id]);
           clearPlaintextPersistenceBlock();
@@ -1653,7 +1678,7 @@ export async function storeSession(
           }
           await flushSecretDeletions();
         } else {
-          await commitSession(store, id, nextSession, previous);
+          await commitSession(store, id, nextSession, previous, retiredSecretKeys);
         }
       }
       await retryMemorySessionsAfterWrite();
@@ -1677,11 +1702,16 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
         removeMemorySessionAccount(id);
       }
       assertAccountAvailableInThisRealm(id);
+      const matchingKeys = store.version === 3 ? findAccountKeys(store, id) : [];
+      const matchingSessions = matchingKeys.map((key) => store.accounts[key]);
       const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
       const activeIsSameAccount = Boolean(
         activeEntry && store.activeAccountId !== id && isSameAccount(activeEntry, session),
       );
-      const source = store.accounts[id] ?? (activeIsSameAccount ? activeEntry : null);
+      const sourceKey = findAccountKey(store, id);
+      const source = store.version === 3
+        ? (sourceKey ? store.accounts[sourceKey] : null)
+        : (store.accounts[id] ?? (activeIsSameAccount ? activeEntry : null));
       const existing =
         store.version === 3 && !session.access_token
           ? await reattachSecretOrThrow(source ?? null)
@@ -1716,6 +1746,15 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
             isSameAccount(existing, nextSession) &&
             authStateEqual(existing, nextSession),
           );
+          const preservedGeneration =
+            reuseSecret && existing ? secretGenerationOf(existing) : undefined;
+          const retiredSecretKeys = secretGenerationKeys(
+            [...matchingSessions, ...(existing ? [existing] : [])],
+            preservedGeneration,
+          );
+          for (const matchingKey of matchingKeys) {
+            delete store.accounts[matchingKey];
+          }
           store.activeAccountId = id;
           if (oldActiveId && oldActiveId !== id) {
             delete store.accounts[oldActiveId];
@@ -1724,12 +1763,13 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
             const preservedKey =
               existing.secret_key ??
               (id === accountIdOf(existing) ? undefined : accountIdOf(existing));
+            await persistSecretDeletionIntent(retiredSecretKeys);
             store.accounts[id] = metadataOf({ ...nextSession, secret_key: preservedKey });
             writeAccountStore(store, true, [id]);
             clearPlaintextPersistenceBlock();
             await flushSecretDeletions();
           } else {
-            await commitSession(store, id, nextSession, existing);
+            await commitSession(store, id, nextSession, existing, retiredSecretKeys);
           }
         }
         forgetMemorySession(id);
@@ -1755,7 +1795,17 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
       : null;
     if (activeKey && active) {
       assertAccountAvailableInThisRealm(accountIdOf(active));
-      delete store.accounts[activeKey];
+      const removalKeys =
+        store.version === 3 ? findAccountKeys(store, accountIdOf(active)) : [activeKey];
+      const removals = store.version === 3
+        ? removalKeys.map((key) => ({ session: store.accounts[key] }))
+        : [{ session: active }];
+      if (store.version === 3 && !removals.some((entry) => entry.session === active)) {
+        removals.push({ session: active });
+      }
+      for (const removalKey of removalKeys) {
+        delete store.accounts[removalKey];
+      }
       if (store.activeAccountId === activeKey) {
         const remaining = Object.keys(store.accounts).filter((key) => {
           const sessionEntry = store.accounts[key];
@@ -1763,7 +1813,7 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
         });
         store.activeAccountId = remaining[0] ?? null;
       }
-      await deleteSecretAndStore(store, { session: active });
+      await deleteSecretAndStore(store, removals);
       if (store.version === 2) {
         await ensureSecureAccountStore(store);
         notifyAccountsChanged();

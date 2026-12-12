@@ -1571,6 +1571,122 @@ describe('desktop secure session storage', () => {
       expect(storage.values.has(OUTBOX_KEY)).toBe(false);
     });
 
+    it('removes every active identity duplicate when saveSession logs out', async () => {
+      seedConflictingV3Duplicates();
+      const persist = storage.setItem.getMockImplementation()!;
+      let queuedAtCommit: string[] = [];
+      storage.setItem.mockImplementation((key, value) => {
+        if (key === V3_KEY) {
+          queuedAtCommit = JSON.parse(storage.values.get(OUTBOX_KEY) ?? '[]') as string[];
+        }
+        persist(key, value);
+      });
+
+      await expect(api.saveSession(null)).resolves.toBeNull();
+
+      expect(queuedAtCommit).toEqual(expect.arrayContaining(['generation-a', 'generation-b']));
+      expect(readV3().accounts).toEqual({});
+      expect(readV3().activeAccountId).toBeNull();
+      expect(secure.deleteSecret).toHaveBeenCalledWith('generation-a');
+      expect(secure.deleteSecret).toHaveBeenCalledWith('generation-b');
+      expect(secure.secrets.has('generation-a')).toBe(false);
+      expect(secure.secrets.has('generation-b')).toBe(false);
+      expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+    });
+
+    it.each(['refresh', 'login'] as const)(
+      'collapses every duplicate generation when %s rotates the active identity',
+      async (operation) => {
+        const { active } = seedConflictingV3Duplicates();
+        const next = operation === 'refresh'
+          ? {
+              ...active,
+              access_token: 'refreshed-access',
+              refresh_token: 'refreshed-refresh',
+              session_id: 'refreshed-session',
+            }
+          : makeSession({
+              access_token: 'fresh-login-access',
+              refresh_token: 'fresh-login-refresh',
+              session_id: 'fresh-login-session',
+            });
+        const persist = storage.setItem.getMockImplementation()!;
+        let queuedAtCommit: string[] = [];
+        storage.setItem.mockImplementation((key, value) => {
+          if (key === V3_KEY) {
+            queuedAtCommit = JSON.parse(storage.values.get(OUTBOX_KEY) ?? '[]') as string[];
+          }
+          persist(key, value);
+        });
+
+        const write = operation === 'refresh'
+          ? api.storeSession(next, active)
+          : api.saveSession(next);
+        await expect(write).resolves.toEqual(next);
+
+        const stored = readV3();
+        expect(Object.keys(stored.accounts)).toEqual([ACCOUNT_ID]);
+        expect(stored.activeAccountId).toBe(ACCOUNT_ID);
+        expect(stored.accounts[ACCOUNT_ID].secret_key).toEqual(expect.any(String));
+        expect(stored.accounts[ACCOUNT_ID].secret_key).not.toBe('generation-a');
+        expect(stored.accounts[ACCOUNT_ID].secret_key).not.toBe('generation-b');
+        expect(queuedAtCommit).toEqual(expect.arrayContaining([
+          'generation-a',
+          'generation-b',
+          stored.accounts[ACCOUNT_ID].secret_key,
+        ]));
+        expect(secure.secrets.get(stored.accounts[ACCOUNT_ID].secret_key!)).toBe(secretOf(next));
+        expect(secure.deleteSecret).toHaveBeenCalledWith('generation-a');
+        expect(secure.deleteSecret).toHaveBeenCalledWith('generation-b');
+        expect(secure.secrets.has('generation-a')).toBe(false);
+        expect(secure.secrets.has('generation-b')).toBe(false);
+        expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+      },
+    );
+
+    it.each(['refresh', 'login'] as const)(
+      'preserves only the active generation when %s reuses the active identity',
+      async (operation) => {
+        const { active } = seedConflictingV3Duplicates();
+        const next = operation === 'refresh'
+          ? { ...active, access_expires_at: active.access_expires_at + 60 }
+          : {
+              ...active,
+              access_token: '',
+              refresh_token: '',
+              session_id: '',
+              access_expires_at: active.access_expires_at + 60,
+            };
+        const expected = { ...active, access_expires_at: active.access_expires_at + 60 };
+        const persist = storage.setItem.getMockImplementation()!;
+        let queuedAtCommit: string[] = [];
+        storage.setItem.mockImplementation((key, value) => {
+          if (key === V3_KEY) {
+            queuedAtCommit = JSON.parse(storage.values.get(OUTBOX_KEY) ?? '[]') as string[];
+          }
+          persist(key, value);
+        });
+
+        const write = operation === 'refresh'
+          ? api.storeSession(next, active)
+          : api.saveSession(next);
+        await expect(write).resolves.toEqual(expected);
+
+        const stored = readV3();
+        expect(Object.keys(stored.accounts)).toEqual([ACCOUNT_ID]);
+        expect(stored.activeAccountId).toBe(ACCOUNT_ID);
+        expect(stored.accounts[ACCOUNT_ID].secret_key).toBe('generation-b');
+        expect(queuedAtCommit).toEqual(expect.arrayContaining(['generation-a']));
+        expect(queuedAtCommit).not.toContain('generation-b');
+        expect(secure.writeSecret).not.toHaveBeenCalled();
+        expect(secure.secrets.get('generation-b')).toBe(secretOf(active));
+        expect(secure.deleteSecret).toHaveBeenCalledWith('generation-a');
+        expect(secure.deleteSecret).not.toHaveBeenCalledWith('generation-b');
+        expect(secure.secrets.has('generation-a')).toBe(false);
+        expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+      },
+    );
+
     it('fails closed when any duplicate secret generation cannot be read', async () => {
       const { canonical, active } = seedConflictingV3Duplicates();
       secure.readSecret.mockImplementation(async (key: string) => {

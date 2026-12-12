@@ -806,8 +806,10 @@ describe('desktop secure session storage', () => {
   it('keeps the secure secret when deletion metadata persistence fails', async () => {
     const session = makeSession();
     seedV3(session);
-    storage.setItem.mockImplementationOnce(() => {
-      throw new Error('metadata write failed');
+    const persist = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key, value) => {
+      if (key === V3_KEY) throw new Error('metadata write failed');
+      persist(key, value);
     });
 
     await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow('metadata write failed');
@@ -816,6 +818,47 @@ describe('desktop secure session storage', () => {
     expect(secure.writeSecret).not.toHaveBeenCalled();
     expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('aborts account removal before metadata commit when deletion intent cannot be persisted', async () => {
+    const session = makeSession();
+    seedV3(session);
+    const persist = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key, value) => {
+      if (key === OUTBOX_KEY) throw new Error('outbox write failed');
+      persist(key, value);
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(/deletion intent/);
+
+    expect(storage.setItem).not.toHaveBeenCalledWith(V3_KEY, expect.any(String));
+    expect(secure.deleteSecret).not.toHaveBeenCalled();
+    expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('recovers a crash after account-removal metadata commit on restart', async () => {
+    const session = makeSession();
+    seedV3(session);
+    const persist = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key, value) => {
+      persist(key, value);
+      if (key === V3_KEY) throw new Error('simulated crash after metadata commit');
+    });
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow('simulated crash after metadata commit');
+
+    expect(readV3().accounts).toEqual({});
+    expect(JSON.parse(storage.values.get(OUTBOX_KEY)!)).toEqual([ACCOUNT_ID]);
+    expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+
+    api.__resetSecureMigrationStateForTests();
+    storage.setItem.mockImplementation(persist);
+    await api.migrateLegacyAccountStore();
+
+    expect(secure.secrets.has(ACCOUNT_ID)).toBe(false);
+    expect(storage.values.has(OUTBOX_KEY)).toBe(false);
   });
 
   it('keeps metadata removed and surfaces an error when secure deletion fails', async () => {
@@ -971,29 +1014,180 @@ describe('desktop secure session storage', () => {
       expect(secure.secrets.has(ACCOUNT_ID)).toBe(false);
     });
 
-    it('queues a new orphan when the metadata commit fails and keeps the old generation valid', async () => {
+    it('queues both generations before a failed metadata commit and cleans only the new orphan', async () => {
       const previous = makeSession();
       seedV3(previous);
       const updated = makeSession({ access_token: 'updated-token' });
-      storage.setItem.mockImplementationOnce(() => {
-        throw new Error('metadata write failed');
+      const persist = storage.setItem.getMockImplementation()!;
+      storage.setItem.mockImplementation((key, value) => {
+        if (key === V3_KEY) throw new Error('metadata write failed');
+        persist(key, value);
       });
 
       await expect(api.storeSession(updated)).rejects.toThrow('metadata write failed');
 
       const queued = JSON.parse(storage.values.get(OUTBOX_KEY)!) as string[];
-      expect(queued).toHaveLength(1);
-      expect(queued[0]).not.toBe(ACCOUNT_ID);
-      expect(secure.secrets.get(queued[0])).toBe(secretOf(updated));
+      expect(queued).toHaveLength(2);
+      expect(queued).toEqual(expect.arrayContaining([ACCOUNT_ID, expect.any(String)]));
+      const orphan = queued.find((key) => key !== ACCOUNT_ID)!;
+      expect(secure.secrets.get(orphan)).toBe(secretOf(updated));
       expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(previous));
       expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(previous));
+
+      api.__resetSecureMigrationStateForTests();
+      storage.setItem.mockImplementation(persist);
+      await api.migrateLegacyAccountStore();
+
+      expect(secure.secrets.has(orphan)).toBe(false);
+      expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(previous));
+      expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+    });
+
+    it('aborts credential rotation before metadata commit when deletion intent cannot be persisted', async () => {
+      const previous = makeSession();
+      seedV3(previous);
+      const updated = makeSession({ access_token: 'updated-token' });
+      const persist = storage.setItem.getMockImplementation()!;
+      storage.setItem.mockImplementation((key, value) => {
+        if (key === OUTBOX_KEY) throw new Error('outbox write failed');
+        persist(key, value);
+      });
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      await expect(api.storeSession(updated)).rejects.toThrow(/deletion intent/);
+
+      expect(storage.setItem).not.toHaveBeenCalledWith(V3_KEY, expect.any(String));
+      expect(secure.deleteSecret).not.toHaveBeenCalledWith(ACCOUNT_ID);
+      expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(previous));
+      expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(previous));
+    });
+
+    it('recovers a crash after rotation metadata commit by deleting only the retired key on restart', async () => {
+      const previous = makeSession();
+      seedV3(previous);
+      const updated = makeSession({ access_token: 'updated-token' });
+      const persist = storage.setItem.getMockImplementation()!;
+      storage.setItem.mockImplementation((key, value) => {
+        persist(key, value);
+        if (key === V3_KEY) throw new Error('simulated crash after metadata commit');
+      });
+
+      await expect(api.storeSession(updated)).rejects.toThrow('simulated crash after metadata commit');
+
+      const metadata = readV3().accounts[ACCOUNT_ID];
+      const newKey = metadata.secret_key!;
+      expect(newKey).not.toBe(ACCOUNT_ID);
+      expect(JSON.parse(storage.values.get(OUTBOX_KEY)!)).toEqual(
+        expect.arrayContaining([ACCOUNT_ID, newKey]),
+      );
+      expect(secure.secrets.get(newKey)).toBe(secretOf(updated));
+      expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(previous));
+
+      api.__resetSecureMigrationStateForTests();
+      storage.setItem.mockImplementation(persist);
+      await api.migrateLegacyAccountStore();
+
+      expect(secure.secrets.has(ACCOUNT_ID)).toBe(false);
+      expect(secure.secrets.get(newKey)).toBe(secretOf(updated));
+      expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+    });
+
+    it('retries legacy account-key deletion on a later outbox flush', async () => {
+      const previous = makeSession();
+      seedV3(previous);
+      const updated = makeSession({ access_token: 'updated-token' });
+      secure.deleteSecret.mockRejectedValue(new Error('delete failed'));
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      await api.storeSession(updated);
+
+      const metadata = readV3().accounts[ACCOUNT_ID];
+      expect(metadata.secret_key).not.toBe(ACCOUNT_ID);
+      expect(JSON.parse(storage.values.get(OUTBOX_KEY)!)).toEqual([ACCOUNT_ID]);
+      expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(previous));
+      expect(secure.secrets.get(metadata.secret_key!)).toBe(secretOf(updated));
+
+      api.__resetSecureMigrationStateForTests();
+      secure.deleteSecret.mockImplementation(async (key: string) => {
+        secure.secrets.delete(key);
+      });
+      await api.migrateLegacyAccountStore();
+
+      expect(secure.secrets.has(ACCOUNT_ID)).toBe(false);
+      expect(secure.secrets.get(metadata.secret_key!)).toBe(secretOf(updated));
+      expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+    });
+
+    it('aborts migration before metadata commit when deletion intent cannot be persisted', async () => {
+      const session = makeSession();
+      const original = seedV2(session);
+      secure.secrets.set(ACCOUNT_ID, secretOf(session));
+      const persist = storage.setItem.getMockImplementation()!;
+      storage.setItem.mockImplementation((key, value) => {
+        if (key === OUTBOX_KEY) throw new Error('outbox write failed');
+        persist(key, value);
+      });
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+        secureWriteFailed: true,
+        cleanupPending: false,
+      });
+
+      expect(storage.setItem).not.toHaveBeenCalledWith(V3_KEY, expect.any(String));
+      expect(storage.values.get(V2_KEY)).toBe(original);
+      expect(storage.values.has(V3_KEY)).toBe(false);
+      expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+    });
+
+    it('recovers a crash after migration metadata commit by deleting only legacy keys on restart', async () => {
+      const session = makeSession();
+      seedV2(session);
+      secure.secrets.set(ACCOUNT_ID, secretOf(session));
+      const persist = storage.setItem.getMockImplementation()!;
+      storage.setItem.mockImplementation((key, value) => {
+        persist(key, value);
+        if (key === V3_KEY) throw new Error('simulated crash after metadata commit');
+      });
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+        secureWriteFailed: true,
+        cleanupPending: false,
+      });
+
+      const metadata = readV3().accounts[ACCOUNT_ID];
+      const newKey = metadata.secret_key!;
+      expect(newKey).not.toBe(ACCOUNT_ID);
+      expect(JSON.parse(storage.values.get(OUTBOX_KEY)!)).toEqual(
+        expect.arrayContaining([ACCOUNT_ID, newKey]),
+      );
+      expect(secure.secrets.get(newKey)).toBe(secretOf(session));
+      expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+
+      api.__resetSecureMigrationStateForTests();
+      storage.setItem.mockImplementation(persist);
+      await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+        secureWriteFailed: false,
+        cleanupPending: false,
+      });
+
+      expect(secure.secrets.has(ACCOUNT_ID)).toBe(false);
+      expect(secure.secrets.get(newKey)).toBe(secretOf(session));
+      expect(storage.values.has(OUTBOX_KEY)).toBe(false);
     });
 
     it('retries a failed migration with a new generation while preserving the v2 credential', async () => {
       const session = makeSession();
       const original = seedV2(session);
-      storage.setItem.mockImplementationOnce(() => {
-        throw new Error('metadata write failed');
+      const persist = storage.setItem.getMockImplementation()!;
+      let failMetadata = true;
+      storage.setItem.mockImplementation((key, value) => {
+        if (key === V3_KEY && failMetadata) {
+          failMetadata = false;
+          throw new Error('metadata write failed');
+        }
+        persist(key, value);
       });
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const migrate = api.migrateLegacyAccountStore;
@@ -1015,8 +1209,14 @@ describe('desktop secure session storage', () => {
     it('never overwrites a newer generation when a stale migration is retried', async () => {
       const session = makeSession();
       seedV2(session);
-      storage.setItem.mockImplementationOnce(() => {
-        throw new Error('metadata write failed');
+      const persist = storage.setItem.getMockImplementation()!;
+      let failMetadata = true;
+      storage.setItem.mockImplementation((key, value) => {
+        if (key === V3_KEY && failMetadata) {
+          failMetadata = false;
+          throw new Error('metadata write failed');
+        }
+        persist(key, value);
       });
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const migrate = api.migrateLegacyAccountStore;

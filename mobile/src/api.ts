@@ -666,6 +666,7 @@ async function secureAccountStore(
         secureStore.activeAccountId = pending.activeAccountId;
       }
     }
+    await persistSecretDeletionIntent([...writtenKeys, ...legacySecretKeys]);
     await writeAccountStore(secureStore);
   } catch (error) {
     await queueSecretDeletions(writtenKeys);
@@ -775,11 +776,15 @@ function parseAccountStore(raw: string | null): AccountStore | null {
 
 async function readReferencedSecretKeys(): Promise<Set<string>> {
   const referenced = new Set<string>();
-  const store = parseAccountStore(await AsyncStorage.getItem(ACCOUNTS_V3_KEY));
-  if (store?.version !== 3) return referenced;
+  const secureRaw = await AsyncStorage.getItem(ACCOUNTS_V3_KEY);
+  const store = parseAccountStore(
+    secureRaw !== null ? secureRaw : await AsyncStorage.getItem(ACCOUNTS_V2_KEY),
+  );
+  if (!store || (secureRaw !== null ? store.version !== 3 : store.version !== 2)) {
+    return referenced;
+  }
   for (const [key, session] of Object.entries(store.accounts)) {
-    referenced.add(key);
-    referenced.add(secretKeyOf(session, accountIdOf(session)));
+    referenced.add(secretKeyOf(session, key));
   }
   return referenced;
 }
@@ -796,6 +801,14 @@ async function queueSecretDeletions(keys: Iterable<string>): Promise<void> {
     } catch (error) {
       console.warn('Unable to delete an orphaned session secret', key, error);
     }
+  }
+}
+
+async function persistSecretDeletionIntent(keys: Iterable<string>): Promise<void> {
+  if (!(await secretDeletionOutbox.queue(keys))) {
+    throw new SessionNetworkError(
+      'Unable to persist secret deletion intent before committing account metadata',
+    );
   }
 }
 
@@ -1023,14 +1036,19 @@ async function commitSession(
     await queueSecretDeletions([secretKey]);
     throw secureStorageError(error);
   }
+  const deletionKeys =
+    previousKey && previousKey !== secretKey ? [secretKey, previousKey] : [secretKey];
+  try {
+    await persistSecretDeletionIntent(deletionKeys);
+  } catch (error) {
+    await queueSecretDeletions([secretKey]);
+    throw error;
+  }
   try {
     await writeAccountStore(store);
   } catch (error) {
     await queueSecretDeletions([secretKey]);
     throw error;
-  }
-  if (previousKey && previousKey !== secretKey) {
-    await deleteSecretBestEffort(previousKey);
   }
   await flushSecretDeletions();
 }
@@ -1043,9 +1061,11 @@ async function deleteSecretAndStore(
   // The metadata write is the commit point. A missing secret is already clean;
   // a rejected read must abort before metadata is changed.
   const resolvedInspection = inspection ?? (await inspectSecret(previous));
+  if (resolvedInspection.raw !== null) {
+    await persistSecretDeletionIntent([resolvedInspection.key]);
+  }
   await writeAccountStore(store);
   if (resolvedInspection.raw !== null) {
-    await queueSecretDeletions([resolvedInspection.key]);
     try {
       await deleteSecret(resolvedInspection.key);
     } catch (error) {

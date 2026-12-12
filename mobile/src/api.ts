@@ -59,6 +59,13 @@ type AccountStoreMigration =
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const ACCOUNTS_V2_KEY = 'newapi.accounts.v2';
 const ACCOUNTS_V3_KEY = 'newapi.accounts.v3';
+
+function persistsPlaintext(migration: AccountStoreMigration): boolean {
+  return migration.kind === 'legacy-session' || migration.key === ACCOUNTS_V2_KEY;
+}
+// A failed secure write makes plaintext the fallback; do not let background
+// migrations rewrite that fallback until secure persistence succeeds again.
+let blockPlaintextPersistence = false;
 const PAGE_SIZE = 100;
 const MAX_TOKEN_PAGES = 20;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
@@ -315,6 +322,10 @@ export function __resetRefreshCoordinatorForTests(): void {
   refreshFlights.clear();
 }
 
+export function __resetSecureMigrationStateForTests(): void {
+  blockPlaintextPersistence = false;
+}
+
 export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
   if (normalizeBaseUrl(a.baseUrl) !== normalizeBaseUrl(b.baseUrl)) {
     return false;
@@ -525,6 +536,7 @@ async function ensureSecureAccountStore(
   try {
     return await secureAccountStore(store, pending);
   } catch (error) {
+    blockPlaintextPersistence = true;
     throw secureStorageError(error);
   }
 }
@@ -567,6 +579,7 @@ async function secureAccountStore(
   }
   await writeAccountStore(secureStore);
   await AsyncStorage.removeItem(ACCOUNTS_V2_KEY);
+  blockPlaintextPersistence = false;
   return secureStore;
 }
 
@@ -709,7 +722,7 @@ async function readAccountStore(options: { scheduleMigrations?: boolean } = {}):
   const parsed = parseAccountStore(raw);
   if (parsed?.version === 2) {
     const migration = migrateAccountKeys(parsed);
-    if (migration.changed && scheduleMigrations) {
+    if (migration.changed && scheduleMigrations && !blockPlaintextPersistence) {
       scheduleAccountStoreMigration({
         kind: 'accounts',
         key: ACCOUNTS_V2_KEY,
@@ -727,7 +740,7 @@ async function readAccountStore(options: { scheduleMigrations?: boolean } = {}):
     const id = accountIdOf(legacy);
     store.accounts[id] = legacy;
     store.activeAccountId = id;
-    if (scheduleMigrations) {
+    if (scheduleMigrations && !blockPlaintextPersistence) {
       scheduleAccountStoreMigration({
         kind: 'legacy-session',
         accountKey: ACCOUNTS_V2_KEY,
@@ -753,8 +766,14 @@ async function writeAccountStore(store: AccountStore): Promise<void> {
 
 /** 迁移写入排在同一串行队列中，并在锁内重读快照，避免覆盖更新的账号状态。 */
 function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
+  if (blockPlaintextPersistence && persistsPlaintext(migration)) {
+    return;
+  }
   void serializeAccountWrite(async () => {
     try {
+      if (blockPlaintextPersistence && persistsPlaintext(migration)) {
+        return;
+      }
       if (migration.kind === 'accounts') {
         if (
           (migration.key === ACCOUNTS_V2_KEY && (await AsyncStorage.getItem(ACCOUNTS_V3_KEY)) !== null) ||
@@ -814,6 +833,7 @@ export async function migrateLegacyAccountStore(): Promise<boolean> {
     }
     return true;
   }).catch((error: unknown) => {
+    blockPlaintextPersistence = true;
     console.warn('Session secure-storage migration was skipped; legacy data was preserved', error);
     return false;
   });

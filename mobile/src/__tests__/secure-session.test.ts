@@ -125,6 +125,7 @@ let values: Map<string, string>;
 let keychain: Map<string, string>;
 
 beforeEach(() => {
+  api.__resetSecureMigrationStateForTests();
   jest.clearAllMocks();
   values = new Map<string, string>();
   keychain = new Map<string, string>();
@@ -216,6 +217,79 @@ describe('mobile secure session storage', () => {
     await expect(api.loadSession()).resolves.toEqual(session);
   });
 
+  test('does not normalize plaintext v2 after a failed secure migration', async () => {
+    const session = makeSession();
+    const legacyId = `${SITE}|alice`;
+    const original = JSON.stringify({
+      version: 2,
+      activeAccountId: legacyId,
+      accounts: { [legacyId]: session },
+    });
+    values.set(V2_KEY, original);
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(false);
+    await expect(api.loadSession()).resolves.toEqual(session);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(values.get(V2_KEY)).toBe(original);
+    expect(values.has(V3_KEY)).toBe(false);
+  });
+
+  test('does not persist a legacy session to v2 after a failed secure migration', async () => {
+    const session = makeSession({ access_token: 'legacy-access' });
+    const original = JSON.stringify(session);
+    values.set(LEGACY_SESSION_KEY, original);
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(false);
+    await expect(api.loadSession()).resolves.toEqual(session);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(values.has(V2_KEY)).toBe(false);
+    expect(values.get(LEGACY_SESSION_KEY)).toBe(original);
+    expect(values.has(V3_KEY)).toBe(false);
+  });
+
+  test('allows plaintext key normalization after a later successful secure migration', async () => {
+    const session = makeSession();
+    const legacyId = `${SITE}|alice`;
+    const original = JSON.stringify({
+      version: 2,
+      activeAccountId: legacyId,
+      accounts: { [legacyId]: session },
+    });
+    values.set(V2_KEY, original);
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(false);
+    await expect(migrate()).resolves.toBe(true);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+
+    values.delete(V3_KEY);
+    values.set(V2_KEY, original);
+    await expect(api.loadSession()).resolves.toEqual(session);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(JSON.parse(values.get(V2_KEY)!)).toEqual({
+      version: 2,
+      activeAccountId: ACCOUNT_ID,
+      accounts: { [ACCOUNT_ID]: session },
+    });
+  });
+
   test('migrates the legacy single-session key before secure migration', async () => {
     const session = makeSession({ access_token: 'legacy-access' });
     values.set(LEGACY_SESSION_KEY, JSON.stringify(session));
@@ -288,6 +362,33 @@ describe('mobile secure session storage', () => {
       .mockRejectedValueOnce(new Error('keychain unavailable'));
 
     await expect(api.saveSession(login)).rejects.toThrow();
+
+    expect(values.get(V2_KEY)).toBe(original);
+    expect(values.has(V3_KEY)).toBe(false);
+  });
+
+  test('blocks plaintext normalization after a secure account-store write fails', async () => {
+    const existing = makeSession();
+    const legacyId = `${SITE}|alice`;
+    const original = JSON.stringify({
+      version: 2,
+      activeAccountId: legacyId,
+      accounts: { [legacyId]: existing },
+    });
+    values.set(V2_KEY, original);
+    const login = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'login-access',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    jest
+      .mocked(Keychain.setGenericPassword)
+      .mockResolvedValueOnce({ service: serviceFor(ACCOUNT_ID), storage: 'keychain' })
+      .mockRejectedValueOnce(new Error('keychain unavailable'));
+
+    await expect(api.saveSession(login)).rejects.toThrow();
+    await expect(api.loadSession()).resolves.toEqual(existing);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
     expect(values.get(V2_KEY)).toBe(original);
     expect(values.has(V3_KEY)).toBe(false);

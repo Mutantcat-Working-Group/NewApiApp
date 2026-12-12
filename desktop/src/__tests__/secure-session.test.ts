@@ -147,6 +147,7 @@ function readV3(): {
 let storage: ReturnType<typeof createStorage>;
 
 beforeEach(() => {
+  api.__resetSecureMigrationStateForTests();
   storage = createStorage();
   secure.secrets.clear();
   secure.readSecret.mockReset().mockImplementation(async (key: string) => secure.secrets.get(key) ?? null);
@@ -227,6 +228,89 @@ describe('desktop secure session storage', () => {
     expect(warn).toHaveBeenCalled();
   });
 
+  it('does not normalize plaintext v2 after a failed secure migration', async () => {
+    const session = makeSession();
+    const legacyId = `${SITE}|alice`;
+    const original = JSON.stringify({
+      version: 2,
+      activeAccountId: legacyId,
+      accounts: { [legacyId]: session },
+    });
+    storage.values.set(V2_KEY, original);
+    secure.writeSecret.mockImplementationOnce(async () => {
+      throw new Error('keychain unavailable');
+    });
+    const locks = createLockManager();
+    vi.stubGlobal('navigator', { locks });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(false);
+    expect(api.loadSession()).toEqual(session);
+    await Promise.allSettled(locks.request.mock.results.map((result) => result.value));
+
+    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.has(V3_KEY)).toBe(false);
+  });
+
+  it('does not persist a legacy session to v2 after a failed secure migration', async () => {
+    const session = makeSession({ access_token: 'legacy-access' });
+    const original = JSON.stringify(session);
+    storage.values.set(LEGACY_SESSION_KEY, original);
+    const locks = createLockManager();
+    vi.stubGlobal('navigator', { locks });
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(false);
+    expect(api.loadSession()).toEqual(session);
+    await Promise.allSettled(locks.request.mock.results.map((result) => result.value));
+
+    expect(storage.values.has(V2_KEY)).toBe(false);
+    expect(storage.values.get(LEGACY_SESSION_KEY)).toBe(original);
+    expect(storage.values.has(V3_KEY)).toBe(false);
+  });
+
+  it('allows plaintext key normalization after a later successful secure migration', async () => {
+    const session = makeSession();
+    const legacyId = `${SITE}|alice`;
+    const original = JSON.stringify({
+      version: 2,
+      activeAccountId: legacyId,
+      accounts: { [legacyId]: session },
+    });
+    storage.values.set(V2_KEY, original);
+    secure.writeSecret.mockImplementationOnce(async () => {
+      throw new Error('keychain unavailable');
+    });
+    const locks = createLockManager();
+    vi.stubGlobal('navigator', { locks });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migrate = (
+      api as unknown as { migrateLegacyAccountStore: () => Promise<boolean> }
+    ).migrateLegacyAccountStore;
+    await expect(migrate()).resolves.toBe(false);
+    await expect(migrate()).resolves.toBe(true);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+
+    storage.values.delete(V3_KEY);
+    storage.values.set(V2_KEY, original);
+    expect(api.loadSession()).toEqual(session);
+    await Promise.allSettled(locks.request.mock.results.map((result) => result.value));
+
+    expect(JSON.parse(storage.values.get(V2_KEY)!)).toEqual({
+      version: 2,
+      activeAccountId: ACCOUNT_ID,
+      accounts: { [ACCOUNT_ID]: session },
+    });
+  });
+
   it('migrates the legacy single-session key before secure migration', async () => {
     const session = makeSession({ access_token: 'legacy-access' });
     storage.values.set(LEGACY_SESSION_KEY, JSON.stringify(session));
@@ -300,6 +384,34 @@ describe('desktop secure session storage', () => {
     expect(storage.values.has(V3_KEY)).toBe(false);
   });
 
+  it('blocks plaintext normalization after a secure account-store write fails', async () => {
+    const existing = makeSession();
+    const legacyId = `${SITE}|alice`;
+    const original = JSON.stringify({
+      version: 2,
+      activeAccountId: legacyId,
+      accounts: { [legacyId]: existing },
+    });
+    storage.values.set(V2_KEY, original);
+    const login = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'login-access',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    secure.writeSecret
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('keychain unavailable'));
+    const locks = createLockManager();
+    vi.stubGlobal('navigator', { locks });
+
+    await expect(api.saveSession(login)).rejects.toThrow();
+    expect(api.loadSession()).toEqual(existing);
+    await Promise.allSettled(locks.request.mock.results.map((result) => result.value));
+
+    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.has(V3_KEY)).toBe(false);
+  });
+
   it('refuses to overwrite an invalid v3 account store', async () => {
     storage.values.set(V3_KEY, '{invalid-json');
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -324,6 +436,44 @@ describe('desktop secure session storage', () => {
 
     expect(secure.writeSecret).toHaveBeenCalledWith(ACCOUNT_ID, secretOf(session));
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(profileOnly));
+  });
+
+  it('persists a profile-only CAS update when expected is loaded v3 metadata', async () => {
+    const session = makeSession();
+    seedV3(session);
+    const metadataExpected = api.loadSession();
+    expect(metadataExpected).toEqual(metadataOf(session));
+    const merged = {
+      ...metadataExpected!,
+      user: makeUser({ display_name: 'Alice Updated' }),
+    };
+
+    await expect(api.storeSession(merged, metadataExpected!)).resolves.toEqual({
+      ...session,
+      user: merged.user,
+    });
+
+    expect(secure.writeSecret).toHaveBeenCalledWith(ACCOUNT_ID, secretOf(session));
+    expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(merged));
+  });
+
+  it('fails closed when the expected v3 secret cannot be read for a profile CAS', async () => {
+    const session = makeSession();
+    seedV3(session);
+    const metadataExpected = api.loadSession()!;
+    secure.readSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const merged = {
+      ...metadataExpected,
+      user: makeUser({ display_name: 'Alice Updated' }),
+    };
+
+    const result = await api.storeSession(merged, metadataExpected);
+
+    expect(result?.user).toEqual(session.user);
+    expect(secure.writeSecret).not.toHaveBeenCalled();
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
   });
 
   it('preserves the existing secret for a profile-only saveSession', async () => {

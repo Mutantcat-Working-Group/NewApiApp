@@ -70,6 +70,13 @@ const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const ACCOUNTS_V2_KEY = 'newapi.accounts.v2';
 const ACCOUNTS_V3_KEY = 'newapi.accounts.v3';
 const ACCOUNT_STORE_LOCK_NAME = 'newapi-account-store';
+
+function persistsPlaintext(migration: AccountStoreMigration): boolean {
+  return migration.kind === 'legacy-session' || migration.key === ACCOUNTS_V2_KEY;
+}
+// A failed secure write makes plaintext the fallback; do not let background
+// migrations rewrite that fallback until secure persistence succeeds again.
+let blockPlaintextPersistence = false;
 const PAGE_SIZE = 100;
 const MAX_TOKEN_PAGES = 20;
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -202,6 +209,10 @@ export function __resetRefreshCoordinatorForTests(): void {
   refreshFlights.clear();
 }
 
+export function __resetSecureMigrationStateForTests(): void {
+  blockPlaintextPersistence = false;
+}
+
 export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
   if (normalizeBaseUrl(a.baseUrl) !== normalizeBaseUrl(b.baseUrl)) {
     return false;
@@ -244,12 +255,19 @@ function mergeLatestProfile(session: StoredSession, latest: StoredSession): Stor
   if (!latest.user) {
     return session;
   }
+  // Profile-only desktop writes carry a freshly fetched profile. Refreshed
+  // credentials can carry a stale profile, so those preserve the latest one.
   return {
     ...session,
-    user: {
-      ...session.user,
-      ...latest.user,
-    },
+    user: session.access_token
+      ? {
+          ...session.user,
+          ...latest.user,
+        }
+      : {
+          ...latest.user,
+          ...session.user,
+        },
   };
 }
 
@@ -480,6 +498,7 @@ async function ensureSecureAccountStore(
   try {
     return await secureAccountStore(store, pending);
   } catch (error) {
+    blockPlaintextPersistence = true;
     throw secureStorageError(error);
   }
 }
@@ -522,6 +541,7 @@ async function secureAccountStore(
   }
   writeAccountStore(secureStore, false);
   localStorage.removeItem(ACCOUNTS_V2_KEY);
+  blockPlaintextPersistence = false;
   return secureStore;
 }
 
@@ -665,7 +685,7 @@ function readAccountStore(options: { scheduleMigrations?: boolean } = {}): Accou
   const parsed = parseAccountStore(raw);
   if (parsed?.version === 2) {
     const migration = migrateAccountKeys(parsed);
-    if (migration.changed && scheduleMigrations) {
+    if (migration.changed && scheduleMigrations && !blockPlaintextPersistence) {
       scheduleAccountStoreMigration({
         kind: 'accounts',
         key: ACCOUNTS_V2_KEY,
@@ -683,7 +703,7 @@ function readAccountStore(options: { scheduleMigrations?: boolean } = {}): Accou
     const id = accountIdOf(legacy);
     store.accounts[id] = legacy;
     store.activeAccountId = id;
-    if (scheduleMigrations) {
+    if (scheduleMigrations && !blockPlaintextPersistence) {
       scheduleAccountStoreMigration({
         kind: 'legacy-session',
         accountKey: ACCOUNTS_V2_KEY,
@@ -717,12 +737,18 @@ function writeAccountStore(store: AccountStore, notify = true): void {
  * migration survives.
  */
 function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
+  if (blockPlaintextPersistence && persistsPlaintext(migration)) {
+    return;
+  }
   if (typeof navigator === 'undefined' || !navigator.locks?.request) {
     return;
   }
   try {
     const pending = navigator.locks.request(ACCOUNT_STORE_LOCK_NAME, async () => {
       try {
+        if (blockPlaintextPersistence && persistsPlaintext(migration)) {
+          return;
+        }
         if (migration.kind === 'accounts') {
           if (
             (migration.key === ACCOUNTS_V2_KEY && localStorage.getItem(ACCOUNTS_V3_KEY) !== null) ||
@@ -818,6 +844,7 @@ export async function migrateLegacyAccountStore(): Promise<boolean> {
       return true;
     });
   } catch (error) {
+    blockPlaintextPersistence = true;
     console.warn('Session secure-storage migration was skipped; legacy data was preserved', error);
     return false;
   }
@@ -910,7 +937,8 @@ export async function storeSession(
         );
       }
       const latest = store.version === 3 ? await reattachSecret(store.accounts[key]) : store.accounts[key];
-      if (!latest || !authStateEqual(expected, latest)) {
+      const expectedWithSecret = store.version === 3 ? await reattachSecret(expected) : expected;
+      if (!latest || !expectedWithSecret || !authStateEqual(expectedWithSecret, latest)) {
         return latest;
       }
       nextSession = mergeLatestProfile(session, latest);

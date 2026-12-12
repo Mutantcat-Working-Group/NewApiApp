@@ -602,12 +602,20 @@ describe('desktop secure session storage', () => {
     vi.resetModules();
     const staleRealm = await import('../api');
 
+    await staleRealm.migrateLegacyAccountStore();
+
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe(JSON.stringify([ACCOUNT_ID]));
     expect(staleRealm.loadSession()).toBeNull();
     expect(staleRealm.loadSessionById(ACCOUNT_ID)).toBeNull();
     expect(staleRealm.listAccounts()).toEqual([]);
     await expect(staleRealm.removeAccount(ACCOUNT_ID, persisted)).rejects.toThrow(/memory|only available/i);
+    await expect(new staleRealm.NewApiClient(SITE, ACCOUNT_ID).getSelf()).rejects.toBeInstanceOf(
+      staleRealm.SessionExpiredError,
+    );
+    expect(tauriFetch).not.toHaveBeenCalled();
     expect(storage.values.get(V3_KEY)).toBe(persistedRaw);
-    expect(secure.deleteSecret).not.toHaveBeenCalled();
+    expect(secure.deleteSecret).not.toHaveBeenCalledWith(ACCOUNT_ID);
+    expect(secure.secrets.has(ACCOUNT_ID)).toBe(true);
 
     vi.mocked(tauriFetch).mockResolvedValue({
       ok: true,
@@ -618,15 +626,16 @@ describe('desktop secure session storage', () => {
     await expect(new api.NewApiClient(SITE, ACCOUNT_ID).getStatus()).resolves.toEqual({ version: 'test' });
     expect(tauriFetch).toHaveBeenCalledTimes(1);
     expect(api.loadSession()).toEqual(memory);
+    expect(api.loadSessionById(ACCOUNT_ID)).toEqual(memory);
+    expect(api.listAccounts()).toEqual([memory]);
 
     await expect(api.saveSession(memory)).resolves.toEqual(memory);
     expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
     expect(staleRealm.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(memory));
   });
 
-  it('clears stale memory-session markers during startup migration', async () => {
-    const persisted = makeSession({ access_token: 'persisted-access' });
-    seedV3(persisted);
+  it('preserves memory-session markers held by another realm during startup migration', async () => {
+    seedV3(makeSession({ access_token: 'persisted-access' }));
     storage.values.set(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([ACCOUNT_ID]));
 
     await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
@@ -634,11 +643,13 @@ describe('desktop secure session storage', () => {
       cleanupPending: false,
     });
 
-    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
-    expect(api.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(persisted));
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe(JSON.stringify([ACCOUNT_ID]));
+    expect(api.loadSession()).toBeNull();
+    expect(api.loadSessionById(ACCOUNT_ID)).toBeNull();
+    expect(api.listAccounts()).toEqual([]);
   });
 
-  it('reconciles stale markers while preserving memory held in the current realm', async () => {
+  it('preserves other realm markers while retrying memory held in the current realm', async () => {
     const persisted = makeSession({ access_token: 'persisted-access' });
     seedV3(persisted);
     const memory = makeSession({
@@ -657,8 +668,9 @@ describe('desktop secure session storage', () => {
       cleanupPending: false,
     });
 
-    expect(JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!)).toEqual([memoryId]);
+    expect(JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!)).toEqual([ACCOUNT_ID, memoryId]);
     expect(api.loadSessionById(memoryId)).toEqual(memory);
+    expect(api.loadSessionById(ACCOUNT_ID)).toBeNull();
   });
 
   it('allows an explicit fresh login to clear a stale memory-session marker', async () => {

@@ -697,14 +697,6 @@ function forgetMemorySession(accountId: string): void {
   }
 }
 
-function reconcileMemorySessionMarkers(): void {
-  for (const accountId of readMemorySessionAccountIds()) {
-    if (!memorySessions.has(accountId)) {
-      forgetMemorySession(accountId);
-    }
-  }
-}
-
 function accountRequiresLocalMemory(accountId: string): boolean {
   if (memorySessions.has(accountId)) return false;
   try {
@@ -1279,7 +1271,6 @@ async function withAccountStoreLock<T>(mutation: () => T | Promise<T>): Promise<
 export async function migrateLegacyAccountStore(): Promise<SecureStorageMigrationStatus> {
   try {
     return await withAccountStoreLock(async () => {
-      reconcileMemorySessionMarkers();
       await persistMemorySessions();
       const secureRaw = localStorage.getItem(ACCOUNTS_V3_KEY);
       if (secureRaw !== null) {

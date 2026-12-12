@@ -17,6 +17,7 @@ import {
   accountIdOf,
   listAccounts,
   loadSession,
+  migrateLegacyAccountStore,
   loadSessionById,
   removeAccount,
   setActiveAccount,
@@ -240,6 +241,7 @@ function AppContent() {
     let active = true;
     void (async () => {
       try {
+        await migrateLegacyAccountStore();
         const [stored, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
         if (!active) {
           return;

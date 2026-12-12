@@ -19,6 +19,14 @@ import {
   type StoredSession,
 } from '../api';
 
+const secure = vi.hoisted(() => ({
+  secrets: new Map<string, string>(),
+  readSecret: vi.fn(),
+  writeSecret: vi.fn(),
+  deleteSecret: vi.fn(),
+}));
+
+vi.mock('../secure-store', () => secure);
 vi.mock('@tauri-apps/plugin-http', () => ({ fetch: vi.fn() }));
 vi.mock('../rate-limit', () => ({
   acquireSlot: vi.fn().mockResolvedValue(undefined),
@@ -28,13 +36,14 @@ vi.mock('../rate-limit', () => ({
 }));
 import type { SelfUser } from '../types';
 
-const ACCOUNTS_KEY = 'newapi.accounts.v2';
+const ACCOUNTS_V2_KEY = 'newapi.accounts.v2';
+const ACCOUNTS_V3_KEY = 'newapi.accounts.v3';
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const SITE = 'https://a.example';
 const CANONICAL_ID = `${SITE}|7`;
 
 type AccountStoreFixture = {
-  version: 2;
+  version: 2 | 3;
   activeAccountId: string | null;
   accounts: Record<string, StoredSession>;
 };
@@ -62,6 +71,15 @@ function makeSession(overrides: Partial<StoredSession> = {}): StoredSession {
     access_expires_at: 1,
     user: makeUser(),
     ...overrides,
+  };
+}
+
+function metadataOf(session: StoredSession): StoredSession {
+  return {
+    ...session,
+    access_token: '',
+    refresh_token: '',
+    session_id: '',
   };
 }
 
@@ -128,6 +146,14 @@ let storage: ReturnType<typeof createStorage>;
 
 beforeEach(() => {
   storage = createStorage();
+  secure.secrets.clear();
+  secure.readSecret.mockReset().mockImplementation(async (key: string) => secure.secrets.get(key) ?? null);
+  secure.writeSecret.mockReset().mockImplementation(async (key: string, value: string) => {
+    secure.secrets.set(key, value);
+  });
+  secure.deleteSecret.mockReset().mockImplementation(async (key: string) => {
+    secure.secrets.delete(key);
+  });
   vi.stubGlobal('localStorage', storage);
   vi.stubGlobal('navigator', { locks: createMockLockManager() });
 });
@@ -137,7 +163,7 @@ afterEach(() => {
 });
 
 function seedAccountStore(store: AccountStoreFixture): void {
-  storage.values.set(ACCOUNTS_KEY, JSON.stringify(store));
+  storage.values.set(ACCOUNTS_V2_KEY, JSON.stringify(store));
 }
 
 function seedActiveSession(session: StoredSession): void {
@@ -150,7 +176,7 @@ function seedActiveSession(session: StoredSession): void {
 }
 
 function readStoredAccountStore(): AccountStoreFixture {
-  const raw = storage.values.get(ACCOUNTS_KEY);
+  const raw = storage.values.get(ACCOUNTS_V3_KEY) ?? storage.values.get(ACCOUNTS_V2_KEY);
   if (!raw) {
     throw new Error('account store was not persisted');
   }
@@ -262,7 +288,7 @@ describe('account store migration', () => {
     expect(loadSession()).toEqual(legacy);
     expect(storage.setItem).not.toHaveBeenCalled();
     expect(storage.removeItem).not.toHaveBeenCalled();
-    expect(storage.values.has(ACCOUNTS_KEY)).toBe(false);
+    expect(storage.values.has(ACCOUNTS_V2_KEY)).toBe(false);
   });
 
   it('does not overwrite newer state with a stale scheduled key migration', async () => {
@@ -348,36 +374,35 @@ describe('account store compatibility', () => {
 
     await storeSession(refreshed);
 
-    expect(listAccounts()).toEqual([refreshed]);
-    expect(loadSession()).toEqual(refreshed);
+    expect(listAccounts()).toEqual([metadataOf(refreshed)]);
+    expect(loadSession()).toEqual(metadataOf(refreshed));
     expect(readStoredAccountStore()).toEqual({
-      version: 2,
+      version: 3,
       activeAccountId: CANONICAL_ID,
-      accounts: { [CANONICAL_ID]: refreshed },
+      accounts: { [CANONICAL_ID]: metadataOf(refreshed) },
     });
   });
 
-  it('remaps only the active entry in an ambiguous preserved store', async () => {
+  it('preserves an ambiguous legacy store when secure migration cannot represent its collisions', async () => {
     const active = makeSession({ access_token: 'active-token', user: makeUser({ username: 'alice' }) });
     const preserved = makeSession({ access_token: 'preserved-token', user: makeUser({ username: 'alice-old' }) });
-    seedAccountStore({
+    const original: AccountStoreFixture = {
       version: 2,
       activeAccountId: `${SITE}|alice`,
       accounts: {
         [`${SITE}|alice`]: active,
         [`${SITE}|alice-old`]: preserved,
       },
-    });
+    };
+    seedAccountStore(original);
+    const raw = storage.values.get(ACCOUNTS_V2_KEY);
     const refreshed = makeSession({ access_token: 'refreshed-token', user: makeUser({ username: 'alice' }) });
 
-    await storeSession(refreshed);
+    await expect(storeSession(refreshed)).rejects.toBeInstanceOf(SessionNetworkError);
 
-    expect(loadSession()).toEqual(refreshed);
-    expect(listAccounts().map((session) => session.access_token).sort()).toEqual(['preserved-token', 'refreshed-token']);
-    expect(readStoredAccountStore().accounts).toEqual({
-      [CANONICAL_ID]: refreshed,
-      [`${SITE}|alice-old`]: preserved,
-    });
+    expect(storage.values.get(ACCOUNTS_V2_KEY)).toBe(raw);
+    expect(storage.values.has(ACCOUNTS_V3_KEY)).toBe(false);
+    expect(readStoredAccountStore()).toEqual(original);
   });
 
   it('finds a preserved legacy entry by canonical identity when activating it', async () => {
@@ -480,12 +505,12 @@ describe('account store locking', () => {
     await Promise.all(mutations);
 
     expect(readStoredAccountStore()).toEqual({
-      version: 2,
+      version: 3,
       activeAccountId: CANONICAL_ID,
       accounts: {
-        [CANONICAL_ID]: first,
-        [accountIdOf(third)]: third,
-        [accountIdOf(fourth)]: fourth,
+        [CANONICAL_ID]: metadataOf(first),
+        [accountIdOf(third)]: metadataOf(third),
+        [accountIdOf(fourth)]: metadataOf(fourth),
       },
     });
   });
@@ -554,8 +579,8 @@ describe('logout coordination', () => {
       response.resolve(makeResponse(200, { success: true, data: {} }));
       await pending;
 
-      expect(loadSession()).toEqual(reloggedIn);
-      expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(reloggedIn);
+      expect(loadSession()).toEqual(metadataOf(reloggedIn));
+      expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(metadataOf(reloggedIn));
     },
   );
 
@@ -587,8 +612,8 @@ describe('logout coordination', () => {
       releaseBlocker.resolve();
       await Promise.all([blocker, relogin, pendingLogout]);
 
-      expect(loadSession()).toEqual(reloggedIn);
-      expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(reloggedIn);
+      expect(loadSession()).toEqual(metadataOf(reloggedIn));
+      expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(metadataOf(reloggedIn));
       expect(tauriFetch).not.toHaveBeenCalled();
     },
   );
@@ -813,7 +838,7 @@ describe('refresh coordination', () => {
         `newapi-refresh:${CANONICAL_ID}`,
         'newapi-account-store',
       ]);
-      expect(loadSession()).toEqual(refreshed);
+      expect(loadSession()).toEqual(metadataOf(refreshed));
     },
   );
 
@@ -1004,8 +1029,8 @@ describe('refresh coordination', () => {
 
     await relogin;
     await expect(pending).resolves.toEqual(reloggedIn);
-    expect(loadSession()).toEqual(reloggedIn);
-    expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(reloggedIn);
+    expect(loadSession()).toEqual(metadataOf(reloggedIn));
+    expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(metadataOf(reloggedIn));
   });
 
   it('persists refreshed credentials while preserving a profile-only update', async () => {
@@ -1069,7 +1094,7 @@ describe('refresh coordination', () => {
       session_id: 'new-session',
       user: updatedUser,
     });
-    expect(loadSession()).toEqual(stored);
+    expect(loadSession()).toEqual(metadataOf(stored));
   });
 
   it('does not delete a concurrent re-login when an older refresh is rejected', async () => {
@@ -1095,7 +1120,7 @@ describe('refresh coordination', () => {
     response.resolve(makeResponse(401, { success: false, message: 'invalid refresh token' }));
 
     await expect(pending).rejects.toBeInstanceOf(SessionExpiredError);
-    expect(loadSession()).toEqual(reloggedIn);
+    expect(loadSession()).toEqual(metadataOf(reloggedIn));
   });
 
   it.each(['is unavailable', 'rejects before entry'] as const)(
@@ -1190,7 +1215,7 @@ describe('refresh coordination', () => {
       'newapi-account-store',
     ]);
     expect(tauriFetch).toHaveBeenCalledTimes(3);
-    expect(loadSession()).toEqual(refreshed);
+    expect(loadSession()).toEqual(metadataOf(refreshed));
   });
 
   it.each(refreshFailures)(

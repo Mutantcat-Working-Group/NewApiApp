@@ -14,6 +14,7 @@ jest.mock('../rate-limit', () => ({
 }));
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Keychain from 'react-native-keychain';
 import {
   __resetRefreshCoordinatorForTests,
   NewApiClient,
@@ -34,14 +35,16 @@ import {
 } from '../api';
 import type { SelfUser } from '../types';
 
-const ACCOUNTS_KEY = 'newapi.accounts.v2';
+const ACCOUNTS_V2_KEY = 'newapi.accounts.v2';
+const ACCOUNTS_V3_KEY = 'newapi.accounts.v3';
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
+const KEYCHAIN_SERVICE = 'org.mutantcat.newapiapp.session';
 const SITE = 'https://a.example';
 const CANONICAL_ID = `${SITE}|7`;
 const storage = jest.mocked(AsyncStorage);
 
 type AccountStoreFixture = {
-  version: 2;
+  version: 2 | 3;
   activeAccountId: string | null;
   accounts: Record<string, StoredSession>;
 };
@@ -70,6 +73,23 @@ function makeSession(overrides: Partial<StoredSession> = {}): StoredSession {
     user: makeUser(),
     ...overrides,
   };
+}
+
+function metadataOf(session: StoredSession): StoredSession {
+  return {
+    ...session,
+    access_token: '',
+    refresh_token: '',
+    session_id: '',
+  };
+}
+
+function storedMetadataOf(session: StoredSession): StoredSession {
+  const metadata = { ...session } as Partial<StoredSession>;
+  delete metadata.access_token;
+  delete metadata.refresh_token;
+  delete metadata.session_id;
+  return metadata as StoredSession;
 }
 
 function makeResponse(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -101,10 +121,16 @@ function withoutUserId(session: StoredSession): StoredSession {
 }
 
 let values: Map<string, string>;
+let keychain: Map<string, string>;
+
+function keychainKey(username: string): string {
+  return `${KEYCHAIN_SERVICE}\u0000${username}`;
+}
 
 beforeEach(() => {
   jest.clearAllMocks();
   values = new Map<string, string>();
+  keychain = new Map<string, string>();
   storage.getItem.mockImplementation(async (key) => values.get(key) ?? null);
   storage.setItem.mockImplementation(async (key, value) => {
     values.set(key, value);
@@ -112,10 +138,26 @@ beforeEach(() => {
   storage.removeItem.mockImplementation(async (key) => {
     values.delete(key);
   });
+  jest.mocked(Keychain.getGenericPassword).mockImplementation(async (options) => {
+    const username = (options as { username?: string } | undefined)?.username ?? '';
+    const password = keychain.get(keychainKey(username));
+    return password
+      ? { username, password, service: KEYCHAIN_SERVICE, storage: 'keychain' }
+      : false;
+  });
+  jest.mocked(Keychain.setGenericPassword).mockImplementation(async (username, password) => {
+    keychain.set(keychainKey(username), password);
+    return { service: KEYCHAIN_SERVICE, storage: 'keychain' };
+  });
+  jest.mocked(Keychain.resetGenericPassword).mockImplementation(async (options) => {
+    const username = (options as { username?: string } | undefined)?.username ?? '';
+    keychain.delete(keychainKey(username));
+    return true;
+  });
 });
 
 function seedAccountStore(store: AccountStoreFixture): void {
-  values.set(ACCOUNTS_KEY, JSON.stringify(store));
+  values.set(ACCOUNTS_V2_KEY, JSON.stringify(store));
 }
 
 function seedActiveSession(session: StoredSession): void {
@@ -127,8 +169,29 @@ function seedActiveSession(session: StoredSession): void {
   });
 }
 
+function secretOf(session: StoredSession): string {
+  return JSON.stringify({
+    access_token: session.access_token,
+    refresh_token: session.refresh_token ?? '',
+    session_id: session.session_id ?? '',
+  });
+}
+
+function seedSecureSession(session: StoredSession): void {
+  const accountId = accountIdOf(session);
+  values.set(
+    ACCOUNTS_V3_KEY,
+    JSON.stringify({
+      version: 3,
+      activeAccountId: accountId,
+      accounts: { [accountId]: storedMetadataOf(session) },
+    }),
+  );
+  keychain.set(keychainKey(accountId), secretOf(session));
+}
+
 function readStoredAccountStore(): AccountStoreFixture {
-  const raw = values.get(ACCOUNTS_KEY);
+  const raw = values.get(ACCOUNTS_V3_KEY) ?? values.get(ACCOUNTS_V2_KEY);
   if (!raw) {
     throw new Error('account store was not persisted');
   }
@@ -236,7 +299,7 @@ describe('account store migration', () => {
     const blockedSave = saveSession(blockerSession);
     await writeStarted.promise;
     const legacy = makeSession({ access_token: 'legacy-token' });
-    values.delete(ACCOUNTS_KEY);
+    values.delete(ACCOUNTS_V2_KEY);
     values.set(LEGACY_SESSION_KEY, JSON.stringify(legacy));
 
     try {
@@ -248,7 +311,7 @@ describe('account store migration', () => {
     }
     await flushAccountWrites();
 
-    expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(blockerSession);
+    expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(storedMetadataOf(blockerSession));
     expect(values.get(LEGACY_SESSION_KEY)).toBe(JSON.stringify(legacy));
   });
 
@@ -291,37 +354,39 @@ describe('account store compatibility', () => {
 
     await storeSession(refreshed);
 
-    await expect(listAccounts()).resolves.toEqual([refreshed]);
-    await expect(loadSession()).resolves.toEqual(refreshed);
+    await expect(listAccounts()).resolves.toEqual([metadataOf(refreshed)]);
+    await expect(loadSession()).resolves.toEqual({
+      ...refreshed,
+      refresh_token: '',
+      session_id: '',
+    });
     expect(readStoredAccountStore()).toEqual({
-      version: 2,
+      version: 3,
       activeAccountId: CANONICAL_ID,
-      accounts: { [CANONICAL_ID]: refreshed },
+      accounts: { [CANONICAL_ID]: storedMetadataOf(refreshed) },
     });
   });
 
-  test('remaps only the active entry in an ambiguous preserved store', async () => {
+  test('preserves an ambiguous legacy store when secure migration cannot represent its collisions', async () => {
     const active = makeSession({ access_token: 'active-token', user: makeUser({ username: 'alice' }) });
     const preserved = makeSession({ access_token: 'preserved-token', user: makeUser({ username: 'alice-old' }) });
-    seedAccountStore({
+    const original: AccountStoreFixture = {
       version: 2,
       activeAccountId: `${SITE}|alice`,
       accounts: {
         [`${SITE}|alice`]: active,
         [`${SITE}|alice-old`]: preserved,
       },
-    });
+    };
+    seedAccountStore(original);
+    const raw = values.get(ACCOUNTS_V2_KEY);
     const refreshed = makeSession({ access_token: 'refreshed-token', user: makeUser({ username: 'alice' }) });
 
-    await storeSession(refreshed);
+    await expect(storeSession(refreshed)).rejects.toBeInstanceOf(SessionNetworkError);
 
-    await expect(loadSession()).resolves.toEqual(refreshed);
-    const accounts = await listAccounts();
-    expect(accounts.map((session) => session.access_token).sort()).toEqual(['preserved-token', 'refreshed-token']);
-    expect(readStoredAccountStore().accounts).toEqual({
-      [CANONICAL_ID]: refreshed,
-      [`${SITE}|alice-old`]: preserved,
-    });
+    expect(values.get(ACCOUNTS_V2_KEY)).toBe(raw);
+    expect(values.has(ACCOUNTS_V3_KEY)).toBe(false);
+    expect(readStoredAccountStore()).toEqual(original);
   });
 
   test('finds a preserved legacy entry by canonical identity when activating it', async () => {
@@ -408,7 +473,7 @@ describe('logout coordination', () => {
       await Promise.all([blocker, relogin, pendingLogout]);
 
       expect(await loadSession()).toEqual(reloggedIn);
-      expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(reloggedIn);
+      expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(storedMetadataOf(reloggedIn));
       expect(fetchMock).not.toHaveBeenCalled();
     },
   );
@@ -444,7 +509,7 @@ describe('logout coordination', () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(readStoredAccountStore()).toEqual(afterRelogin);
-    expect(storage.getItem.mock.calls.filter(([key]) => key === ACCOUNTS_KEY)).toHaveLength(2);
+    expect(storage.getItem.mock.calls.filter(([key]) => key === ACCOUNTS_V2_KEY)).toHaveLength(2);
   });
 });
 
@@ -568,13 +633,15 @@ describe('refresh coordination', () => {
       access_expires_at: Math.floor(Date.now() / 1000) + 3600,
       refresh_token: 'new-refresh-token',
     });
-    seedActiveSession(refreshed);
-    const refreshedStore = values.get(ACCOUNTS_KEY) as string;
-    seedActiveSession(session);
+    seedSecureSession(refreshed);
+    const refreshedStore = values.get(ACCOUNTS_V3_KEY) as string;
+    const refreshedSecret = keychain.get(keychainKey(CANONICAL_ID)) as string;
+    seedSecureSession(session);
     storage.getItem.mockImplementationOnce(async (key) => {
       const staleValue = values.get(key) ?? null;
-      if (key === ACCOUNTS_KEY) {
-        values.set(ACCOUNTS_KEY, refreshedStore);
+      if (key === ACCOUNTS_V3_KEY) {
+        values.set(ACCOUNTS_V3_KEY, refreshedStore);
+        keychain.set(keychainKey(CANONICAL_ID), refreshedSecret);
       }
       return staleValue;
     });
@@ -587,7 +654,10 @@ describe('refresh coordination', () => {
     expect(fetchMock.mock.calls[0][1]).toMatchObject({
       headers: { Authorization: 'Bearer new-token' },
     });
-    expect(await loadSession()).toEqual(refreshed);
+    expect(await loadSession()).toEqual({
+      ...refreshed,
+      session_id: '',
+    });
   });
 
   test('does not recreate an account removed after its refresh started', async () => {

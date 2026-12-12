@@ -3,6 +3,8 @@ import { SessionNetworkError } from './session-errors';
 export type SecureStorageMigrationStatus = {
   secureWriteFailed: boolean;
   cleanupPending: boolean;
+  /** At least one account is usable only in this process's memory. */
+  memorySessionActive?: boolean;
 };
 
 export type SecretReference = {
@@ -30,6 +32,9 @@ export function createSecretKey(): string {
 }
 
 export function secureStorageWarningText(status: SecureStorageMigrationStatus): string | null {
+  if (status.memorySessionActive) {
+    return '安全存储不可用，当前账号仅保存在内存中；关闭应用后会丢失，请勿重复登录。';
+  }
   if (status.secureWriteFailed) {
     return '安全存储不可用，旧数据已保留；下次启动将重试迁移与清理。';
   }
@@ -37,6 +42,33 @@ export function secureStorageWarningText(status: SecureStorageMigrationStatus): 
     return '安全存储已可用，但旧版明文数据清理未完成；下次启动将重试清理。';
   }
   return null;
+}
+
+export type SecureStorageStatusListener = (status: SecureStorageMigrationStatus) => void;
+
+const statusListeners = new Set<SecureStorageStatusListener>();
+let currentStatus: SecureStorageMigrationStatus = {
+  secureWriteFailed: false,
+  cleanupPending: false,
+  memorySessionActive: false,
+};
+
+export function getSecureStorageStatus(): SecureStorageMigrationStatus {
+  return currentStatus;
+}
+
+export function subscribeSecureStorageStatus(listener: SecureStorageStatusListener): () => void {
+  statusListeners.add(listener);
+  return () => {
+    statusListeners.delete(listener);
+  };
+}
+
+export function publishSecureStorageStatus(status: SecureStorageMigrationStatus): void {
+  currentStatus = status;
+  for (const listener of statusListeners) {
+    listener(status);
+  }
 }
 
 type OutboxStorage = {

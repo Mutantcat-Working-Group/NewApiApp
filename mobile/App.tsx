@@ -15,6 +15,7 @@ import {
   SessionExpiredError,
   SessionNetworkError,
   accountIdOf,
+  getSecureStorageStatus,
   listAccounts,
   loadSession,
   migrateLegacyAccountStore,
@@ -24,6 +25,7 @@ import {
   storeSession,
   sessionsEqual,
   secureStorageWarningText,
+  subscribeSecureStorageStatus,
 } from './src/api';
 import type { SecureStorageMigrationStatus, StoredSession } from './src/api';
 import { cacheKey, clearCachePrefix, readCache, writeCache } from './src/cache';
@@ -43,6 +45,19 @@ type DashboardSnapshot = {
 };
 
 const SNAPSHOT_NAME = 'dashboard';
+
+function mergeSecureStorageStatus(
+  previous: SecureStorageMigrationStatus,
+  migrated: SecureStorageMigrationStatus,
+): SecureStorageMigrationStatus {
+  const current = getSecureStorageStatus();
+  return {
+    ...previous,
+    ...migrated,
+    secureWriteFailed: migrated.secureWriteFailed || current.secureWriteFailed,
+    memorySessionActive: current.memorySessionActive,
+  };
+}
 
 /** 限流重试的最大间隔；服务端给的 Retry-After 通常比这个小。 */
 const MAX_RETRY_DELAY_MS = 120_000;
@@ -91,6 +106,7 @@ function AppContent() {
   const hasDataRef = useRef(false);
 
   useEffect(() => subscribeRateLimit(setRateLimit), []);
+  useEffect(() => subscribeSecureStorageStatus(setSecureStorageStatus), []);
 
   const clearRetryTimer = useCallback(() => {
     if (retryTimerRef.current !== null) {
@@ -198,7 +214,8 @@ function AppContent() {
           if (!sessionsEqual(stored, merged)) {
             const saved = await storeSession(merged, stored, { preferSessionProfile: true });
             if (saved) {
-              setSecureStorageStatus(await migrateLegacyAccountStore());
+              const migrated = await migrateLegacyAccountStore();
+              setSecureStorageStatus((previous) => mergeSecureStorageStatus(previous, migrated));
             }
           }
         }
@@ -297,7 +314,7 @@ function AppContent() {
       try {
         const migrated = await migrateLegacyAccountStore();
         if (active) {
-          setSecureStorageStatus(migrated);
+          setSecureStorageStatus((previous) => mergeSecureStorageStatus(previous, migrated));
         }
         const [sessionResult, accountsResult] = await Promise.allSettled([
           loadSession(),
@@ -409,7 +426,8 @@ function AppContent() {
       setAddingAccount(false);
       setSession(stored);
       setAccounts(savedAccounts);
-      setSecureStorageStatus(await migrateLegacyAccountStore());
+      const migrated = await migrateLegacyAccountStore();
+      setSecureStorageStatus((previous) => mergeSecureStorageStatus(previous, migrated));
     } catch (loginError) {
       setError(loginError instanceof Error ? loginError.message : String(loginError));
     }

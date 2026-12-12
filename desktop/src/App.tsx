@@ -12,6 +12,7 @@ import {
   RateLimitError,
   SessionExpiredError,
   accountIdOf,
+  getSecureStorageStatus,
   isSameAccount,
   listAccounts,
   loadSession,
@@ -22,6 +23,7 @@ import {
   storeSession,
   sessionsEqual,
   secureStorageWarningText,
+  subscribeSecureStorageStatus,
 } from './api';
 import type { SecureStorageMigrationStatus, StoredSession } from './api';
 import { cacheKey, readCache, writeCache, clearCachePrefix } from './cache';
@@ -93,6 +95,19 @@ const CLEAN_SECURE_STORAGE_STATUS: SecureStorageMigrationStatus = {
   cleanupPending: false,
 };
 
+function mergeSecureStorageStatus(
+  previous: SecureStorageMigrationStatus,
+  migrated: SecureStorageMigrationStatus,
+): SecureStorageMigrationStatus {
+  const shared = getSecureStorageStatus();
+  return {
+    ...previous,
+    ...migrated,
+    secureWriteFailed: migrated.secureWriteFailed || shared.secureWriteFailed,
+    memorySessionActive: shared.memorySessionActive,
+  };
+}
+
 function App({
   secureStorageStatus = CLEAN_SECURE_STORAGE_STATUS,
 }: {
@@ -135,7 +150,20 @@ function SecureStorageWarning({ status }: { status: SecureStorageMigrationStatus
 }
 
 function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMigrationStatus }) {
-  const [migrationStatus, setMigrationStatus] = useState(secureStorageStatus);
+  const [migrationStatus, setMigrationStatus] = useState(() =>
+    mergeSecureStorageStatus(secureStorageStatus, secureStorageStatus),
+  );
+  useEffect(
+    () =>
+      subscribeSecureStorageStatus((next) => {
+        setMigrationStatus((previous) => ({
+          ...previous,
+          secureWriteFailed: next.secureWriteFailed,
+          memorySessionActive: next.memorySessionActive,
+        }));
+      }),
+    [],
+  );
   const secureStorageWarning = secureStorageWarningText(migrationStatus);
   const [session, setSession] = useState<StoredSession | null>(() => loadSession());
   const [accounts, setAccounts] = useState<StoredSession[]>(() => listAccounts());
@@ -387,7 +415,8 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
         if (!sessionsEqual(stored, merged)) {
           const saved = await storeSession(merged, stored, { preferSessionProfile: true });
           if (saved) {
-            setMigrationStatus(await migrateLegacyAccountStore());
+            const migrated = await migrateLegacyAccountStore();
+            setMigrationStatus((previous) => mergeSecureStorageStatus(previous, migrated));
           }
         }
       }
@@ -591,7 +620,9 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
     sessionRef.current = next;
     setSession(next);
     setAccounts(listAccounts());
-    void migrateLegacyAccountStore().then(setMigrationStatus);
+    void migrateLegacyAccountStore().then((migrated) => {
+      setMigrationStatus((previous) => mergeSecureStorageStatus(previous, migrated));
+    });
   }
 
   function handleCancelAddAccount() {

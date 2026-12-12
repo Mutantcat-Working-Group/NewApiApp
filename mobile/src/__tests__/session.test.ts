@@ -33,6 +33,7 @@ import {
   listAccounts,
   loadSession,
   loadSessionById,
+  migrateLegacyAccountStore,
   refreshAccountSecret,
   removeAccount,
   saveSession,
@@ -324,17 +325,74 @@ describe('account store migration', () => {
     values.delete(ACCOUNTS_V2_KEY);
     values.set(LEGACY_SESSION_KEY, JSON.stringify(legacy));
 
+    const pendingAccounts = listAccounts();
     try {
-      await expect(listAccounts()).resolves.toEqual([legacy]);
+      await flushAccountWrites();
       expect(storage.setItem).toHaveBeenCalledTimes(1);
     } finally {
       releaseWrite.resolve();
       await blockedSave;
     }
+    await expect(pendingAccounts).resolves.toEqual([metadataOf(blockerSession)]);
     await flushAccountWrites();
 
     expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(storedMetadataOf(blockerSession));
     expect(values.has(LEGACY_SESSION_KEY)).toBe(false);
+  });
+
+  test('serializes a concurrent loader behind v2-to-v3 migration so it cannot see an empty store', async () => {
+    const stored = makeSession({ access_token: 'migrated-token' });
+    seedActiveSession(stored);
+    const writeStarted = deferred<void>();
+    const releaseWrite = deferred<void>();
+    jest.mocked(Keychain.setGenericPassword).mockImplementationOnce(async (_username, password, options) => {
+      writeStarted.resolve();
+      await releaseWrite.promise;
+      const service = options?.service ?? '';
+      keychain.set(service, password);
+      secretKeysByPayload.set(password, decodeURIComponent(service.slice(KEYCHAIN_SERVICE.length + 1)));
+      return { service, storage: 'keychain' };
+    });
+
+    const originalGetItem = storage.getItem.getMockImplementation()!;
+    const releaseLoaderRead = deferred<void>();
+    let blockNextV2Read = false;
+    storage.getItem.mockImplementation(async (key) => {
+      if (key === ACCOUNTS_V2_KEY && blockNextV2Read) {
+        blockNextV2Read = false;
+        await releaseLoaderRead.promise;
+        return values.get(key) ?? null;
+      }
+      return originalGetItem(key);
+    });
+
+    const migration = migrateLegacyAccountStore();
+    let loader: ReturnType<typeof loadSession> | null = null;
+    try {
+      await writeStarted.promise;
+      blockNextV2Read = true;
+      loader = loadSession();
+      // The unfixed reader reaches the v2 read and pauses here. The fixed reader
+      // remains queued behind migration until the v3 record is authoritative.
+      await flushAccountWrites();
+      releaseWrite.resolve();
+      await migration;
+      releaseLoaderRead.resolve();
+
+      await expect(loader).resolves.toEqual({
+        ...stored,
+        refresh_token: '',
+        session_id: '',
+        secret_key: expect.any(String),
+      });
+      expect(values.has(ACCOUNTS_V2_KEY)).toBe(false);
+      expect(values.has(ACCOUNTS_V3_KEY)).toBe(true);
+    } finally {
+      releaseWrite.resolve();
+      releaseLoaderRead.resolve();
+      await migration;
+      await loader;
+    }
   });
 
   test('does not fall back to the legacy single-session path when migration persistence fails', async () => {
@@ -468,7 +526,7 @@ describe('logout coordination', () => {
   });
 
   it.each(['explicit', 'implicit'] as const)(
-    'preserves a queued re-login when %s account logout captures no session',
+    'preserves a queued re-login when %s account logout captures the prior session',
     async (mode) => {
       const reloggedIn = makeSession({
         access_token: 'relogin-token',
@@ -486,18 +544,28 @@ describe('logout coordination', () => {
 
       const blocker = saveSession(makeSession({ access_token: 'blocker-token' }));
       await blockerEntered.promise;
-      const relogin = saveSession(reloggedIn);
       const client =
         mode === 'explicit' ? new NewApiClient(SITE, CANONICAL_ID) : new NewApiClient(SITE);
       const pendingLogout = client.logout();
+      const relogin = saveSession(reloggedIn);
       await flushAccountWrites();
 
+      const logoutResult = pendingLogout.then(
+        () => {
+          throw new Error('Expected logout to reject after losing its account CAS');
+        },
+        (error: unknown) => {
+          expect(error).toBeInstanceOf(SessionNetworkError);
+          expect((error as Error).message).toMatch(/local session was preserved/);
+        },
+      );
       releaseBlocker.resolve();
-      await Promise.all([blocker, relogin, pendingLogout]);
+      await Promise.all([blocker, relogin, logoutResult]);
 
       expect(await loadSession()).toEqual({ ...reloggedIn, secret_key: expect.any(String) });
       expect(readStoredAccountStore().accounts[CANONICAL_ID]).toEqual(storedMetadataOf(reloggedIn));
-      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe('Bearer blocker-token');
     },
   );
 
@@ -521,14 +589,10 @@ describe('logout coordination', () => {
 
     const pendingLogout = new NewApiClient(SITE, CANONICAL_ID).logout();
     await firstReadStarted.promise;
-    let afterRelogin!: AccountStoreFixture;
-    try {
-      await saveSession(reloggedIn);
-      afterRelogin = readStoredAccountStore();
-    } finally {
-      releaseFirstRead.resolve();
-      await pendingLogout;
-    }
+    const relogin = saveSession(reloggedIn);
+    releaseFirstRead.resolve();
+    await Promise.all([relogin, pendingLogout]);
+    const afterRelogin = readStoredAccountStore();
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(readStoredAccountStore()).toEqual(afterRelogin);

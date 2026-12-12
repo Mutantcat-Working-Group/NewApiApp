@@ -9,6 +9,7 @@ import {
   RateLimitError,
   accountIdOf,
   formatQuota,
+  getSecureStorageStatus,
   hostOf,
   isSameAccount,
   listAccounts,
@@ -16,6 +17,7 @@ import {
   sessionsEqual,
   setActiveAccount,
   secureStorageWarningText,
+  subscribeSecureStorageStatus,
 } from '../api';
 import type { SecureStorageMigrationStatus, StoredSession } from '../api';
 import type { NewApiStatus, SelfUser } from '../types';
@@ -54,7 +56,26 @@ export default function FloatingBalance({
 }: {
   secureStorageStatus: SecureStorageMigrationStatus;
 }) {
-  const secureStorageWarning = secureStorageWarningText(secureStorageStatus);
+  const [migrationStatus, setMigrationStatus] = useState(() => {
+    const shared = getSecureStorageStatus();
+    return {
+      ...secureStorageStatus,
+      secureWriteFailed: secureStorageStatus.secureWriteFailed || shared.secureWriteFailed,
+      memorySessionActive: shared.memorySessionActive,
+    };
+  });
+  useEffect(
+    () =>
+      subscribeSecureStorageStatus((next) => {
+        setMigrationStatus((previous) => ({
+          ...previous,
+          secureWriteFailed: next.secureWriteFailed,
+          memorySessionActive: next.memorySessionActive,
+        }));
+      }),
+    [],
+  );
+  const secureStorageWarning = secureStorageWarningText(migrationStatus);
   const [session, setSession] = useState<StoredSession | null>(() => loadSession());
   const [accounts, setAccounts] = useState<StoredSession[]>(() => listAccounts());
   const [status, setStatus] = useState<NewApiStatus | null>(null);

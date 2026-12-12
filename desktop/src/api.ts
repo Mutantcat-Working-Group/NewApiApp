@@ -3,8 +3,18 @@ import { emit } from '@tauri-apps/api/event';
 import { encryptLoginPassword } from './crypto/login-crypto';
 import { deleteSecret, readSecret, writeSecret } from './secure-store';
 import {
+  addKnownSecretKey,
+  reconcileKnownSecretKeys,
+  removeKnownSecretKey,
+} from './secret-manifest';
+import {
+  PLAINTEXT_PERSISTENCE_BLOCKED_KEY,
   SecretDeletionOutbox,
+  addMemorySessionAccount,
   createSecretKey,
+  notifySecureStorageStatus,
+  readMemorySessionAccountIds,
+  removeMemorySessionAccount,
   secretKeyOf,
   type SecureStorageMigrationStatus,
 } from './secure-session-storage';
@@ -39,7 +49,11 @@ import type {
 } from './types';
 
 export { SessionExpiredError, SessionNetworkError } from './session-errors';
-export { secureStorageWarningText } from './secure-session-storage';
+export {
+  currentSecureStorageStatus as getSecureStorageStatus,
+  secureStorageWarningText,
+  subscribeSecureStorageStatus,
+} from './secure-session-storage';
 export type { SecureStorageMigrationStatus } from './secure-session-storage';
 
 export type StoredSession = {
@@ -90,7 +104,6 @@ type AccountStoreMigration =
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const ACCOUNTS_V2_KEY = 'newapi.accounts.v2';
 const ACCOUNTS_V3_KEY = 'newapi.accounts.v3';
-const PLAINTEXT_PERSISTENCE_BLOCKED_KEY = 'newapi.plaintext-persistence-blocked.v1';
 const ACCOUNT_STORE_LOCK_NAME = 'newapi-account-store';
 
 const secretDeletionOutbox = new SecretDeletionOutbox({
@@ -99,7 +112,7 @@ const secretDeletionOutbox = new SecretDeletionOutbox({
     setItem: (key, value) => localStorage.setItem(key, value),
     removeItem: (key) => localStorage.removeItem(key),
   },
-  deleteSecret,
+  deleteSecret: deleteSecretAndRecordKey,
   referencedKeys: readReferencedSecretKeys,
 });
 
@@ -131,6 +144,7 @@ function blockPlaintextPersistenceAfterSecureFailure(): void {
   } catch (error) {
     console.warn('Unable to persist the plaintext-persistence failure marker', error);
   }
+  notifySecureStorageStatus();
 }
 
 function clearPlaintextPersistenceBlock(): void {
@@ -141,6 +155,7 @@ function clearPlaintextPersistenceBlock(): void {
   } catch (error) {
     console.warn('Unable to clear the plaintext-persistence failure marker', error);
   }
+  notifySecureStorageStatus();
 }
 
 function assertPlaintextAccountStoreMutationAllowed(store: AccountStore): void {
@@ -643,8 +658,15 @@ function secureStorageWriteError(error: unknown): SecureStorageWriteError {
   return new SecureStorageWriteError(`Unable to save sessions to system secure storage${detail}`);
 }
 
+async function deleteSecretAndRecordKey(key: string): Promise<void> {
+  await deleteSecret(key);
+  await removeKnownSecretKey(key);
+}
+
 async function writeSecretOrThrow(key: string, value: string): Promise<void> {
   try {
+    // Record the generation before the secret write so a crash cannot orphan it.
+    await addKnownSecretKey(key);
     await writeSecret(key, value);
   } catch (error) {
     throw secureStorageWriteError(error);
@@ -657,8 +679,40 @@ function cacheMemorySession(session: StoredSession, makeActive: boolean, error: 
   if (makeActive) {
     memoryActiveAccountId = accountId;
   }
+  try {
+    addMemorySessionAccount(accountId);
+  } catch (markerError) {
+    console.warn('Unable to share the memory-session account marker', markerError);
+  }
   blockPlaintextPersistenceAfterSecureFailure();
   console.warn('Unable to persist the newest session securely; keeping it in memory', error);
+}
+
+function forgetMemorySession(accountId: string): void {
+  memorySessions.delete(accountId);
+  try {
+    removeMemorySessionAccount(accountId);
+  } catch (error) {
+    console.warn('Unable to clear the memory-session account marker', error);
+  }
+}
+
+function accountRequiresLocalMemory(accountId: string): boolean {
+  if (memorySessions.has(accountId)) return false;
+  try {
+    return readMemorySessionAccountIds().has(accountId);
+  } catch (error) {
+    console.warn('Unable to verify memory-session ownership; failing closed', error);
+    return true;
+  }
+}
+
+function assertAccountAvailableInThisRealm(accountId: string): void {
+  if (accountRequiresLocalMemory(accountId)) {
+    throw new SessionNetworkError(
+      'This account is only available in the window that holds its in-memory session',
+    );
+  }
 }
 
 async function ensureSecureAccountStore(
@@ -763,7 +817,7 @@ async function secureAccountStore(
   for (const session of Object.values(store.accounts)) {
     const id = accountIdOf(session);
     if (memorySessions.get(id) === session) {
-      memorySessions.delete(id);
+      forgetMemorySession(id);
     }
   }
   if (memoryActiveAccountId && findAccountKey(secureStore, memoryActiveAccountId)) {
@@ -911,7 +965,7 @@ async function queueSecretDeletions(keys: Iterable<string>): Promise<void> {
   // attempt to remove the orphan rather than leaving a known credential behind.
   for (const key of unique) {
     try {
-      await deleteSecret(key);
+      await deleteSecretAndRecordKey(key);
     } catch (error) {
       console.warn('Unable to delete an orphaned session secret', key, error);
     }
@@ -931,7 +985,7 @@ async function deleteSecretBestEffort(key: string): Promise<void> {
   // cannot permanently orphan the retired credential.
   await queueSecretDeletions([key]);
   try {
-    await deleteSecret(key);
+    await deleteSecretAndRecordKey(key);
   } catch (error) {
     console.warn('Unable to delete an old session secret; it remains queued for retry', key, error);
   }
@@ -1083,7 +1137,7 @@ async function persistMemorySessions(): Promise<void> {
   }
   for (const [accountId, session] of entries) {
     if (memorySessions.get(accountId) === session) {
-      memorySessions.delete(accountId);
+      forgetMemorySession(accountId);
     }
   }
   memoryActiveAccountId = null;
@@ -1231,6 +1285,7 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
           writeAccountStore(migration.store);
         }
         await flushSecretDeletions();
+        await reconcileKnownSecretKeys(await readReferencedSecretKeys());
         const cleaned = cleanupLegacyAccountKeys();
         return { secureWriteFailed: false, cleanupPending: !cleaned };
       }
@@ -1239,6 +1294,7 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
       const legacySessionRaw = localStorage.getItem(LEGACY_SESSION_KEY);
       if (legacyAccountRaw === null && legacySessionRaw === null) {
         await flushSecretDeletions();
+        await reconcileKnownSecretKeys([]);
         legacyCleanupPending = false;
         return { secureWriteFailed: false, cleanupPending: false };
       }
@@ -1250,6 +1306,7 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
       await flushSecretDeletions();
       await secureAccountStore(legacyStore);
       notifyAccountsChanged();
+      await reconcileKnownSecretKeys(await readReferencedSecretKeys());
       return { secureWriteFailed: false, cleanupPending: legacyCleanupPending };
     });
   } catch (error) {
@@ -1308,7 +1365,8 @@ async function commitSession(
     await queueSecretDeletions([secretKey]);
     throw error;
   }
-  memorySessions.delete(accountId);
+  clearPlaintextPersistenceBlock();
+  forgetMemorySession(accountId);
   if (memoryActiveAccountId === accountId) {
     memoryActiveAccountId = null;
   }
@@ -1329,13 +1387,13 @@ async function deleteSecretAndStore(
   }
   writeAccountStore(store, notify);
   const removedAccountId = accountIdOf(previous);
-  memorySessions.delete(removedAccountId);
+  forgetMemorySession(removedAccountId);
   if (memoryActiveAccountId === removedAccountId) {
     memoryActiveAccountId = null;
   }
   if (resolvedInspection.raw !== null) {
     try {
-      await deleteSecret(resolvedInspection.key);
+      await deleteSecretAndRecordKey(resolvedInspection.key);
     } catch (error) {
       const detail = error instanceof Error ? `: ${error.message}` : '';
       throw new SessionNetworkError(
@@ -1388,7 +1446,9 @@ async function removalCasMatches(
 }
 
 export function listAccounts(): StoredSession[] {
-  return Object.values(readRuntimeAccountStore().accounts);
+  return Object.values(readRuntimeAccountStore().accounts).filter(
+    (session) => !accountRequiresLocalMemory(accountIdOf(session)),
+  );
 }
 
 export function loadSession(): StoredSession | null {
@@ -1400,13 +1460,24 @@ export function loadSession(): StoredSession | null {
   }
   const store = readAccountStore();
   const active = store.activeAccountId ? (store.accounts[store.activeAccountId] ?? null) : null;
-  return active ? (memorySessions.get(accountIdOf(active)) ?? active) : null;
+  const session = active ? (memorySessions.get(accountIdOf(active)) ?? active) : null;
+  if (!session || memorySessions.has(accountIdOf(session))) {
+    return session;
+  }
+  return accountRequiresLocalMemory(accountIdOf(session)) ? null : session;
 }
 
 export function loadSessionById(accountId: string): StoredSession | null {
   const store = readRuntimeAccountStore();
   const key = findAccountKey(store, accountId);
-  return key ? store.accounts[key] : null;
+  if (!key) {
+    return null;
+  }
+  const session = store.accounts[key];
+  if (memorySessions.has(accountId)) {
+    return session;
+  }
+  return accountRequiresLocalMemory(accountId) ? null : session;
 }
 
 /**
@@ -1422,6 +1493,7 @@ export async function storeSession(
   options?: { preferSessionProfile?: boolean },
 ): Promise<StoredSession | null> {
   return withAccountStoreLock(async () => {
+    assertAccountAvailableInThisRealm(accountIdOf(session));
     const store = readRuntimeAccountStore({ scheduleMigrations: false });
     let nextSession = session;
     if (expected) {
@@ -1526,7 +1598,8 @@ export async function storeSession(
             (id === accountIdOf(previous) ? undefined : accountIdOf(previous));
           store.accounts[id] = metadataOf({ ...nextSession, secret_key: preservedKey });
           writeAccountStore(store, true, [id]);
-          memorySessions.delete(id);
+          clearPlaintextPersistenceBlock();
+          forgetMemorySession(id);
           if (memoryActiveAccountId === id) {
             memoryActiveAccountId = null;
           }
@@ -1551,6 +1624,7 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
   return withAccountStoreLock(async () => {
     const store = readRuntimeAccountStore({ scheduleMigrations: false });
     if (session) {
+      assertAccountAvailableInThisRealm(accountIdOf(session));
       const id = accountIdOf(session);
       const activeEntry = store.activeAccountId ? store.accounts[store.activeAccountId] : null;
       const activeIsSameAccount = Boolean(
@@ -1599,12 +1673,13 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
               (id === accountIdOf(existing) ? undefined : accountIdOf(existing));
             store.accounts[id] = metadataOf({ ...nextSession, secret_key: preservedKey });
             writeAccountStore(store, true, [id]);
+            clearPlaintextPersistenceBlock();
             await flushSecretDeletions();
           } else {
             await commitSession(store, id, nextSession, existing);
           }
         }
-        memorySessions.delete(id);
+        forgetMemorySession(id);
         memoryActiveAccountId = null;
         await retryMemorySessionsAfterWrite();
         return nextSession;
@@ -1626,6 +1701,7 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
           : store.accounts[activeKey]) ?? store.accounts[activeKey] ?? null
       : null;
     if (activeKey && active) {
+      assertAccountAvailableInThisRealm(accountIdOf(active));
       delete store.accounts[activeKey];
       if (store.activeAccountId === activeKey) {
         const remaining = Object.keys(store.accounts).filter((key) => {
@@ -1654,6 +1730,7 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
 
 export async function setActiveAccount(accountId: string): Promise<StoredSession | null> {
   return withAccountStoreLock(async () => {
+    assertAccountAvailableInThisRealm(accountId);
     const store = readRuntimeAccountStore({ scheduleMigrations: false });
     const key = findAccountKey(store, accountId);
     if (!key) {
@@ -1683,10 +1760,11 @@ export async function removeAccount(
   options: { notify?: boolean } = {},
 ): Promise<boolean> {
   return withAccountStoreLock(async () => {
+    assertAccountAvailableInThisRealm(accountId);
     const store = readRuntimeAccountStore({ scheduleMigrations: false });
     const key = findAccountKey(store, accountId);
     if (!key) {
-      memorySessions.delete(accountId);
+      forgetMemorySession(accountId);
       if (memoryActiveAccountId === accountId) {
         memoryActiveAccountId = null;
       }
@@ -1696,7 +1774,7 @@ export async function removeAccount(
     if (store.version === 2 && isPlaintextPersistenceBlocked()) {
       const diskStore = readAccountStore({ scheduleMigrations: false });
       if (!findAccountKey(diskStore, accountId)) {
-        memorySessions.delete(accountId);
+        forgetMemorySession(accountId);
         if (memoryActiveAccountId === accountId) {
           memoryActiveAccountId = null;
         }

@@ -508,6 +508,28 @@ describe('mobile secure session storage', () => {
     expect(warn).toHaveBeenCalled();
   });
 
+  test('publishes secure-storage status when memory fallback starts and clears after persistence', async () => {
+    expect(typeof api.subscribeSecureStorageStatus).toBe('function');
+    const listener = jest.fn();
+    const unsubscribe = api.subscribeSecureStorageStatus(listener);
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const session = makeSession();
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    try {
+      await expect(api.saveSession(session)).resolves.toEqual(session);
+      expect(listener).toHaveBeenLastCalledWith(
+        expect.objectContaining({ secureWriteFailed: true, memorySessionActive: true }),
+      );
+
+      await expect(api.saveSession(session)).resolves.toEqual(session);
+      expect(listener).toHaveBeenLastCalledWith(
+        expect.objectContaining({ secureWriteFailed: false, memorySessionActive: false }),
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
+
   test('clears a memory fallback when its account is removed', async () => {
     const session = makeSession();
     jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));

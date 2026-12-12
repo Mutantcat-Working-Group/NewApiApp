@@ -3,6 +3,8 @@ import { SessionNetworkError } from './session-errors';
 export type SecureStorageMigrationStatus = {
   secureWriteFailed: boolean;
   cleanupPending: boolean;
+  /** At least one account is usable only in the window holding its memory session. */
+  memorySessionActive?: boolean;
 };
 
 export type SecretReference = {
@@ -10,6 +12,11 @@ export type SecretReference = {
 };
 
 export const PENDING_SECRET_DELETIONS_KEY = 'newapi.pending-secret-deletions.v1';
+export const PLAINTEXT_PERSISTENCE_BLOCKED_KEY = 'newapi.plaintext-persistence-blocked.v1';
+export const MEMORY_SESSION_ACCOUNTS_KEY = 'newapi.memory-session-accounts.v1';
+export const SECURE_STORAGE_STATUS_EVENT = 'newapi-secure-storage-status';
+
+export type SecureStorageStatusListener = (status: SecureStorageMigrationStatus) => void;
 
 export function secretKeyOf(session: SecretReference, fallback: string): string {
   return session.secret_key ?? fallback;
@@ -30,6 +37,9 @@ export function createSecretKey(): string {
 }
 
 export function secureStorageWarningText(status: SecureStorageMigrationStatus): string | null {
+  if (status.memorySessionActive) {
+    return '安全存储不可用，当前账号仅保存在内存中；关闭窗口后会丢失，请勿重复登录。';
+  }
   if (status.secureWriteFailed) {
     return '安全存储不可用，旧数据已保留；下次启动将重试迁移与清理。';
   }
@@ -37,6 +47,101 @@ export function secureStorageWarningText(status: SecureStorageMigrationStatus): 
     return '安全存储已可用，但旧版明文数据清理未完成；下次启动将重试清理。';
   }
   return null;
+}
+
+function readAccountIdSet(raw: string | null, label: string): Set<string> {
+  if (raw === null) return new Set();
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      !Array.isArray(parsed) ||
+      parsed.some((key) => typeof key !== 'string' || key.length === 0)
+    ) {
+      throw new Error('invalid shape');
+    }
+    return new Set([...new Set(parsed)].sort());
+  } catch {
+    throw new SessionNetworkError(`Unable to parse ${label}; preserving fail-closed state`);
+  }
+}
+
+/** Account ids only: this marker never contains credential material. */
+export function readMemorySessionAccountIds(): Set<string> {
+  if (typeof localStorage === 'undefined') {
+    throw new SessionNetworkError('Local storage is unavailable for memory-session coordination');
+  }
+  return readAccountIdSet(localStorage.getItem(MEMORY_SESSION_ACCOUNTS_KEY), 'memory-session accounts');
+}
+
+function writeMemorySessionAccountIds(ids: Iterable<string>): void {
+  if (typeof localStorage === 'undefined') {
+    throw new SessionNetworkError('Local storage is unavailable for memory-session coordination');
+  }
+  localStorage.setItem(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([...new Set(ids)].sort()));
+  notifySecureStorageStatus();
+}
+
+export function addMemorySessionAccount(accountId: string): void {
+  if (!accountId) throw new SessionNetworkError('Cannot mark an empty memory-session account id');
+  const ids = readMemorySessionAccountIds();
+  if (ids.has(accountId)) return;
+  ids.add(accountId);
+  writeMemorySessionAccountIds(ids);
+}
+
+export function removeMemorySessionAccount(accountId: string): void {
+  const ids = readMemorySessionAccountIds();
+  if (!ids.delete(accountId)) return;
+  writeMemorySessionAccountIds(ids);
+}
+
+export function currentSecureStorageStatus(): SecureStorageMigrationStatus {
+  let memorySessionActive = true;
+  try {
+    memorySessionActive = readMemorySessionAccountIds().size > 0;
+  } catch (error) {
+    console.warn('Unable to read memory-session coordination state; failing closed', error);
+  }
+  let secureWriteFailed = memorySessionActive;
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem(PLAINTEXT_PERSISTENCE_BLOCKED_KEY) === '1') {
+      secureWriteFailed = true;
+    }
+  } catch (error) {
+    console.warn('Unable to read secure-storage failure state; failing closed', error);
+    secureWriteFailed = true;
+  }
+  return { secureWriteFailed, cleanupPending: false, memorySessionActive };
+}
+
+export function notifySecureStorageStatus(): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function' || typeof CustomEvent === 'undefined') {
+    return;
+  }
+  window.dispatchEvent(new CustomEvent(SECURE_STORAGE_STATUS_EVENT, {
+    detail: currentSecureStorageStatus(),
+  }));
+}
+
+/** Storage events reach other windows; the custom event updates this window. */
+export function subscribeSecureStorageStatus(listener: SecureStorageStatusListener): () => void {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key && event.key !== MEMORY_SESSION_ACCOUNTS_KEY && event.key !== PLAINTEXT_PERSISTENCE_BLOCKED_KEY) {
+      return;
+    }
+    listener(currentSecureStorageStatus());
+  };
+  const onStatus = () => listener(currentSecureStorageStatus());
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('storage', onStorage);
+    window.addEventListener(SECURE_STORAGE_STATUS_EVENT, onStatus);
+  }
+  return () => {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener(SECURE_STORAGE_STATUS_EVENT, onStatus);
+    }
+  };
 }
 
 type OutboxStorage = {

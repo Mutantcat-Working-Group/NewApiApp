@@ -5,6 +5,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Keychain from 'react-native-keychain';
 import App from '../App';
 import LoginForm from '../src/components/LoginForm';
+import { publishSecureStorageStatus } from '../src/secure-session-storage';
 import {
   NewApiClient,
   SessionExpiredError,
@@ -56,7 +57,11 @@ jest.mock('../src/components/DashboardScreen', () => {
 jest.mock('../src/components/LoginForm', () => {
   const ReactModule = require('react');
   const { Text: RNText } = require('react-native');
-  return { __esModule: true, default: () => ReactModule.createElement(RNText, null, 'login') };
+  return {
+    __esModule: true,
+    default: ({ secureStorageWarning }: { secureStorageWarning?: string | null }) =>
+      ReactModule.createElement(RNText, null, secureStorageWarning ?? 'login'),
+  };
 });
 
 const SERVICE = 'org.mutantcat.newapiapp.session';
@@ -152,6 +157,37 @@ describe('App expired secure-session recovery', () => {
     tree = undefined;
     global.fetch = originalFetch;
     jest.restoreAllMocks();
+  });
+
+  test('updates the visible warning from secure-storage status events', async () => {
+    values.delete(V3_KEY);
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+    expect(tree!.root.findAllByType(Text).map((node) => node.props.children)).toContain('login');
+
+    await ReactTestRenderer.act(async () => {
+      publishSecureStorageStatus({
+        secureWriteFailed: true,
+        cleanupPending: false,
+        memorySessionActive: true,
+      });
+      await drainMicrotasks();
+    });
+    expect(
+      tree!.root.findAllByType(Text).some((node) => String(node.props.children).includes('内存')),
+    ).toBe(true);
+
+    await ReactTestRenderer.act(async () => {
+      publishSecureStorageStatus({
+        secureWriteFailed: false,
+        cleanupPending: false,
+        memorySessionActive: false,
+      });
+      await drainMicrotasks();
+    });
+    expect(tree!.root.findAllByType(Text).map((node) => node.props.children)).toContain('login');
   });
 
   test('logs out with bounded secure reads even when metadata cleanup fails', async () => {

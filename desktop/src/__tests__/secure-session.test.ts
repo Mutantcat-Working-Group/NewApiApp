@@ -13,6 +13,11 @@ const secure = vi.hoisted(() => ({
 }));
 
 vi.mock('../secure-store', () => secure);
+vi.mock('../secret-manifest', () => ({
+  addKnownSecretKey: vi.fn(async () => undefined),
+  removeKnownSecretKey: vi.fn(async () => undefined),
+  reconcileKnownSecretKeys: vi.fn(async () => undefined),
+}));
 vi.mock('@tauri-apps/plugin-http', () => ({ fetch: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn() }));
 vi.mock('../rate-limit', () => ({
@@ -27,6 +32,7 @@ const V3_KEY = 'newapi.accounts.v3';
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const OUTBOX_KEY = 'newapi.pending-secret-deletions.v1';
 const PLAINTEXT_BLOCKED_KEY = 'newapi.plaintext-persistence-blocked.v1';
+const MEMORY_SESSION_ACCOUNTS_KEY = 'newapi.memory-session-accounts.v1';
 const SITE = 'https://a.example';
 const ACCOUNT_ID = `${SITE}|7`;
 
@@ -546,6 +552,46 @@ describe('desktop secure session storage', () => {
     expect(warn).toHaveBeenCalled();
   });
 
+  it('fails closed in a stale realm without removing the memory holder account', async () => {
+    const persisted = makeSession({ access_token: 'persisted-access' });
+    seedV3(persisted);
+    const memory = makeSession({
+      access_token: 'memory-access',
+      refresh_token: 'memory-refresh',
+      session_id: 'memory-session',
+    });
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(memory)).resolves.toEqual(memory);
+    expect(JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!)).toEqual([ACCOUNT_ID]);
+    const persistedRaw = storage.values.get(V3_KEY);
+
+    vi.resetModules();
+    const staleRealm = await import('../api');
+
+    expect(staleRealm.loadSession()).toBeNull();
+    expect(staleRealm.loadSessionById(ACCOUNT_ID)).toBeNull();
+    expect(staleRealm.listAccounts()).toEqual([]);
+    await expect(staleRealm.removeAccount(ACCOUNT_ID, persisted)).rejects.toThrow(/memory|only available/i);
+    expect(storage.values.get(V3_KEY)).toBe(persistedRaw);
+    expect(secure.deleteSecret).not.toHaveBeenCalled();
+
+    vi.mocked(tauriFetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({ success: true, data: { version: 'test' } }),
+    } as unknown as Response);
+    await expect(new api.NewApiClient(SITE, ACCOUNT_ID).getStatus()).resolves.toEqual({ version: 'test' });
+    expect(tauriFetch).toHaveBeenCalledTimes(1);
+    expect(api.loadSession()).toEqual(memory);
+
+    await expect(api.saveSession(memory)).resolves.toEqual(memory);
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
+    expect(staleRealm.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(memory));
+  });
+
   it('clears a memory fallback when its account is removed', async () => {
     const session = makeSession();
     secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
@@ -938,7 +984,7 @@ describe('desktop secure session storage', () => {
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
   });
 
-  it('preserves the persisted generation when an unrelated account is removed', async () => {
+  it('preserves but does not expose the stale generation after the memory holder is lost', async () => {
     const previous = makeSession();
     const other = makeSession({
       baseUrl: 'https://b.example',
@@ -964,10 +1010,12 @@ describe('desktop secure session storage', () => {
 
     await expect(api.storeSession(updated)).resolves.toEqual(updated);
     await expect(api.removeAccount(otherId)).resolves.toBe(true);
-    api.__resetSecureMigrationStateForTests();
+    vi.resetModules();
+    const restarted = await import('../api');
 
-    expect(api.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(previous));
-    expect(api.listAccounts()).toEqual([metadataOf(previous)]);
+    expect(restarted.loadSessionById(ACCOUNT_ID)).toBeNull();
+    expect(restarted.listAccounts()).toEqual([]);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(previous));
     expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(previous));
   });
 

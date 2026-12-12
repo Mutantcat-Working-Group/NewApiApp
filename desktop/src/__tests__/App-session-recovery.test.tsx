@@ -24,7 +24,7 @@ vi.mock('@tauri-apps/api/webviewWindow', () => ({
 }));
 vi.mock('antd', () => ({
   ConfigProvider: ({ children }: { children: React.ReactNode }) => children,
-  Alert: () => null,
+  Alert: ({ message }: { message: string }) => React.createElement('div', { message }),
   message: { warning: vi.fn() },
 }));
 vi.mock('../hooks/useSleepWatchdog', () => ({ useSleepWatchdog: vi.fn() }));
@@ -52,6 +52,7 @@ vi.mock('../components/FloatingBalance', () => ({
 }));
 
 const V3_KEY = 'newapi.accounts.v3';
+const MEMORY_SESSION_ACCOUNTS_KEY = 'newapi.memory-session-accounts.v1';
 const SITE = 'https://relay.example';
 const ACCOUNT_ID = `${SITE}|7`;
 
@@ -155,10 +156,14 @@ describe('App expired secure-session recovery', () => {
     });
     vi.stubGlobal('localStorage', storage);
     vi.stubGlobal('navigator', { locks: createLockManager() });
+    const events = new EventTarget();
     vi.stubGlobal('window', {
       setTimeout,
       clearTimeout,
       __TAURI_INTERNALS__: {},
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+      dispatchEvent: events.dispatchEvent.bind(events),
     });
   });
 
@@ -169,6 +174,50 @@ describe('App expired secure-session recovery', () => {
     tree = undefined;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('updates the visible warning when another window reports a memory-only session', async () => {
+    const { listen } = await import('@tauri-apps/api/event');
+    vi.mocked(listen).mockResolvedValue(() => undefined);
+    storage.values.delete(V3_KEY);
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+    expect(tree!.root.findAllByType('div')).toHaveLength(0);
+
+    await ReactTestRenderer.act(async () => {
+      storage.values.set(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([ACCOUNT_ID]));
+      window.dispatchEvent(new Event('storage'));
+      await drainMicrotasks();
+    });
+    expect(
+      tree!.root.findAllByType('div').some((node) => String(node.props.message).includes('内存')),
+    ).toBe(true);
+
+    await ReactTestRenderer.act(async () => {
+      storage.values.delete(MEMORY_SESSION_ACCOUNTS_KEY);
+      window.dispatchEvent(new Event('newapi-secure-storage-status'));
+      await drainMicrotasks();
+    });
+    expect(tree!.root.findAllByType('div')).toHaveLength(0);
+  });
+
+  it('keeps an initial secure-storage failure visible when no shared marker exists', async () => {
+    const { listen } = await import('@tauri-apps/api/event');
+    vi.mocked(listen).mockResolvedValue(() => undefined);
+    storage.values.delete(V3_KEY);
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(
+        <App secureStorageStatus={{ secureWriteFailed: true, cleanupPending: false }} />,
+      );
+      await drainMicrotasks();
+    });
+
+    expect(
+      tree!.root.findAllByType('div').some((node) => String(node.props.message).includes('安全存储不可用')),
+    ).toBe(true);
   });
 
   it('logs out with bounded secure reads even when metadata cleanup fails', async () => {

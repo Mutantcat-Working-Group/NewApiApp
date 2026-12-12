@@ -18,6 +18,11 @@ export const SECURE_STORAGE_STATUS_EVENT = 'newapi-secure-storage-status';
 
 export type SecureStorageStatusListener = (status: SecureStorageMigrationStatus) => void;
 
+export type AccountsChangedEvent = {
+  source: string;
+  ignoreSelf?: boolean;
+};
+
 export function secretKeyOf(session: SecretReference, fallback: string): string {
   return session.secret_key ?? fallback;
 }

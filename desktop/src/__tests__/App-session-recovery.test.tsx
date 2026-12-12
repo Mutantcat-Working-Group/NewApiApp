@@ -2,10 +2,13 @@ import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
+import type { SelfUser } from '../types';
 import {
   NewApiClient,
   SessionExpiredError,
   __resetSecureMigrationStateForTests,
+  getAccountsChangedSource,
+  storeSession,
 } from '../api';
 
 const secure = vi.hoisted(() => ({
@@ -103,6 +106,7 @@ async function drainMicrotasks(): Promise<void> {
 describe('App expired secure-session recovery', () => {
   let tree: ReactTestRenderer.ReactTestRenderer | undefined;
   let storage: ReturnType<typeof createStorage>;
+  let accountsChangedListener: ((event: { source: string; ignoreSelf?: boolean }) => void) | undefined;
   let accountReads: number;
   let metadataWriteAttempts: number;
 
@@ -119,6 +123,7 @@ describe('App expired secure-session recovery', () => {
     });
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     storage = createStorage();
+    accountsChangedListener = undefined;
     accountReads = 0;
     metadataWriteAttempts = 0;
     storage.values.set(
@@ -155,6 +160,7 @@ describe('App expired secure-session recovery', () => {
       secure.secrets.delete(key);
     });
     vi.stubGlobal('localStorage', storage);
+    vi.stubGlobal('sessionStorage', storage);
     vi.stubGlobal('navigator', { locks: createLockManager() });
     const events = new EventTarget();
     vi.stubGlobal('window', {
@@ -250,21 +256,24 @@ describe('App expired secure-session recovery', () => {
     expect(hosts).toContain('login');
     expect(hosts).not.toContain('dashboard');
     expect(JSON.parse(storage.values.get(V3_KEY)!).accounts).toEqual({});
-    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', null);
+    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', {
+      source: getAccountsChangedSource(),
+      ignoreSelf: true,
+    });
   });
 
   it('logs out and notifies other windows even when metadata cleanup fails', async () => {
     const { fetch } = await import('@tauri-apps/plugin-http');
     const { emit, listen } = await import('@tauri-apps/api/event');
-    let accountsChangedListener: (() => void) | undefined;
     vi.mocked(listen).mockImplementation(async (event, listener) => {
       if (event === 'accounts-changed') {
-        accountsChangedListener = listener as () => void;
+        accountsChangedListener = (payload) =>
+          (listener as (event: { payload: unknown }) => void)({ payload });
       }
       return () => undefined;
     });
-    vi.mocked(emit).mockImplementation(async () => {
-      accountsChangedListener?.();
+    vi.mocked(emit).mockImplementation(async (_event, payload) => {
+      accountsChangedListener?.(payload as { source: string; ignoreSelf?: boolean });
     });
     vi.mocked(fetch).mockResolvedValue({
       ok: true,
@@ -283,7 +292,103 @@ describe('App expired secure-session recovery', () => {
     expect(hosts).not.toContain('dashboard');
     expect(metadataWriteAttempts).toBe(1);
     expect(accountReads).toBeLessThanOrEqual(4);
-    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', null);
+    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', {
+      source: expect.any(String),
+      ignoreSelf: true,
+    });
+  });
+
+  it('ignores a self-event delivered after expiry notification resolves', async () => {
+    const setItem = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key, value) => {
+      if (key === V3_KEY) {
+        metadataWriteAttempts += 1;
+        storage.values.set(key, value);
+        return;
+      }
+      setItem(key, value);
+    });
+    const { fetch } = await import('@tauri-apps/plugin-http');
+    const { emit, listen } = await import('@tauri-apps/api/event');
+    const { listAccounts } = await import('../api');
+    vi.mocked(listen).mockImplementation(async (event, listener) => {
+      if (event === 'accounts-changed') {
+        accountsChangedListener = (payload) =>
+          (listener as (event: { payload: unknown }) => void)({ payload });
+      }
+      return () => undefined;
+    });
+    vi.mocked(emit).mockResolvedValue(undefined);
+    vi.mocked(fetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({ success: true, data: { version: 'test' } }),
+    } as unknown as Response);
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', {
+      source: getAccountsChangedSource(),
+      ignoreSelf: true,
+    });
+    const selfEvent = vi.mocked(emit).mock.calls[0][1] as {
+      source: string;
+      ignoreSelf: true;
+    };
+
+    const api = await import('../api');
+    const readAccounts = vi.spyOn(api, 'listAccounts').mockReturnValue([]);
+    const readSession = vi.spyOn(api, 'loadSession').mockReturnValue(null);
+    await ReactTestRenderer.act(async () => {
+      accountsChangedListener?.(selfEvent);
+      await drainMicrotasks();
+    });
+    expect(readAccounts).not.toHaveBeenCalled();
+    expect(readSession).not.toHaveBeenCalled();
+
+    readAccounts.mockRestore();
+    readSession.mockRestore();
+    storage.setItem.mockImplementation((key, value) => {
+      storage.values.set(key, value);
+    });
+    const otherUser: SelfUser = {
+      id: 9,
+      username: 'other',
+      display_name: 'Other',
+      role: 1,
+      status: 1,
+      email: 'other@example.com',
+      group: 'default',
+      quota: 0,
+      used_quota: 0,
+      request_count: 0,
+    };
+    const otherSession = {
+      baseUrl: SITE,
+      access_token: 'other-token',
+      access_expires_at: 4_000_000_000,
+      refresh_token: 'other-refresh',
+      session_id: 'other-session',
+      user: otherUser,
+    };
+    await ReactTestRenderer.act(async () => {
+      await expect(storeSession(otherSession)).resolves.toBeDefined();
+    });
+    expect(storage.values.get(V3_KEY)).toContain('other');
+    await ReactTestRenderer.act(async () => {
+      accountsChangedListener?.({ source: 'another-window', ignoreSelf: undefined });
+      await drainMicrotasks();
+    });
+    expect(accountsChangedListener).toBeTypeOf('function');
+    expect(storage.values.get(V3_KEY)).toContain('other');
+    expect(listAccounts().map((account) => account.user?.username)).toEqual(['other']);
+
+    const hosts = tree!.root.findAll((node) => typeof node.type === 'string').map((node) => node.type);
+    expect(hosts).toContain('login');
+    expect(hosts).not.toContain('dashboard');
   });
 
   it('reloads and notifies other windows when expiry cleanup loses its CAS', async () => {
@@ -364,6 +469,9 @@ describe('App expired secure-session recovery', () => {
     expect(JSON.parse(storage.values.get(V3_KEY)!).accounts[ACCOUNT_ID].secret_key).toBe(
       'new-generation',
     );
-    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', null);
+    expect(emit).toHaveBeenCalledExactlyOnceWith('accounts-changed', {
+      source: getAccountsChangedSource(),
+      ignoreSelf: true,
+    });
   });
 });

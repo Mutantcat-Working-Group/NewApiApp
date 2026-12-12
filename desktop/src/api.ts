@@ -11,6 +11,7 @@ import {
   PLAINTEXT_PERSISTENCE_BLOCKED_KEY,
   SecretDeletionOutbox,
   addMemorySessionAccount,
+  type AccountsChangedEvent,
   createSecretKey,
   notifySecureStorageStatus,
   readMemorySessionAccountIds,
@@ -54,7 +55,7 @@ export {
   secureStorageWarningText,
   subscribeSecureStorageStatus,
 } from './secure-session-storage';
-export type { SecureStorageMigrationStatus } from './secure-session-storage';
+export type { AccountsChangedEvent, SecureStorageMigrationStatus } from './secure-session-storage';
 
 export type StoredSession = {
   baseUrl: string;
@@ -513,10 +514,27 @@ function rateLimitClassOf(path: string): RateLimitClass {
   return CRITICAL_ROUTE_PATTERN.test(path) ? 'critical' : 'global';
 }
 
-export async function notifyAccountsChanged(): Promise<void> {
+/** Stable for this WebView window, including across api module reloads. */
+const ACCOUNTS_CHANGED_SOURCE_KEY = 'newapi.accounts-changed-source.v1';
+
+export function getAccountsChangedSource(): string {
+  let source = sessionStorage.getItem(ACCOUNTS_CHANGED_SOURCE_KEY);
+  if (!source) {
+    source = createSecretKey();
+    sessionStorage.setItem(ACCOUNTS_CHANGED_SOURCE_KEY, source);
+  }
+  return source;
+}
+
+export async function notifyAccountsChanged(options?: {
+  ignoreSelf?: boolean;
+}): Promise<void> {
   try {
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-      await emit('accounts-changed', null);
+      await emit('accounts-changed', {
+        source: getAccountsChangedSource(),
+        ignoreSelf: options?.ignoreSelf,
+      } satisfies AccountsChangedEvent);
     }
   } catch {
     // Non-Tauri contexts have no other windows to notify.

@@ -12,6 +12,7 @@ import {
   RateLimitError,
   SessionExpiredError,
   accountIdOf,
+  getAccountsChangedSource,
   getSecureStorageStatus,
   isSameAccount,
   listAccounts,
@@ -26,7 +27,11 @@ import {
   secureStorageWarningText,
   subscribeSecureStorageStatus,
 } from './api';
-import type { SecureStorageMigrationStatus, StoredSession } from './api';
+import type {
+  AccountsChangedEvent,
+  SecureStorageMigrationStatus,
+  StoredSession,
+} from './api';
 import { cacheKey, readCache, writeCache, clearCachePrefix } from './cache';
 import { subscribeRateLimit } from './rate-limit';
 import type { RateLimitStatus } from './rate-limit';
@@ -201,7 +206,7 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
   const [persistTick, setPersistTick] = useState(0);
   /** 跨窗口切换时对比用：监听回调里拿不到最新的 session state。 */
   const sessionRef = useRef<StoredSession | null>(loadSession());
-  const selfAccountChangeNotificationRef = useRef(false);
+  const eventSourceRef = useRef(getAccountsChangedSource());
   const [requestGate] = useState(createRequestGate);
 
   const invalidatePendingRequests = useCallback(() => {
@@ -215,10 +220,7 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
   }, [requestGate]);
 
   const notifyAfterExpiryTransition = useCallback(() => {
-    selfAccountChangeNotificationRef.current = true;
-    void notifyAccountsChanged().finally(() => {
-      selfAccountChangeNotificationRef.current = false;
-    });
+    void notifyAccountsChanged({ ignoreSelf: true });
   }, []);
 
   useEffect(() => subscribeRateLimit(setRateLimit), []);
@@ -247,14 +249,13 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
-    void listen('accounts-changed', () => {
+    void listen<AccountsChangedEvent>('accounts-changed', ({ payload }) => {
       if (disposed) {
         return;
       }
       // Expiry cleanup broadcasts after committing its local logout. Ignore
-      // this window's own event so unreadable stale metadata cannot log it back in.
-      if (selfAccountChangeNotificationRef.current) {
-        selfAccountChangeNotificationRef.current = false;
+      // this window's own event even if it arrives after emit() resolves.
+      if (payload?.ignoreSelf === true && payload.source === eventSourceRef.current) {
         return;
       }
       const nextAccounts = listAccounts();

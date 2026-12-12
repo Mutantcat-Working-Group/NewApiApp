@@ -126,7 +126,7 @@ function renderedText(tree: ReactTestRenderer.ReactTestRenderer): string {
 describe('FloatingBalance memory fallback', () => {
   let tree: ReactTestRenderer.ReactTestRenderer | undefined;
   let storage: ReturnType<typeof createStorage>;
-  let accountsChangedListener: (() => void) | undefined;
+  let accountsChangedListener: ((event: { source: string; ignoreSelf?: boolean }) => void) | undefined;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -163,6 +163,7 @@ describe('FloatingBalance memory fallback', () => {
       secure.secrets.delete(key);
     });
     vi.stubGlobal('localStorage', storage);
+    vi.stubGlobal('sessionStorage', storage);
     vi.stubGlobal('navigator', { locks: createLockManager() });
     const events = new EventTarget();
     vi.stubGlobal('window', {
@@ -176,9 +177,9 @@ describe('FloatingBalance memory fallback', () => {
       dispatchEvent: events.dispatchEvent.bind(events),
     });
     accountsChangedListener = undefined;
-    eventMocks.listen.mockReset().mockImplementation(async (event: string, callback: () => void) => {
+    eventMocks.listen.mockReset().mockImplementation(async (event: string, callback: (event: { payload: unknown }) => void) => {
       if (event === 'accounts-changed') {
-        accountsChangedListener = callback;
+        accountsChangedListener = (payload) => callback({ payload });
       }
       return () => undefined;
     });
@@ -223,8 +224,8 @@ describe('FloatingBalance memory fallback', () => {
     expect(renderedText(tree!)).toContain('12345');
 
     await ReactTestRenderer.act(async () => {
-      notifyAccountsChanged();
-      accountsChangedListener?.();
+      await notifyAccountsChanged();
+      accountsChangedListener?.({ source: 'another-window', ignoreSelf: undefined });
       await drainMicrotasks();
     });
 
@@ -245,9 +246,9 @@ describe('FloatingBalance memory fallback', () => {
     expect(renderedText(tree!)).toContain('12345');
 
     secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
-    eventMocks.emit.mockImplementation(async () => {
+    eventMocks.emit.mockImplementation(async (_event, payload) => {
       window.dispatchEvent(new Event('storage'));
-      accountsChangedListener?.();
+      accountsChangedListener?.(payload as { source: string; ignoreSelf?: boolean });
     });
     vi.resetModules();
     const otherRealm = await import('../api');

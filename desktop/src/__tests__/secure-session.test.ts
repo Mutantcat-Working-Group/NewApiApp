@@ -19,7 +19,7 @@ vi.mock('../secret-manifest', () => ({
   reconcileKnownSecretKeys: vi.fn(async () => undefined),
 }));
 vi.mock('@tauri-apps/plugin-http', () => ({ fetch: vi.fn() }));
-vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn() }));
+vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
 vi.mock('../rate-limit', () => ({
   acquireSlot: vi.fn().mockResolvedValue(undefined),
   noteLimited: vi.fn(),
@@ -181,6 +181,7 @@ beforeEach(() => {
   vi.mocked(tauriFetch).mockReset();
   vi.mocked(emit).mockReset().mockResolvedValue(undefined);
   vi.stubGlobal('localStorage', storage);
+  vi.stubGlobal('sessionStorage', storage);
   vi.stubGlobal('navigator', { locks: createLockManager() });
   vi.stubGlobal('window', { setTimeout, clearTimeout, __TAURI_INTERNALS__: {} });
 });
@@ -191,6 +192,37 @@ afterEach(() => {
 });
 
 describe('desktop secure session storage', () => {
+  it('correlates account-change events with a stable per-window source', async () => {
+    await api.notifyAccountsChanged();
+    await api.notifyAccountsChanged({ ignoreSelf: true });
+
+    const first = vi.mocked(emit).mock.calls[0];
+    const second = vi.mocked(emit).mock.calls[1];
+    expect(first[0]).toBe('accounts-changed');
+    expect(second[0]).toBe('accounts-changed');
+    expect(first[1]).toEqual({ source: expect.any(String), ignoreSelf: undefined });
+    const firstEvent = first[1] as { source: string; ignoreSelf?: boolean };
+    expect(firstEvent.source).not.toBe('');
+    expect(second[1]).toEqual({ source: firstEvent.source, ignoreSelf: true });
+  });
+
+  it('uses the same event source after reloading the api module', async () => {
+    await api.notifyAccountsChanged({ ignoreSelf: true });
+
+    vi.resetModules();
+    const reloadedApi = await import('../api');
+    await reloadedApi.notifyAccountsChanged();
+
+    expect(emit).toHaveBeenNthCalledWith(1, 'accounts-changed', {
+      source: expect.any(String),
+      ignoreSelf: true,
+    });
+    expect(emit).toHaveBeenNthCalledWith(2, 'accounts-changed', {
+      source: (vi.mocked(emit).mock.calls[0][1] as { source: string }).source,
+      ignoreSelf: undefined,
+    });
+  });
+
   it('migrates every v2 secret before saving token-free v3 metadata', async () => {
     const first = makeSession();
     const second = makeSession({
@@ -230,7 +262,10 @@ describe('desktop secure session storage', () => {
         [secondId]: metadataOf(second),
       },
     });
-    expect(emit).toHaveBeenCalledWith('accounts-changed', null);
+    expect(emit).toHaveBeenCalledWith('accounts-changed', {
+      source: expect.any(String),
+      ignoreSelf: undefined,
+    });
   });
 
   it('preserves v2 unchanged and creates no v3 when a secure write fails', async () => {
@@ -594,7 +629,10 @@ describe('desktop secure session storage', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     await expect(api.saveSession(session)).resolves.toEqual(session);
-    expect(emit).toHaveBeenCalledWith('accounts-changed', null);
+    expect(emit).toHaveBeenCalledWith('accounts-changed', {
+      source: expect.any(String),
+      ignoreSelf: undefined,
+    });
     expect(memoryMarkersAtEmit).toContain(JSON.stringify([ACCOUNT_ID]));
 
     memoryMarkersAtEmit.length = 0;
@@ -602,7 +640,10 @@ describe('desktop secure session storage', () => {
       secureWriteFailed: false,
       cleanupPending: false,
     });
-    expect(emit).toHaveBeenCalledWith('accounts-changed', null);
+    expect(emit).toHaveBeenCalledWith('accounts-changed', {
+      source: expect.any(String),
+      ignoreSelf: undefined,
+    });
     expect(memoryMarkersAtEmit).toContain('[]');
   });
 

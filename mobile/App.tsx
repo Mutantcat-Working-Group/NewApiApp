@@ -71,6 +71,10 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function App() {
   return (
     <SafeAreaProvider>
@@ -134,6 +138,35 @@ function AppContent() {
     setDataSavedAt(null);
     setError('');
   }, []);
+
+  const reloadAccountStateAfterFailure = useCallback(
+    async (ticket: number, failure: unknown) => {
+      const failureMessage = errorMessageOf(failure);
+      try {
+        const [nextSession, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
+        if (ticket !== refreshTokenRef.current) {
+          return;
+        }
+        setSession(nextSession);
+        setAccounts(savedAccounts);
+        if (!nextSession || (session && accountIdOf(nextSession) !== accountIdOf(session))) {
+          resetDashboard();
+        }
+        setError(failureMessage);
+      } catch (reloadError) {
+        if (ticket !== refreshTokenRef.current) {
+          return;
+        }
+        requestAbortRef.current = null;
+        setLoading(false);
+        setSession(null);
+        setAccounts([]);
+        resetDashboard();
+        setError(`${failureMessage}；无法刷新账号状态：${errorMessageOf(reloadError)}`);
+      }
+    },
+    [resetDashboard, session],
+  );
 
   const loadDashboard = useCallback(
     async (activeSession: StoredSession) => {
@@ -240,27 +273,22 @@ function AppContent() {
             return;
           }
           if (removalResult === false) {
-            const [currentSessionResult, savedAccountsResult] = await Promise.allSettled([
-              loadSession(),
-              listAccounts(),
-            ]);
-            if (ticket !== refreshTokenRef.current) {
-              return;
-            }
-            const currentSession =
-              currentSessionResult.status === 'fulfilled' ? currentSessionResult.value : null;
-            const savedAccounts =
-              savedAccountsResult.status === 'fulfilled' ? savedAccountsResult.value : [];
-            setSession(currentSession);
-            setAccounts(savedAccounts);
-            if (currentSessionResult.status === 'rejected') {
-              const detail =
-                currentSessionResult.reason instanceof Error
-                  ? currentSessionResult.reason.message
-                  : String(currentSessionResult.reason);
-              setError(`账号状态已变化，但当前会话无法读取：${detail}`);
-            } else {
+            try {
+              const [currentSession, savedAccounts] = await Promise.all([loadSession(), listAccounts()]);
+              if (ticket !== refreshTokenRef.current) {
+                return;
+              }
+              setSession(currentSession);
+              setAccounts(savedAccounts);
               setError('账号状态已变化，已刷新当前登录状态。');
+            } catch (reloadError) {
+              if (ticket !== refreshTokenRef.current) {
+                return;
+              }
+              setSession(null);
+              setAccounts([]);
+              resetDashboard();
+              setError(`账号状态已变化，但当前会话无法读取：${errorMessageOf(reloadError)}`);
             }
             return;
           }
@@ -416,9 +444,9 @@ function AppContent() {
       }
       requestAbortRef.current = null;
       setLoading(false);
-      setError(logoutError instanceof Error ? logoutError.message : String(logoutError));
+      await reloadAccountStateAfterFailure(ticket, logoutError);
     }
-  }, [session, invalidatePendingRequests, resetDashboard]);
+  }, [session, invalidatePendingRequests, reloadAccountStateAfterFailure, resetDashboard]);
 
   const handleLoggedIn = useCallback(async () => {
     try {
@@ -490,10 +518,10 @@ function AppContent() {
         }
         requestAbortRef.current = null;
         setLoading(false);
-        setError(removeError instanceof Error ? removeError.message : String(removeError));
+        await reloadAccountStateAfterFailure(ticket, removeError);
       }
     },
-    [invalidatePendingRequests, resetDashboard],
+    [invalidatePendingRequests, reloadAccountStateAfterFailure, resetDashboard],
   );
 
   if (booting) {

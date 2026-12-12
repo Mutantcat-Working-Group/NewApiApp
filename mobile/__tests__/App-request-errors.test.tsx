@@ -6,6 +6,7 @@ import DashboardScreen from '../src/components/DashboardScreen';
 import LoginForm from '../src/components/LoginForm';
 import {
   NewApiClient,
+  SessionExpiredError,
   SessionNetworkError,
   accountIdOf,
   listAccounts,
@@ -143,15 +144,15 @@ describe('App current request errors', () => {
     jest.clearAllMocks();
     requestSignals = [];
     logoutMock = jest.fn().mockResolvedValue(undefined);
-    jest.mocked(loadSession).mockResolvedValue(session);
-    jest.mocked(listAccounts).mockResolvedValue([session]);
-    jest.mocked(loadSessionById).mockResolvedValue(session);
-    jest.mocked(migrateLegacyAccountStore).mockResolvedValue({
+    jest.mocked(loadSession).mockReset().mockResolvedValue(session);
+    jest.mocked(listAccounts).mockReset().mockResolvedValue([session]);
+    jest.mocked(loadSessionById).mockReset().mockResolvedValue(session);
+    jest.mocked(migrateLegacyAccountStore).mockReset().mockResolvedValue({
       secureWriteFailed: false,
       cleanupPending: false,
     });
-    jest.mocked(removeAccount).mockResolvedValue(true);
-    jest.mocked(setActiveAccount).mockResolvedValue(session);
+    jest.mocked(removeAccount).mockReset().mockResolvedValue(true);
+    jest.mocked(setActiveAccount).mockReset().mockResolvedValue(session);
   });
 
   afterEach(() => {
@@ -339,6 +340,85 @@ describe('App current request errors', () => {
 
     expect(currentDashboard().props.error).toBe('logout failed');
     expect(currentDashboard().props.loading).toBe(false);
+  });
+
+  test('failed logout reloads authoritative state after partial local removal', async () => {
+    mockClientSuccess();
+    const dashboard = await renderDashboard();
+    const removalError = 'Account metadata was removed, but the session secret could not be deleted';
+    logoutMock.mockRejectedValueOnce(new Error(removalError));
+    jest.mocked(loadSession).mockResolvedValueOnce(null);
+    jest.mocked(listAccounts).mockResolvedValueOnce([]);
+
+    await ReactTestRenderer.act(async () => {
+      await dashboard.props.onLogout();
+    });
+
+    expect(tree!.root.findAllByType(DashboardScreen)).toHaveLength(0);
+    expect(tree!.root.findByType(LoginForm).props.notice).toBe(removalError);
+    expect(loadSession).toHaveBeenCalledTimes(2);
+    expect(listAccounts).toHaveBeenCalledTimes(2);
+  });
+
+  test('failed account removal reloads authoritative state after partial local removal', async () => {
+    mockClientSuccess();
+    const dashboard = await renderDashboard();
+    const removalError = 'Account metadata was removed, but the known secret-key manifest could not be updated';
+    logoutMock.mockRejectedValueOnce(new Error(removalError));
+    jest.mocked(listAccounts).mockResolvedValueOnce([session]).mockResolvedValueOnce([]);
+    jest.mocked(loadSession).mockResolvedValueOnce(null);
+
+    await ReactTestRenderer.act(async () => {
+      await dashboard.props.onRemoveAccount(accountIdOf(session));
+    });
+
+    expect(tree!.root.findAllByType(DashboardScreen)).toHaveLength(0);
+    expect(tree!.root.findByType(LoginForm).props.notice).toBe(removalError);
+    expect(loadSession).toHaveBeenCalledTimes(2);
+    expect(listAccounts).toHaveBeenCalledTimes(3);
+  });
+
+  test.each(['session', 'accounts'] as const)(
+    'failed logout stays logged out when the %s reload fails',
+    async (source) => {
+      mockClientSuccess();
+      const dashboard = await renderDashboard();
+      logoutMock.mockRejectedValueOnce(new Error('logout failed'));
+      if (source === 'session') {
+        jest.mocked(loadSession).mockRejectedValueOnce(new Error('reload failed'));
+      } else {
+        jest.mocked(listAccounts).mockRejectedValueOnce(new Error('reload failed'));
+      }
+
+      await ReactTestRenderer.act(async () => {
+        await dashboard.props.onLogout();
+      });
+      await ReactTestRenderer.act(async () => {
+        await drainMicrotasks();
+      });
+
+      expect(tree!.root.findAllByType(DashboardScreen)).toHaveLength(0);
+      expect(tree!.root.findByType(LoginForm).props.notice).toContain('logout failed');
+      expect(tree!.root.findByType(LoginForm).props.notice).toContain('reload failed');
+    },
+  );
+
+  test('logs out when expiry cleanup cannot reload the account list', async () => {
+    mockClientFailure(new SessionExpiredError('expired'));
+    jest.mocked(removeAccount).mockResolvedValueOnce(false);
+    jest.mocked(listAccounts)
+      .mockResolvedValueOnce([session])
+      .mockRejectedValueOnce(new Error('account reload failed'));
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+    });
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+
+    expect(tree!.root.findAllByType(DashboardScreen)).toHaveLength(0);
+    expect(tree!.root.findByType(LoginForm).props.notice).toContain('account reload failed');
   });
 
   test('failed account removal clears loading and shows the error', async () => {

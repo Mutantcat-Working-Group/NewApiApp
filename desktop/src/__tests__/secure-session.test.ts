@@ -1043,6 +1043,28 @@ describe('desktop secure session storage', () => {
     expect(storage.values.get(V3_KEY)).not.toContain('access-token');
   });
 
+  it('does not leave an orphan secret when memory-session deletion intent cannot be persisted', async () => {
+    const session = makeSession();
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(session)).resolves.toEqual(session);
+    const persist = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key, value) => {
+      if (key === OUTBOX_KEY) throw new Error('outbox write failed');
+      persist(key, value);
+    });
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
+
+    expect(secure.writeSecret).toHaveBeenCalledTimes(1);
+    expect(secure.secrets.size).toBe(0);
+    expect(storage.values.has(V3_KEY)).toBe(false);
+  });
+
   it('retries other memory sessions after a later secure write succeeds', async () => {
     const first = makeSession({ access_token: 'memory-access' });
     const second = makeSession({

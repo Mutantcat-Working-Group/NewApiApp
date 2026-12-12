@@ -66,6 +66,7 @@ jest.mock('../src/components/LoginForm', () => {
 
 const SERVICE = 'org.mutantcat.newapiapp.session';
 const V3_KEY = 'newapi.accounts.v3';
+const OUTBOX_KEY = 'newapi.pending-secret-deletions.v1';
 const SITE = 'https://relay.example';
 const ACCOUNT_ID = `${SITE}|7`;
 const ACCOUNT_SERVICE = `${SERVICE}.${encodeURIComponent(ACCOUNT_ID)}`;
@@ -202,6 +203,45 @@ describe('App expired secure-session recovery', () => {
     expect(metadataWriteAttempts).toBe(1);
     expect(accountReads).toBeLessThanOrEqual(6);
     expect(JSON.parse(values.get(V3_KEY)!).accounts[ACCOUNT_ID]).toBeDefined();
+  });
+
+  test('stays logged out when expiry cleanup commits metadata but cannot delete the secret', async () => {
+    keychain.set(
+      ACCOUNT_SERVICE,
+      JSON.stringify({
+        access_token: 'expired-token',
+        refresh_token: 'expired-refresh',
+        session_id: 'expired-session',
+      }),
+    );
+    storage.setItem.mockImplementation(async (key, value) => {
+      if (key === V3_KEY) {
+        metadataWriteAttempts += 1;
+      }
+      values.set(key, value);
+    });
+    jest.mocked(Keychain.getGenericPassword).mockImplementation(async (options) => {
+      const service = options?.service ?? '';
+      const password = keychain.get(service);
+      return password ? { username: 'session', password, service, storage: 'keychain' } : false;
+    });
+    jest.mocked(Keychain.resetGenericPassword).mockRejectedValueOnce(new Error('delete failed'));
+    jest.spyOn(NewApiClient.prototype, 'getSelf').mockRejectedValueOnce(
+      new SessionExpiredError('expired'),
+    );
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+
+    const texts = tree!.root.findAllByType(Text).map((node) => node.props.children);
+    expect(texts).toContain('login');
+    expect(texts).not.toContain('dashboard');
+    expect(metadataWriteAttempts).toBe(1);
+    expect(JSON.parse(values.get(V3_KEY)!).accounts[ACCOUNT_ID]).toBeUndefined();
+    expect(keychain.has(ACCOUNT_SERVICE)).toBe(true);
+    expect(JSON.parse(values.get(OUTBOX_KEY)!)).toContain(ACCOUNT_ID);
   });
 
   test('keeps a concurrent re-login visible when expiry cleanup loses its CAS', async () => {

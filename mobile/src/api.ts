@@ -1212,12 +1212,12 @@ async function persistMemorySessions(): Promise<void> {
       const previous = existingKey ? secureStore.accounts[existingKey] : null;
       const previousKey = previous ? secretKeyOf(previous, accountIdOf(previous)) : null;
       const secretKey = createSecretKey();
-      await writeSecretAndRecordKey(secretKey, secretPayloadOf(session));
       await persistSecretDeletionIntent([
         secretKey,
         ...(previousKey && previousKey !== secretKey ? [previousKey] : []),
       ]);
       writtenKeys.push(secretKey);
+      await writeSecretAndRecordKey(secretKey, secretPayloadOf(session));
       if (existingKey && existingKey !== accountId) {
         delete secureStore.accounts[existingKey];
       }

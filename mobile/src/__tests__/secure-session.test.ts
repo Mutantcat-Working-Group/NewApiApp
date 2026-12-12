@@ -762,6 +762,28 @@ describe('mobile secure session storage', () => {
     expect(values.get(V3_KEY)).not.toContain('access-token');
   });
 
+  test('does not leave an orphan secret when memory-session deletion intent cannot be persisted', async () => {
+    const session = makeSession();
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(session)).resolves.toEqual(session);
+    const persist = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation(async (key, value) => {
+      if (key === OUTBOX_KEY) throw new Error('outbox write failed');
+      await persist(key, value);
+    });
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: true,
+      cleanupPending: false,
+    });
+
+    expect(Keychain.setGenericPassword).toHaveBeenCalledTimes(1);
+    expect(keychain.size).toBe(0);
+    expect(values.has(V3_KEY)).toBe(false);
+  });
+
   test('retries other memory sessions after a later secure write succeeds', async () => {
     const first = makeSession({ access_token: 'memory-access' });
     const second = makeSession({

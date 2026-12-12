@@ -1291,8 +1291,8 @@ async function persistMemorySessions(): Promise<void> {
         secretKey,
         ...(previousKey && previousKey !== secretKey ? [previousKey] : []),
       ]);
-      await writeSecretOrThrow(secretKey, secretPayloadOf(session));
       writtenKeys.push(secretKey);
+      await writeSecretOrThrow(secretKey, secretPayloadOf(session));
       if (existingKey && existingKey !== accountId) {
         delete secureStore.accounts[existingKey];
       }

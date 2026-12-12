@@ -84,6 +84,7 @@ type AccountStoreMigration =
 const LEGACY_SESSION_KEY = 'newapi.session.v1';
 const ACCOUNTS_V2_KEY = 'newapi.accounts.v2';
 const ACCOUNTS_V3_KEY = 'newapi.accounts.v3';
+const PLAINTEXT_PERSISTENCE_BLOCKED_KEY = 'newapi.plaintext-persistence-blocked.v1';
 const ACCOUNT_STORE_LOCK_NAME = 'newapi-account-store';
 
 const secretDeletionOutbox = new SecretDeletionOutbox({
@@ -100,12 +101,44 @@ function persistsPlaintext(migration: AccountStoreMigration): boolean {
   return migration.kind === 'legacy-session' || migration.key === ACCOUNTS_V2_KEY;
 }
 // A failed secure write makes plaintext the fallback; do not rewrite that
-// fallback until secure persistence succeeds again.
+// fallback until secure persistence succeeds again. The marker shares that
+// fail-closed state with other WebView module realms.
 let blockPlaintextPersistence = false;
 let legacyCleanupPending = false;
 
+function isPlaintextPersistenceBlocked(): boolean {
+  if (blockPlaintextPersistence) return true;
+  if (typeof localStorage === 'undefined') return true;
+  try {
+    return localStorage.getItem(PLAINTEXT_PERSISTENCE_BLOCKED_KEY) === '1';
+  } catch (error) {
+    console.warn('Unable to read the plaintext-persistence failure marker', error);
+    return true;
+  }
+}
+
+function blockPlaintextPersistenceAfterSecureFailure(): void {
+  blockPlaintextPersistence = true;
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(PLAINTEXT_PERSISTENCE_BLOCKED_KEY, '1');
+  } catch (error) {
+    console.warn('Unable to persist the plaintext-persistence failure marker', error);
+  }
+}
+
+function clearPlaintextPersistenceBlock(): void {
+  blockPlaintextPersistence = false;
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(PLAINTEXT_PERSISTENCE_BLOCKED_KEY);
+  } catch (error) {
+    console.warn('Unable to clear the plaintext-persistence failure marker', error);
+  }
+}
+
 function assertPlaintextAccountStoreMutationAllowed(store: AccountStore): void {
-  if (blockPlaintextPersistence && store.version === 2) {
+  if (isPlaintextPersistenceBlocked() && store.version === 2) {
     throw new SessionNetworkError(
       'Refusing to modify plaintext account storage after a secure-storage failure; retry secure persistence first',
     );
@@ -245,7 +278,7 @@ export function __resetRefreshCoordinatorForTests(): void {
 }
 
 export function __resetSecureMigrationStateForTests(): void {
-  blockPlaintextPersistence = false;
+  clearPlaintextPersistenceBlock();
   legacyCleanupPending = false;
 }
 
@@ -560,7 +593,7 @@ async function ensureSecureAccountStore(
   try {
     return await secureAccountStore(store, pending);
   } catch (error) {
-    blockPlaintextPersistence = true;
+    blockPlaintextPersistenceAfterSecureFailure();
     throw secureStorageError(error);
   }
 }
@@ -609,12 +642,14 @@ async function secureAccountStore(
         continue;
       }
       const secretKey = createSecretKey();
+      await persistSecretDeletionIntent([secretKey]);
       await writeSecret(secretKey, secretPayloadOf(session));
       writtenKeys.push(secretKey);
       secureStore.accounts[key] = { ...metadataOf(session), secret_key: secretKey };
     }
     if (pending) {
       const secretKey = createSecretKey();
+      await persistSecretDeletionIntent([secretKey]);
       await writeSecret(secretKey, secretPayloadOf(pending.session));
       writtenKeys.push(secretKey);
       if (pending.replacedKey) {
@@ -642,7 +677,7 @@ async function secureAccountStore(
   }
   await flushSecretDeletions();
   cleanupLegacyAccountKeys();
-  blockPlaintextPersistence = false;
+  clearPlaintextPersistenceBlock();
   return secureStore;
 }
 
@@ -870,7 +905,7 @@ function readAccountStore(options: { scheduleMigrations?: boolean } = {}): Accou
   const parsed = parseAccountStore(raw);
   if (parsed?.version === 2) {
     const migration = migrateAccountKeys(parsed);
-    if (migration.changed && scheduleMigrations && !blockPlaintextPersistence) {
+    if (migration.changed && scheduleMigrations && !isPlaintextPersistenceBlocked()) {
       scheduleAccountStoreMigration({
         kind: 'accounts',
         key: ACCOUNTS_V2_KEY,
@@ -889,7 +924,7 @@ function readAccountStore(options: { scheduleMigrations?: boolean } = {}): Accou
     const id = accountIdOf(legacy);
     store.accounts[id] = legacy;
     store.activeAccountId = id;
-    if (scheduleMigrations && !blockPlaintextPersistence) {
+    if (scheduleMigrations && !isPlaintextPersistenceBlocked()) {
       scheduleAccountStoreMigration({
         kind: 'legacy-session',
         accountKey: ACCOUNTS_V2_KEY,
@@ -924,7 +959,7 @@ function writeAccountStore(store: AccountStore, notify = true): void {
  * migration survives.
  */
 function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
-  if (blockPlaintextPersistence && persistsPlaintext(migration)) {
+  if (isPlaintextPersistenceBlocked() && persistsPlaintext(migration)) {
     return;
   }
   if (typeof navigator === 'undefined' || !navigator.locks?.request) {
@@ -933,7 +968,7 @@ function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
   try {
     const pending = navigator.locks.request(ACCOUNT_STORE_LOCK_NAME, async () => {
       try {
-        if (blockPlaintextPersistence && persistsPlaintext(migration)) {
+        if (isPlaintextPersistenceBlocked() && persistsPlaintext(migration)) {
           return;
         }
         if (migration.kind === 'accounts') {
@@ -1041,7 +1076,7 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
       return { secureWriteFailed: false, cleanupPending: legacyCleanupPending };
     });
   } catch (error) {
-    blockPlaintextPersistence = true;
+    blockPlaintextPersistenceAfterSecureFailure();
     console.warn('Session secure-storage migration was skipped; legacy data was preserved', error);
     return { secureWriteFailed: true, cleanupPending: false };
   }
@@ -1078,19 +1113,14 @@ async function commitSession(
   const versioned = { ...session, secret_key: secretKey };
   store.accounts[accountId] = metadataOf(versioned);
   const previousKey = previous ? secretKeyOf(previous, accountIdOf(previous)) : null;
+  const deletionKeys =
+    previousKey && previousKey !== secretKey ? [secretKey, previousKey] : [secretKey];
+  await persistSecretDeletionIntent(deletionKeys);
   try {
     await writeSecret(secretKey, secretPayloadOf(versioned));
   } catch (error) {
     await queueSecretDeletions([secretKey]);
     throw secureStorageError(error);
-  }
-  const deletionKeys =
-    previousKey && previousKey !== secretKey ? [secretKey, previousKey] : [secretKey];
-  try {
-    await persistSecretDeletionIntent(deletionKeys);
-  } catch (error) {
-    await queueSecretDeletions([secretKey]);
-    throw error;
   }
   try {
     writeAccountStore(store);
@@ -1210,10 +1240,15 @@ export async function storeSession(
         }
         return store.version === 3 ? await reattachSecretOrThrow(fallback) : fallback;
       }
+      const latestMetadata = store.accounts[key];
+      if (
+        store.version === 3 &&
+        secretGenerationOf(expected) !== secretGenerationOf(latestMetadata)
+      ) {
+        return reattachSecretOrThrow(latestMetadata);
+      }
       const latest =
-        store.version === 3
-          ? await reattachSecretOrThrow(store.accounts[key])
-          : store.accounts[key];
+        store.version === 3 ? await reattachSecretOrThrow(latestMetadata) : latestMetadata;
       const expectedWithSecret =
         store.version === 3 ? await reattachSecretOrThrow(expected) : expected;
       if (!latest || !expectedWithSecret || !authStateEqual(expectedWithSecret, latest)) {

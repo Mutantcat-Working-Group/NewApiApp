@@ -887,6 +887,33 @@ describe('mobile secure session storage', () => {
     expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(refreshed));
   });
 
+  test('returns the latest session when a stale CAS generation was deleted after rotation', async () => {
+    const previous = makeSession();
+    seedV3(previous);
+    const staleExpected = (await api.listAccounts())[0];
+    const latest = makeSession({ access_token: 'latest-token' });
+
+    await api.storeSession(latest);
+
+    const latestKey = readV3().accounts[ACCOUNT_ID].secret_key as string;
+    expect(keychain.has(serviceFor(ACCOUNT_ID))).toBe(false);
+    jest.mocked(Keychain.getGenericPassword).mockClear();
+    jest.mocked(Keychain.setGenericPassword).mockClear();
+    jest.mocked(Keychain.resetGenericPassword).mockClear();
+    const staleRefresh = makeSession({ access_token: 'stale-refresh-token' });
+
+    await expect(api.storeSession(staleRefresh, staleExpected)).resolves.toEqual({
+      ...latest,
+      secret_key: latestKey,
+    });
+
+    expect(Keychain.getGenericPassword).toHaveBeenCalledTimes(1);
+    expect(Keychain.getGenericPassword).toHaveBeenCalledWith({ service: serviceFor(latestKey) });
+    expect(Keychain.getGenericPassword).not.toHaveBeenCalledWith({ service: serviceFor(ACCOUNT_ID) });
+    expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
+    expect(readV3().accounts[ACCOUNT_ID].secret_key).toBe(latestKey);
+  });
+
   test('normalizes a missing legacy v2 expiry instead of rejecting the store', async () => {
     const legacy = makeSession();
     Reflect.deleteProperty(legacy, 'access_expires_at');

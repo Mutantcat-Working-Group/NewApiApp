@@ -1235,10 +1235,15 @@ export async function storeSession(
         }
         return store.version === 3 ? await reattachSecretOrThrow(fallback) : fallback;
       }
+      const latestMetadata = store.accounts[key];
+      if (
+        store.version === 3 &&
+        secretGenerationOf(expected) !== secretGenerationOf(latestMetadata)
+      ) {
+        return reattachSecretOrThrow(latestMetadata);
+      }
       const latest =
-        store.version === 3
-          ? await reattachSecretOrThrow(store.accounts[key])
-          : store.accounts[key];
+        store.version === 3 ? await reattachSecretOrThrow(latestMetadata) : latestMetadata;
       const expectedWithSecret =
         store.version === 3 ? await reattachSecretOrThrow(expected) : expected;
       if (!latest || !expectedWithSecret || !authStateEqual(expectedWithSecret, latest)) {

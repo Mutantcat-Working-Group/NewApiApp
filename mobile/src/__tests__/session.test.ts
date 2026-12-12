@@ -783,7 +783,7 @@ describe('refresh coordination', () => {
       used_quota: 45,
     });
     const accessExpiresAt = Math.floor(Date.now() / 1000) + 3600;
-    seedActiveSession(session);
+    seedSecureSession(session);
     const response = deferred<Response>();
     const refreshStarted = deferred<void>();
     fetchMock.mockImplementationOnce(() => {

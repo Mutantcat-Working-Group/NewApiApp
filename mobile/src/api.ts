@@ -739,10 +739,16 @@ async function cleanupLegacyAccountKeys(): Promise<boolean> {
   return cleaned;
 }
 
+type RecoveryOptions = {
+  /** Write credentials and metadata without finalizing recovery or memory cleanup. */
+  deferRecovery?: boolean;
+};
+
 /** Moves a legacy store only after every credential has been stored securely. */
 async function secureAccountStore(
   store: AccountStore,
   pending?: PendingSecureSession,
+  options: RecoveryOptions = {},
 ): Promise<AccountStore> {
   if (store.version === 3) {
     return store;
@@ -797,6 +803,9 @@ async function secureAccountStore(
     throw error;
   }
 
+  if (options.deferRecovery) {
+    return secureStore;
+  }
   for (const legacyKey of legacySecretKeys) {
     if (!writtenKeys.includes(legacyKey)) {
       await deleteSecretBestEffort(legacyKey);
@@ -1112,13 +1121,23 @@ function readRuntimeAccountStore(
   return serializeAccountWrite(() => readRuntimeAccountStoreUnlocked(options));
 }
 
-/** Persist all runtime fallback sessions atomically, leaving failures in memory. */
+async function finalizeMemorySessionRecovery(legacySecretKeys: Iterable<string>): Promise<void> {
+  for (const legacyKey of legacySecretKeys) {
+    await deleteSecretBestEffort(legacyKey);
+  }
+  await flushSecretDeletions();
+  await reconcileKnownSecretKeys(await readReferencedSecretKeys());
+}
+
+/** Persist all runtime fallback sessions before finalizing recovery state. */
 async function persistMemorySessions(): Promise<void> {
   if (memorySessions.size === 0) {
     return;
   }
   const diskStore = await readAccountStoreUnlocked({ scheduleMigrations: false });
-  const baseStore = diskStore.version === 2 ? await secureAccountStore(diskStore) : diskStore;
+  const baseStore = diskStore.version === 2
+    ? await secureAccountStore(diskStore, undefined, { deferRecovery: true })
+    : diskStore;
   const secureStore: AccountStore = { ...baseStore, accounts: { ...baseStore.accounts } };
   const entries = [...memorySessions.entries()];
   const writtenKeys: string[] = [];
@@ -1128,12 +1147,12 @@ async function persistMemorySessions(): Promise<void> {
       const previous = existingKey ? secureStore.accounts[existingKey] : null;
       const previousKey = previous ? secretKeyOf(previous, accountIdOf(previous)) : null;
       const secretKey = createSecretKey();
-      writtenKeys.push(secretKey);
       await writeSecretAndRecordKey(secretKey, secretPayloadOf(session));
       await persistSecretDeletionIntent([
         secretKey,
         ...(previousKey && previousKey !== secretKey ? [previousKey] : []),
       ]);
+      writtenKeys.push(secretKey);
       if (existingKey && existingKey !== accountId) {
         delete secureStore.accounts[existingKey];
       }
@@ -1156,7 +1175,9 @@ async function persistMemorySessions(): Promise<void> {
     }
   }
   memoryActiveAccountId = null;
-  await flushSecretDeletions();
+  await finalizeMemorySessionRecovery(
+    diskStore.version === 2 ? Object.values(diskStore.accounts).map((session) => accountIdOf(session)) : [],
+  );
   blockPlaintextPersistence = false;
   publishCurrentSecureStorageStatus();
 }
@@ -1333,6 +1354,7 @@ async function commitSession(
   session: StoredSession,
   previous: StoredSession | null,
   retiredSecretKeys: Iterable<string> = [],
+  options: RecoveryOptions = {},
 ): Promise<void> {
   // A credential change always gets a new generation, even if the caller's
   // session object still carries the previous metadata key.
@@ -1365,6 +1387,9 @@ async function commitSession(
   } catch (error) {
     await queueSecretDeletions([secretKey]);
     throw error;
+  }
+  if (options.deferRecovery) {
+    return;
   }
   blockPlaintextPersistence = false;
   forgetMemorySession(accountId);

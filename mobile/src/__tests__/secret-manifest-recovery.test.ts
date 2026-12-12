@@ -210,6 +210,131 @@ describe('mobile known-secret manifest recovery', () => {
     expect(keychain.get(serviceFor('orphan-generation'))).toBe('orphan-secret');
   });
 
+  test.each([2, 3] as const)(
+    'preserves outbox, manifest, and memory sessions after a later v%d batch write fails',
+    async (version) => {
+      const persisted = makeSession({ access_token: 'persisted-access' });
+      if (version === 2) {
+        values.set(
+          'newapi.accounts.v2',
+          JSON.stringify({
+            version: 2,
+            activeAccountId: ACCOUNT_ID,
+            accounts: { [ACCOUNT_ID]: persisted },
+          }),
+        );
+        keychain.set(serviceFor(ACCOUNT_ID), secretOf(persisted));
+      } else {
+        values.set(
+          V3_KEY,
+          JSON.stringify({
+            version: 3,
+            activeAccountId: ACCOUNT_ID,
+            accounts: {
+              [ACCOUNT_ID]: {
+                baseUrl: persisted.baseUrl,
+                access_expires_at: persisted.access_expires_at,
+                secret_key: ACCOUNT_ID,
+                user: persisted.user,
+              },
+            },
+          }),
+        );
+        keychain.set(serviceFor(ACCOUNT_ID), secretOf(persisted));
+      }
+      seedManifest([ACCOUNT_ID]);
+      values.set(OUTBOX_KEY, JSON.stringify(['previous-generation']));
+      keychain.set(serviceFor('previous-generation'), 'previous-secret');
+      const first = makeSession({ access_token: 'first-memory-access' });
+      const second = makeSession({
+        baseUrl: 'https://b.example',
+        access_token: 'second-memory-access',
+        refresh_token: 'second-memory-refresh',
+        session_id: 'second-memory-session',
+        user: {
+          id: 9,
+          username: 'bob',
+          display_name: 'Bob',
+          role: 1,
+          status: 1,
+          email: 'bob@example.com',
+          group: 'default',
+          quota: 0,
+          used_quota: 0,
+          request_count: 0,
+        },
+      });
+      const secondId = api.accountIdOf(second);
+      jest
+        .mocked(Keychain.setGenericPassword)
+        .mockImplementationOnce(async (_username, password, options) => {
+          const service = options?.service ?? '';
+          keychain.set(service, password);
+          return { service, storage: 'keychain' };
+        })
+        .mockRejectedValueOnce(new Error(`first ${version} secure write failed`))
+        .mockImplementationOnce(async (_username, password, options) => {
+          const service = options?.service ?? '';
+          keychain.set(service, password);
+          return { service, storage: 'keychain' };
+        })
+        .mockRejectedValueOnce(new Error(`second ${version} secure write failed`));
+      jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      await expect(api.saveSession(first)).resolves.toEqual(first);
+      await expect(api.saveSession(second)).resolves.toEqual(second);
+      const pendingOutbox = JSON.parse(values.get(OUTBOX_KEY)!) as string[];
+      const pendingManifest = manifestKeys();
+      expect(pendingOutbox).toEqual(expect.arrayContaining(['previous-generation']));
+      expect(pendingManifest).toEqual(expect.arrayContaining([ACCOUNT_ID]));
+
+      jest.mocked(Keychain.setGenericPassword).mockReset().mockImplementation(async (_username, password, options) => {
+        const service = options?.service ?? '';
+        if (password === secretOf(first)) {
+          throw new Error('first memory retry failed');
+        }
+        keychain.set(service, password);
+        return { service, storage: 'keychain' };
+      });
+      jest.mocked(Keychain.setGenericPassword).mockClear();
+      jest.mocked(Keychain.resetGenericPassword).mockClear();
+      const deleteCount = jest.mocked(Keychain.resetGenericPassword).mock.calls.length;
+
+      await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+        secureWriteFailed: true,
+        cleanupPending: false,
+      });
+
+      expect(Keychain.setGenericPassword).toHaveBeenCalledWith(
+        expect.any(String),
+        secretOf(first),
+        expect.objectContaining({ service: expect.not.stringMatching(/manifest$/) }),
+      );
+      expect(
+        jest.mocked(Keychain.setGenericPassword).mock.calls.filter(
+          ([, password]) => password === secretOf(first) || password === secretOf(second),
+        ),
+      ).toEqual([
+        [expect.any(String), secretOf(first), expect.objectContaining({ service: expect.any(String) })],
+      ]);
+      const outbox = JSON.parse(values.get(OUTBOX_KEY)!) as string[];
+      expect(outbox).toEqual(expect.arrayContaining(pendingOutbox));
+      expect(manifestKeys()).toEqual(expect.arrayContaining(pendingManifest));
+      expect(Keychain.resetGenericPassword).toHaveBeenCalledTimes(deleteCount);
+      await expect(api.loadSessionById(api.accountIdOf(first))).resolves.toEqual(first);
+      await expect(api.loadSessionById(secondId)).resolves.toEqual(second);
+      expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(persisted));
+      expect(keychain.get(serviceFor('previous-generation'))).toBe('previous-secret');
+      if (version === 2) {
+        expect(values.has('newapi.accounts.v2')).toBe(true);
+        expect(values.has(V3_KEY)).toBe(true);
+      } else {
+        expect(JSON.parse(values.get(V3_KEY)!).accounts).not.toHaveProperty(api.accountIdOf(first));
+        expect(JSON.parse(values.get(V3_KEY)!).accounts).not.toHaveProperty(secondId);
+      }
+    },
+  );
+
   test('preserves outbox and manifest entries when a memory-session retry fails', async () => {
     const session = makeSession();
     jest

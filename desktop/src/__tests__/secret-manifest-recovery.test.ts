@@ -197,6 +197,93 @@ describe('desktop known-secret manifest recovery', () => {
     expect(secure.deleteSecret).not.toHaveBeenCalled();
   });
 
+  it.each([2, 3] as const)(
+    'preserves outbox, manifest, and memory sessions after a later v%d batch write fails',
+    async (version) => {
+      const persisted = makeSession({ access_token: 'persisted-access' });
+      if (version === 2) {
+        storage.values.set(
+          'newapi.accounts.v2',
+          JSON.stringify({
+            version: 2,
+            activeAccountId: ACCOUNT_ID,
+            accounts: { [ACCOUNT_ID]: persisted },
+          }),
+        );
+        secure.secrets.set(ACCOUNT_ID, secretOf(persisted));
+      } else {
+        seedV3(persisted, ACCOUNT_ID);
+      }
+      secure.secrets.set(MANIFEST_KEY, JSON.stringify([ACCOUNT_ID]));
+      storage.values.set('newapi.pending-secret-deletions.v1', JSON.stringify(['previous-generation']));
+      secure.secrets.set('previous-generation', 'previous-secret');
+      const first = makeSession({ access_token: 'first-memory-access' });
+      const second = makeSession({
+        baseUrl: 'https://b.example',
+        access_token: 'second-memory-access',
+        refresh_token: 'second-memory-refresh',
+        session_id: 'second-memory-session',
+        user: makeUser({ id: 9, username: 'bob' }),
+      });
+      const secondId = api.accountIdOf(second);
+      secure.writeSecret
+        .mockImplementationOnce(async (key: string, value: string) => {
+          secure.secrets.set(key, value);
+        })
+        .mockRejectedValueOnce(new Error(`first ${version} secure write failed`))
+        .mockImplementationOnce(async (key: string, value: string) => {
+          secure.secrets.set(key, value);
+        })
+        .mockRejectedValueOnce(new Error(`second ${version} secure write failed`));
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      await expect(api.saveSession(first)).resolves.toEqual(first);
+      await expect(api.saveSession(second)).resolves.toEqual(second);
+      const pendingOutbox = JSON.parse(storage.values.get('newapi.pending-secret-deletions.v1')!) as string[];
+      const pendingManifest = manifestKeys();
+      expect(pendingOutbox).toEqual(expect.arrayContaining(['previous-generation']));
+      expect(pendingManifest).toEqual(expect.arrayContaining([ACCOUNT_ID]));
+
+      secure.writeSecret.mockReset().mockImplementation(async (key: string, value: string) => {
+        if (value === secretOf(first)) {
+          throw new Error('first memory retry failed');
+        }
+        secure.secrets.set(key, value);
+      });
+      secure.writeSecret.mockClear();
+      secure.deleteSecret.mockClear();
+      const deleteCount = secure.deleteSecret.mock.calls.length;
+
+      await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+        secureWriteFailed: true,
+        cleanupPending: false,
+      });
+
+      expect(secure.writeSecret).toHaveBeenCalledWith(expect.any(String), secretOf(first));
+      expect(
+        secure.writeSecret.mock.calls.filter(
+          ([, value]) => value === secretOf(first) || value === secretOf(second),
+        ),
+      ).toEqual([[expect.any(String), secretOf(first)]]);
+      const outbox = JSON.parse(storage.values.get('newapi.pending-secret-deletions.v1')!) as string[];
+      expect(outbox).toEqual(expect.arrayContaining(pendingOutbox));
+      expect(manifestKeys()).toEqual(expect.arrayContaining(pendingManifest));
+      expect(secure.deleteSecret).toHaveBeenCalledTimes(deleteCount);
+      expect(api.loadSessionById(api.accountIdOf(first))).toEqual(first);
+      expect(api.loadSessionById(secondId)).toEqual(second);
+      expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(persisted));
+      expect(secure.secrets.get('previous-generation')).toBe('previous-secret');
+      if (version === 2) {
+        expect(storage.values.has('newapi.accounts.v2')).toBe(true);
+        expect(storage.values.has(V3_KEY)).toBe(true);
+      } else {
+        const accounts = JSON.parse(storage.values.get(V3_KEY)!).accounts;
+        expect(accounts[ACCOUNT_ID].secret_key).toBe(ACCOUNT_ID);
+        expect(accounts).not.toHaveProperty(secondId);
+      }
+    },
+  );
+
   it('preserves outbox and manifest entries when a memory-session retry fails', async () => {
     const session = makeSession();
     secure.writeSecret

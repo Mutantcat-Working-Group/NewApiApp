@@ -1478,16 +1478,20 @@ export async function storeSession(
         return store.version === 3 ? await reattachSecretOrThrow(fallback) : fallback;
       }
       const latestMetadata = store.accounts[key];
-      if (
+      const generationChanged =
         store.version === 3 &&
-        secretGenerationOf(expected) !== secretGenerationOf(latestMetadata)
-      ) {
-        return reattachSecretOrThrow(latestMetadata);
-      }
+        secretGenerationOf(expected) !== secretGenerationOf(latestMetadata);
       const latest =
         store.version === 3 ? await reattachSecretOrThrow(latestMetadata) : latestMetadata;
+      // Migration can change only the secret generation. Token-bearing
+      // expectations may still prove that an overlapping refresh is current.
+      if (generationChanged && !expected.access_token) {
+        return latest;
+      }
       const expectedWithSecret =
-        store.version === 3 ? await reattachSecretOrThrow(expected) : expected;
+        generationChanged || store.version !== 3
+          ? expected
+          : await reattachSecretOrThrow(expected);
       if (!latest || !expectedWithSecret || !authStateEqual(expectedWithSecret, latest)) {
         return latest;
       }

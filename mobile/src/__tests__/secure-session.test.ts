@@ -1087,6 +1087,31 @@ describe('mobile secure session storage', () => {
     expect(keychain.get(serviceFor(ACCOUNT_ID))).toBe(secretOf(refreshed));
   });
 
+  test('applies an overlapping refresh after v2 to v3 migration changes the secret generation', async () => {
+    const legacy = makeSession();
+    seedV2(legacy);
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+    const migratedKey = readV3().accounts[ACCOUNT_ID].secret_key as string;
+    expect(migratedKey).not.toBe(ACCOUNT_ID);
+    const refreshed = makeSession({
+      access_token: 'rotated-access-token',
+      refresh_token: 'rotated-refresh-token',
+      session_id: 'rotated-session-id',
+      access_expires_at: legacy.access_expires_at + 60,
+    });
+
+    await expect(api.storeSession(refreshed, legacy)).resolves.toEqual(refreshed);
+
+    const rotatedKey = readV3().accounts[ACCOUNT_ID].secret_key as string;
+    expect(rotatedKey).not.toBe(migratedKey);
+    expect(keychain.get(serviceFor(rotatedKey))).toBe(secretOf(refreshed));
+    expect(keychain.has(serviceFor(migratedKey))).toBe(false);
+  });
+
   test('returns the latest session when a stale CAS generation was deleted after rotation', async () => {
     const previous = makeSession();
     seedV3(previous);

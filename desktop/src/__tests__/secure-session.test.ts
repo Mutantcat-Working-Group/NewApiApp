@@ -584,6 +584,28 @@ describe('desktop secure session storage', () => {
     expect(warn).toHaveBeenCalled();
   });
 
+  it('broadcasts accounts-changed when memory fallback starts and clears', async () => {
+    const session = makeSession();
+    const memoryMarkersAtEmit: Array<string | null> = [];
+    vi.mocked(emit).mockImplementation(async () => {
+      memoryMarkersAtEmit.push(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY) ?? null);
+    });
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(session)).resolves.toEqual(session);
+    expect(emit).toHaveBeenCalledWith('accounts-changed', null);
+    expect(memoryMarkersAtEmit).toContain(JSON.stringify([ACCOUNT_ID]));
+
+    memoryMarkersAtEmit.length = 0;
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+    expect(emit).toHaveBeenCalledWith('accounts-changed', null);
+    expect(memoryMarkersAtEmit).toContain('[]');
+  });
+
   it('fails closed in a stale realm without removing the memory holder account', async () => {
     const persisted = makeSession({ access_token: 'persisted-access' });
     seedV3(persisted);
@@ -1210,6 +1232,31 @@ describe('desktop secure session storage', () => {
 
     expect(secure.writeSecret).not.toHaveBeenCalled();
     expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(refreshed));
+  });
+
+  it('applies an overlapping refresh after v2 to v3 migration changes the secret generation', async () => {
+    const legacy = makeSession();
+    seedV2(legacy);
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+    const migratedKey = readV3().accounts[ACCOUNT_ID].secret_key!;
+    expect(migratedKey).not.toBe(ACCOUNT_ID);
+    const refreshed = makeSession({
+      access_token: 'rotated-access-token',
+      refresh_token: 'rotated-refresh-token',
+      session_id: 'rotated-session-id',
+      access_expires_at: legacy.access_expires_at + 60,
+    });
+
+    await expect(api.storeSession(refreshed, legacy)).resolves.toEqual(refreshed);
+
+    const rotatedKey = readV3().accounts[ACCOUNT_ID].secret_key!;
+    expect(rotatedKey).not.toBe(migratedKey);
+    expect(secure.secrets.get(rotatedKey)).toBe(secretOf(refreshed));
+    expect(secure.secrets.has(migratedKey)).toBe(false);
   });
 
   it('returns the latest session when a stale CAS generation was deleted after rotation', async () => {

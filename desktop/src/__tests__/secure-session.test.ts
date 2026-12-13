@@ -531,6 +531,48 @@ describe('desktop secure session storage', () => {
     expect(storage.values.get(V2_KEY)).not.toBe(original);
   });
 
+  it('keeps the tombstone after failed re-login fallback and hides plaintext after restart', async () => {
+    const session = makeSession({ access_token: 'old-access-token' });
+    const original = seedV2(session);
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await api.migrateLegacyAccountStore();
+    await api.removeAccount(ACCOUNT_ID);
+
+    const login = makeSession({
+      access_token: 'fresh-login-token',
+      refresh_token: 'fresh-refresh-token',
+      session_id: 'fresh-session-id',
+    });
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+
+    await expect(api.saveSession(login)).resolves.toEqual(login);
+
+    expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
+    expect(api.loadSession()).toEqual(login);
+    expect(api.loadSessionById(ACCOUNT_ID)).toEqual(login);
+    expect(api.listAccounts()).toEqual([login]);
+    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.has(V3_KEY)).toBe(false);
+
+    vi.resetModules();
+    const restarted = await import('../api');
+    restarted.__resetSecureMigrationStateForTests();
+
+    expect(restarted.loadSession()).toBeNull();
+    expect(restarted.loadSessionById(ACCOUNT_ID)).toBeNull();
+    expect(restarted.listAccounts()).toEqual([]);
+    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
+
+    await expect(restarted.saveSession(login)).resolves.toEqual(login);
+
+    expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([]);
+    expect(storage.values.has(V2_KEY)).toBe(false);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(login));
+    expect(restarted.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(login));
+  });
+
   it('treats an absent account as removed while plaintext migration is blocked', async () => {
     seedV2(makeSession());
     secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
@@ -775,7 +817,11 @@ describe('desktop secure session storage', () => {
       source: expect.any(String),
       ignoreSelf: undefined,
     });
-    expect(memoryMarkersAtEmit).toContain(JSON.stringify([ACCOUNT_ID]));
+    expect(memoryMarkersAtEmit.some((raw) => {
+      if (!raw) return false;
+      const markers = JSON.parse(raw) as Record<string, string>;
+      return typeof markers[ACCOUNT_ID] === 'string';
+    })).toBe(true);
 
     memoryMarkersAtEmit.length = 0;
     await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
@@ -786,7 +832,7 @@ describe('desktop secure session storage', () => {
       source: expect.any(String),
       ignoreSelf: undefined,
     });
-    expect(memoryMarkersAtEmit).toContain('[]');
+    expect(memoryMarkersAtEmit).toContain('{}');
   });
 
   it('fails closed in a stale realm without removing the memory holder account', async () => {
@@ -801,7 +847,9 @@ describe('desktop secure session storage', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     await expect(api.saveSession(memory)).resolves.toEqual(memory);
-    expect(JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!)).toEqual([ACCOUNT_ID]);
+    const marker = JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!) as Record<string, string>;
+    expect(marker).toEqual({ [ACCOUNT_ID]: expect.any(String) });
+    const generation = marker[ACCOUNT_ID];
     const persistedRaw = storage.values.get(V3_KEY);
 
     vi.resetModules();
@@ -809,7 +857,9 @@ describe('desktop secure session storage', () => {
 
     await staleRealm.migrateLegacyAccountStore();
 
-    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe(JSON.stringify([ACCOUNT_ID]));
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe(
+      JSON.stringify({ [ACCOUNT_ID]: generation }),
+    );
     expect(staleRealm.loadSession()).toBeNull();
     expect(staleRealm.loadSessionById(ACCOUNT_ID)).toBeNull();
     expect(staleRealm.listAccounts()).toEqual([]);
@@ -835,20 +885,26 @@ describe('desktop secure session storage', () => {
     expect(api.listAccounts()).toEqual([memory]);
 
     await expect(api.saveSession(memory)).resolves.toEqual(memory);
-    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('{}');
+    expect(readV3().accounts[ACCOUNT_ID].secret_key).toBe(generation);
     expect(staleRealm.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(memory));
   });
 
   it('preserves memory-session markers held by another realm during startup migration', async () => {
     seedV3(makeSession({ access_token: 'persisted-access' }));
-    storage.values.set(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([ACCOUNT_ID]));
+    storage.values.set(
+      MEMORY_SESSION_ACCOUNTS_KEY,
+      JSON.stringify({ [ACCOUNT_ID]: 'held-generation' }),
+    );
 
     await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
       secureWriteFailed: false,
       cleanupPending: false,
     });
 
-    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe(JSON.stringify([ACCOUNT_ID]));
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe(
+      JSON.stringify({ [ACCOUNT_ID]: 'held-generation' }),
+    );
     expect(api.loadSession()).toBeNull();
     expect(api.loadSessionById(ACCOUNT_ID)).toBeNull();
     expect(api.listAccounts()).toEqual([]);
@@ -866,14 +922,16 @@ describe('desktop secure session storage', () => {
     secure.writeSecret.mockRejectedValue(new Error('keychain unavailable'));
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await expect(api.saveSession(memory)).resolves.toEqual(memory);
-    storage.values.set(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([ACCOUNT_ID, memoryId]));
+    const generation = JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!)[memoryId];
+    const markers = { [ACCOUNT_ID]: 'other-realm-generation', [memoryId]: generation };
+    storage.values.set(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify(markers));
 
     await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
       secureWriteFailed: true,
       cleanupPending: false,
     });
 
-    expect(JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!)).toEqual([ACCOUNT_ID, memoryId]);
+    expect(JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!)).toEqual(markers);
     expect(api.loadSessionById(memoryId)).toEqual(memory);
     expect(api.loadSessionById(ACCOUNT_ID)).toBeNull();
   });
@@ -881,7 +939,10 @@ describe('desktop secure session storage', () => {
   it('allows an explicit fresh login to clear a stale memory-session marker', async () => {
     const persisted = makeSession({ access_token: 'persisted-access' });
     seedV3(persisted);
-    storage.values.set(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([ACCOUNT_ID]));
+    storage.values.set(
+      MEMORY_SESSION_ACCOUNTS_KEY,
+      JSON.stringify({ [ACCOUNT_ID]: 'stale-generation' }),
+    );
     const login = makeSession({
       access_token: 'fresh-login-token',
       refresh_token: 'fresh-refresh-token',
@@ -890,7 +951,7 @@ describe('desktop secure session storage', () => {
 
     await expect(api.saveSession(login)).resolves.toEqual(login);
 
-    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('{}');
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(login));
     expect(secure.secrets.get(readV3().accounts[ACCOUNT_ID].secret_key!)).toBe(secretOf(login));
   });
@@ -911,7 +972,9 @@ describe('desktop secure session storage', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     await expect(realmA.saveSession(staleMemory)).resolves.toEqual(staleMemory);
-    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe(JSON.stringify([ACCOUNT_ID]));
+    const marker = JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!) as Record<string, string>;
+    expect(marker).toEqual({ [ACCOUNT_ID]: expect.any(String) });
+    const generation = marker[ACCOUNT_ID];
     expect(realmA.loadSession()).toEqual(staleMemory);
 
     vi.resetModules();
@@ -923,7 +986,7 @@ describe('desktop secure session storage', () => {
     });
 
     await expect(realmB.saveSession(freshLogin)).resolves.toEqual(freshLogin);
-    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('[]');
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe('{}');
     const stored = readV3().accounts[ACCOUNT_ID];
     const freshSecretKey = stored.secret_key!;
     const persistedRaw = storage.values.get(V3_KEY);
@@ -935,8 +998,8 @@ describe('desktop secure session storage', () => {
     dispatchStorageEvent(
       windowMock,
       MEMORY_SESSION_ACCOUNTS_KEY,
-      '[]',
-      JSON.stringify([ACCOUNT_ID]),
+      '{}',
+      JSON.stringify({ [ACCOUNT_ID]: generation }),
     );
 
     expect(realmA.loadSession()).toEqual(metadataOf(freshLogin));
@@ -969,14 +1032,15 @@ describe('desktop secure session storage', () => {
 
     await expect(realm.saveSession(memory)).resolves.toEqual(memory);
     expect(windowMock.addEventListener).toHaveBeenCalledWith('storage', expect.any(Function));
+    const generation = JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!)[ACCOUNT_ID];
 
     vi.mocked(emit).mockClear();
     windowMock.dispatchEvent.mockClear();
     dispatchStorageEvent(
       windowMock,
       MEMORY_SESSION_ACCOUNTS_KEY,
-      JSON.stringify([ACCOUNT_ID, otherMemoryId]),
-      JSON.stringify([ACCOUNT_ID]),
+      JSON.stringify({ [ACCOUNT_ID]: generation, [otherMemoryId]: 'other-generation' }),
+      JSON.stringify({ [ACCOUNT_ID]: generation }),
     );
 
     expect(realm.loadSession()).toEqual(memory);
@@ -1041,6 +1105,87 @@ describe('desktop secure session storage', () => {
     expect(secure.secrets.get(readV3().accounts[ACCOUNT_ID].secret_key!)).toBe(secretOf(session));
     expect(api.loadSessionById(ACCOUNT_ID)?.access_token).toBe('');
     expect(storage.values.get(V3_KEY)).not.toContain('access-token');
+  });
+
+  it('reconciles a marker left by failed removal after its generation commits securely', async () => {
+    const session = makeSession();
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.saveSession(session)).resolves.toEqual(session);
+    const marker = JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY) ?? 'null') as Record<
+      string,
+      string
+    >;
+    const generation = marker[ACCOUNT_ID];
+    expect(generation).toEqual(expect.any(String));
+
+    const persist = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key, value) => {
+      if (key === MEMORY_SESSION_ACCOUNTS_KEY) {
+        throw new Error('marker removal failed');
+      }
+      persist(key, value);
+    });
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+
+    expect(readV3().accounts[ACCOUNT_ID].secret_key).toBe(generation);
+    expect(secure.secrets.get(generation)).toBe(secretOf(session));
+    expect(JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY) ?? 'null')).toEqual({
+      [ACCOUNT_ID]: generation,
+    });
+
+    storage.setItem.mockImplementation(persist);
+    vi.resetModules();
+    const restarted = await import('../api');
+    restarted.__resetSecureMigrationStateForTests();
+
+    await expect(restarted.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+
+    expect(JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY) ?? 'null')).toEqual({});
+    expect(restarted.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(session));
+    expect(restarted.listAccounts()).toEqual([metadataOf(session)]);
+  });
+
+  it('keeps a differing-generation marker fail-closed', async () => {
+    const persisted = makeSession({
+      access_token: 'persisted-access-token',
+      secret_key: 'persisted-generation',
+    });
+    storage.values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: { [ACCOUNT_ID]: metadataOf(persisted) },
+      }),
+    );
+    secure.secrets.set('persisted-generation', secretOf(persisted));
+    storage.values.set(
+      MEMORY_SESSION_ACCOUNTS_KEY,
+      JSON.stringify({ [ACCOUNT_ID]: 'memory-generation' }),
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+
+    expect(JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY) ?? 'null')).toEqual({
+      [ACCOUNT_ID]: 'memory-generation',
+    });
+    expect(api.loadSession()).toBeNull();
+    expect(api.loadSessionById(ACCOUNT_ID)).toBeNull();
+    expect(api.listAccounts()).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('does not leave an orphan secret when memory-session deletion intent cannot be persisted', async () => {
@@ -1398,6 +1543,47 @@ describe('desktop secure session storage', () => {
     expect(secure.deleteSecret).not.toHaveBeenCalled();
     expect(secure.secrets.get(ACCOUNT_ID)).toBe(secretOf(session));
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(session));
+  });
+
+  it('does not reuse a persisted generation for rotated memory credentials', async () => {
+    const persisted = makeSession({
+      access_token: 'persisted-access-token',
+      secret_key: 'persisted-generation',
+    });
+    storage.values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: { [ACCOUNT_ID]: metadataOf(persisted) },
+      }),
+    );
+    secure.secrets.set('persisted-generation', secretOf(persisted));
+    const updated = makeSession({
+      access_token: 'rotated-access-token',
+      secret_key: 'persisted-generation',
+    });
+    secure.writeSecret.mockRejectedValueOnce(new Error('write failed'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.storeSession(updated)).resolves.toEqual(updated);
+
+    const marker = JSON.parse(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!) as Record<string, string>;
+    expect(marker[ACCOUNT_ID]).toEqual(expect.any(String));
+    expect(marker[ACCOUNT_ID]).not.toBe('persisted-generation');
+    expect(secure.secrets.get('persisted-generation')).toBe(secretOf(persisted));
+
+    const persistedRaw = storage.values.get(V3_KEY);
+    const persist = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key, value) => {
+      if (key === V3_KEY) throw new Error('metadata write failed');
+      persist(key, value);
+    });
+
+    await expect(api.storeSession(updated)).resolves.toEqual(updated);
+
+    expect(secure.secrets.get('persisted-generation')).toBe(secretOf(persisted));
+    expect(storage.values.get(V3_KEY)).toBe(persistedRaw);
   });
 
   it('preserves but does not expose the stale generation after the memory holder is lost', async () => {

@@ -193,7 +193,10 @@ describe('App expired secure-session recovery', () => {
     expect(tree!.root.findAllByType('div')).toHaveLength(0);
 
     await ReactTestRenderer.act(async () => {
-      storage.values.set(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([ACCOUNT_ID]));
+      storage.values.set(
+        MEMORY_SESSION_ACCOUNTS_KEY,
+        JSON.stringify({ [ACCOUNT_ID]: 'memory-generation' }),
+      );
       window.dispatchEvent(new Event('storage'));
       await drainMicrotasks();
     });

@@ -54,56 +54,82 @@ export function secureStorageWarningText(status: SecureStorageMigrationStatus): 
   return null;
 }
 
-function readAccountIdSet(raw: string | null, label: string): Set<string> {
-  if (raw === null) return new Set();
+type MemorySessionAccountMarkers = Map<string, string | null>;
+
+function readMemorySessionAccountMarkers(raw: string | null): MemorySessionAccountMarkers {
+  if (raw === null) return new Map();
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (
-      !Array.isArray(parsed) ||
-      parsed.some((key) => typeof key !== 'string' || key.length === 0)
-    ) {
+    let entries: Array<[string, string | null]>;
+    if (Array.isArray(parsed)) {
+      // Older builds stored bare ids. They remain fail-closed because their
+      // generation is unknown, while new writes use the generation map below.
+      if (parsed.some((key) => typeof key !== 'string' || key.length === 0)) {
+        throw new Error('invalid shape');
+      }
+      entries = parsed.map((key) => [key, null]);
+    } else if (parsed && typeof parsed === 'object') {
+      entries = Object.entries(parsed);
+      if (
+        entries.some(
+          ([accountId, generation]) =>
+            accountId.length === 0 ||
+            (generation !== null && (typeof generation !== 'string' || generation.length === 0)),
+        )
+      ) {
+        throw new Error('invalid shape');
+      }
+    } else {
       throw new Error('invalid shape');
     }
-    return new Set([...new Set(parsed)].sort());
+    return new Map(entries.sort(([left], [right]) => left.localeCompare(right)));
   } catch {
-    throw new SessionNetworkError(`Unable to parse ${label}; preserving fail-closed state`);
+    throw new SessionNetworkError(
+      'Unable to parse memory-session accounts; preserving fail-closed state',
+    );
   }
 }
 
-/** Account ids only: this marker never contains credential material. */
-export function readMemorySessionAccountIds(): Set<string> {
+/** Account ids and secret generations only: this marker never contains credentials. */
+export function readMemorySessionAccountGenerations(): MemorySessionAccountMarkers {
   if (typeof localStorage === 'undefined') {
     throw new SessionNetworkError('Local storage is unavailable for memory-session coordination');
   }
-  return readAccountIdSet(localStorage.getItem(MEMORY_SESSION_ACCOUNTS_KEY), 'memory-session accounts');
+  return readMemorySessionAccountMarkers(localStorage.getItem(MEMORY_SESSION_ACCOUNTS_KEY));
 }
 
-function writeMemorySessionAccountIds(ids: Iterable<string>): void {
+function writeMemorySessionAccountGenerations(markers: MemorySessionAccountMarkers): void {
   if (typeof localStorage === 'undefined') {
     throw new SessionNetworkError('Local storage is unavailable for memory-session coordination');
   }
-  localStorage.setItem(MEMORY_SESSION_ACCOUNTS_KEY, JSON.stringify([...new Set(ids)].sort()));
+  localStorage.setItem(
+    MEMORY_SESSION_ACCOUNTS_KEY,
+    JSON.stringify(
+      Object.fromEntries([...markers.entries()].sort(([left], [right]) => left.localeCompare(right))),
+    ),
+  );
   notifySecureStorageStatus();
 }
 
-export function addMemorySessionAccount(accountId: string): void {
+export function addMemorySessionAccount(accountId: string, generation: string): void {
   if (!accountId) throw new SessionNetworkError('Cannot mark an empty memory-session account id');
-  const ids = readMemorySessionAccountIds();
-  if (ids.has(accountId)) return;
-  ids.add(accountId);
-  writeMemorySessionAccountIds(ids);
+  if (!generation) throw new SessionNetworkError('Cannot mark an empty memory-session generation');
+  const markers = readMemorySessionAccountGenerations();
+  if (markers.get(accountId) === generation) return;
+  markers.set(accountId, generation);
+  writeMemorySessionAccountGenerations(markers);
 }
 
 export function removeMemorySessionAccount(accountId: string): void {
-  const ids = readMemorySessionAccountIds();
-  if (!ids.delete(accountId)) return;
-  writeMemorySessionAccountIds(ids);
+  const markers = readMemorySessionAccountGenerations();
+  if (!markers.delete(accountId)) return;
+  writeMemorySessionAccountGenerations(markers);
 }
 
 export function currentSecureStorageStatus(): SecureStorageMigrationStatus {
   let memorySessionActive = true;
   try {
-    memorySessionActive = readMemorySessionAccountIds().size > 0;
+    memorySessionActive = readMemorySessionAccountGenerations().size > 0;
   } catch (error) {
     console.warn('Unable to read memory-session coordination state; failing closed', error);
   }

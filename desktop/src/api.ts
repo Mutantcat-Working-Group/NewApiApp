@@ -15,7 +15,7 @@ import {
   type AccountsChangedEvent,
   createSecretKey,
   notifySecureStorageStatus,
-  readMemorySessionAccountIds,
+  readMemorySessionAccountGenerations,
   removeMemorySessionAccount,
   secretKeyOf,
   type SecureStorageMigrationStatus,
@@ -83,6 +83,7 @@ type PendingSecureSession = {
 
 /** Newest credentials stay here only until secure persistence succeeds. */
 const memorySessions = new Map<string, StoredSession>();
+const memorySessionGenerations = new Map<string, string>();
 let memoryActiveAccountId: string | null = null;
 
 class SecureStorageWriteError extends SessionNetworkError {}
@@ -371,6 +372,7 @@ export function __resetRefreshCoordinatorForTests(): void {
 
 export function __resetSecureMigrationStateForTests(): void {
   memorySessions.clear();
+  memorySessionGenerations.clear();
   memoryActiveAccountId = null;
   clearPlaintextPersistenceBlock();
   legacyCleanupPending = false;
@@ -773,15 +775,25 @@ async function writeSecretOrThrow(key: string, value: string): Promise<void> {
   }
 }
 
+/** The fallback holder owns this generation; caller metadata may still reference persisted credentials. */
+function memorySessionGenerationOf(accountId: string): string {
+  const retained = memorySessionGenerations.get(accountId);
+  if (retained) return retained;
+  const generation = createSecretKey();
+  memorySessionGenerations.set(accountId, generation);
+  return generation;
+}
+
 function cacheMemorySession(session: StoredSession, makeActive: boolean, error: unknown): void {
   const accountId = accountIdOf(session);
   const enteredMemoryFallback = !memorySessions.has(accountId);
+  const generation = memorySessionGenerationOf(accountId);
   memorySessions.set(accountId, session);
   if (makeActive) {
     memoryActiveAccountId = accountId;
   }
   try {
-    addMemorySessionAccount(accountId);
+    addMemorySessionAccount(accountId, generation);
   } catch (markerError) {
     console.warn('Unable to share the memory-session account marker', markerError);
   }
@@ -794,6 +806,7 @@ function cacheMemorySession(session: StoredSession, makeActive: boolean, error: 
 
 function forgetMemorySession(accountId: string): void {
   const removedMemorySession = memorySessions.delete(accountId);
+  memorySessionGenerations.delete(accountId);
   try {
     removeMemorySessionAccount(accountId);
   } catch (error) {
@@ -806,6 +819,7 @@ function forgetMemorySession(accountId: string): void {
 
 function evictMemorySession(accountId: string): boolean {
   const removed = memorySessions.delete(accountId);
+  memorySessionGenerations.delete(accountId);
   if (memoryActiveAccountId === accountId) {
     memoryActiveAccountId = null;
   }
@@ -817,16 +831,17 @@ function syncMemorySessionsWithSharedMarker(): void {
   if (memorySessions.size === 0) {
     return;
   }
-  let sharedAccountIds: Set<string>;
+  let sharedGenerations: ReturnType<typeof readMemorySessionAccountGenerations>;
   try {
-    sharedAccountIds = readMemorySessionAccountIds();
+    sharedGenerations = readMemorySessionAccountGenerations();
   } catch (error) {
     console.warn('Unable to read the shared memory-session marker; keeping local memory sessions', error);
     return;
   }
   let evicted = false;
-  for (const accountId of [...memorySessions.keys()]) {
-    if (sharedAccountIds.has(accountId)) {
+  for (const [accountId, session] of memorySessions) {
+    const generation = memorySessionGenerations.get(accountId) ?? secretGenerationOf(session);
+    if (sharedGenerations.get(accountId) === generation) {
       continue;
     }
     if (evictMemorySession(accountId)) {
@@ -843,7 +858,7 @@ function syncMemorySessionsWithSharedMarker(): void {
 function accountRequiresLocalMemory(accountId: string): boolean {
   if (memorySessions.has(accountId)) return false;
   try {
-    return readMemorySessionAccountIds().has(accountId);
+    return readMemorySessionAccountGenerations().has(accountId);
   } catch (error) {
     console.warn('Unable to verify memory-session ownership; failing closed', error);
     return true;
@@ -929,7 +944,9 @@ async function secureAccountStore(
       secureStore.accounts[key] = { ...metadataOf(session), secret_key: secretKey };
     }
     if (pending) {
-      const secretKey = createSecretKey();
+      const secretKey = memorySessions.has(pending.accountId)
+        ? memorySessionGenerationOf(pending.accountId)
+        : createSecretKey();
       await persistSecretDeletionIntent([secretKey]);
       await writeSecretOrThrow(secretKey, secretPayloadOf(pending.session));
       writtenKeys.push(secretKey);
@@ -1186,6 +1203,28 @@ function findAccountKey(store: AccountStore, accountId: string): string | null {
   return matches.includes(accountId) ? accountId : (matches[0] ?? null);
 }
 
+/** A committed generation proves that its memory marker is stale. */
+function reconcileMemorySessionMarkers(store: AccountStore): void {
+  let markers: ReturnType<typeof readMemorySessionAccountGenerations>;
+  try {
+    markers = readMemorySessionAccountGenerations();
+  } catch (error) {
+    console.warn('Unable to read memory-session markers for reconciliation', error);
+    return;
+  }
+  for (const [accountId, markerGeneration] of markers) {
+    if (markerGeneration === null) continue;
+    const key = findAccountKey(store, accountId);
+    const persisted = key ? store.accounts[key] : null;
+    if (!persisted || secretGenerationOf(persisted) !== markerGeneration) continue;
+    try {
+      removeMemorySessionAccount(accountId);
+    } catch (error) {
+      console.warn('Unable to clear a stale memory-session marker; preserving fail-closed state', error);
+    }
+  }
+}
+
 function readAccountStore(options: { scheduleMigrations?: boolean } = {}): AccountStore {
   const scheduleMigrations = options.scheduleMigrations !== false;
   const tombstones = readAccountTombstones();
@@ -1194,6 +1233,7 @@ function readAccountStore(options: { scheduleMigrations?: boolean } = {}): Accou
     const secureStore = parseAccountStore(secureRaw);
     if (secureStore?.version === 3) {
       const migration = migrateAccountKeys(filterTombstonedAccounts(secureStore, tombstones));
+      reconcileMemorySessionMarkers(migration.store);
       if (migration.changed && scheduleMigrations) {
         scheduleAccountStoreMigration({
           kind: 'accounts',
@@ -1258,7 +1298,7 @@ function readRuntimeAccountStore(options: { scheduleMigrations?: boolean } = {})
     const key = findAccountKey(store, accountId) ?? accountId;
     accounts[key] = session;
   }
-  return filterTombstonedAccounts({ ...store, accounts });
+  return { ...store, accounts };
 }
 
 async function finalizeMemorySessionRecovery(legacySecretKeys: Iterable<string>): Promise<void> {
@@ -1286,7 +1326,7 @@ async function persistMemorySessions(): Promise<void> {
       const existingKey = findAccountKey(secureStore, accountId);
       const previous = existingKey ? secureStore.accounts[existingKey] : null;
       const previousKey = previous ? secretKeyOf(previous, accountIdOf(previous)) : null;
-      const secretKey = createSecretKey();
+      const secretKey = memorySessionGenerationOf(accountId);
       await persistSecretDeletionIntent([
         secretKey,
         ...(previousKey && previousKey !== secretKey ? [previousKey] : []),
@@ -1465,6 +1505,7 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
           return { secureWriteFailed: true, cleanupPending: false };
         }
         const migration = migrateAccountKeys(filterTombstonedAccounts(secureStore));
+        reconcileMemorySessionMarkers(migration.store);
         if (migration.changed) {
           await persistSecretDeletionIntent(migration.discardedSecretKeys);
           writeAccountStore(migration.store);
@@ -1534,8 +1575,11 @@ async function commitSession(
   options: RecoveryOptions = {},
 ): Promise<void> {
   // A credential change always gets a new generation, even if the caller's
-  // session object still carries the previous metadata key.
-  const secretKey = createSecretKey();
+  // session object still carries the previous metadata key. A memory fallback
+  // is the exception: its marker already owns the generation being committed.
+  const secretKey = memorySessions.has(accountId)
+    ? memorySessionGenerationOf(accountId)
+    : createSecretKey();
   const versioned = { ...session, secret_key: secretKey };
   if (memoryActiveAccountId === accountId) {
     store.activeAccountId = accountId;
@@ -1660,9 +1704,6 @@ export function listAccounts(): StoredSession[] {
 
 export function loadSession(): StoredSession | null {
   syncMemorySessionsWithSharedMarker();
-  if (memoryActiveAccountId && readAccountTombstones().has(memoryActiveAccountId)) {
-    memoryActiveAccountId = null;
-  }
   if (memoryActiveAccountId) {
     const activeMemory = memorySessions.get(memoryActiveAccountId);
     if (activeMemory) {
@@ -1858,9 +1899,6 @@ export async function storeSession(
 
 export async function saveSession(session: StoredSession | null): Promise<StoredSession | null> {
   return withAccountStoreLock(async () => {
-    if (session?.access_token) {
-      clearAccountTombstone(accountIdOf(session));
-    }
     const store = readRuntimeAccountStore({ scheduleMigrations: false });
     if (session) {
       const id = accountIdOf(session);
@@ -1937,6 +1975,9 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
           } else {
             await commitSession(store, id, nextSession, existing, retiredSecretKeys);
           }
+        }
+        if (nextSession.access_token) {
+          clearAccountTombstone(id);
         }
         forgetMemorySession(id);
         memoryActiveAccountId = null;

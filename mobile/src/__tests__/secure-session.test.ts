@@ -426,6 +426,52 @@ describe('mobile secure session storage', () => {
     });
   });
 
+  test('keeps the tombstone after failed re-login fallback and hides plaintext after restart', async () => {
+    const session = makeSession({ access_token: 'old-access-token' });
+    const original = seedV2(session);
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await api.migrateLegacyAccountStore();
+    await api.removeAccount(ACCOUNT_ID);
+
+    const login = makeSession({
+      access_token: 'fresh-login-token',
+      refresh_token: 'fresh-refresh-token',
+      session_id: 'fresh-session-id',
+    });
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+
+    await expect(api.saveSession(login)).resolves.toEqual(login);
+
+    expect(JSON.parse(values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
+    await expect(api.loadSession()).resolves.toEqual(login);
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual(login);
+    await expect(api.listAccounts()).resolves.toEqual([login]);
+    expect(values.get(V2_KEY)).toBe(original);
+    expect(values.has(V3_KEY)).toBe(false);
+
+    api.__resetSecureMigrationStateForTests();
+
+    await expect(api.loadSession()).resolves.toBeNull();
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toBeNull();
+    await expect(api.listAccounts()).resolves.toEqual([]);
+    expect(values.get(V2_KEY)).toBe(original);
+    expect(JSON.parse(values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
+
+    await expect(api.saveSession(login)).resolves.toEqual(login);
+
+    expect(JSON.parse(values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([]);
+    expect(values.has(V2_KEY)).toBe(false);
+    expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(login));
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toMatchObject({
+      baseUrl: login.baseUrl,
+      access_token: login.access_token,
+      refresh_token: login.refresh_token,
+      session_id: login.session_id,
+      user: login.user,
+    });
+  });
+
   test('treats an absent account as removed while plaintext migration is blocked', async () => {
     seedV2(makeSession());
     jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));

@@ -1177,7 +1177,7 @@ async function readRuntimeAccountStoreUnlocked(
     const key = findAccountKey(store, accountId) ?? accountId;
     accounts[key] = session;
   }
-  return filterTombstonedAccounts({ ...store, accounts }, await readAccountTombstones());
+  return { ...store, accounts };
 }
 
 function readRuntimeAccountStore(
@@ -1561,9 +1561,6 @@ export async function listAccounts(): Promise<StoredSession[]> {
 }
 
 export async function loadSession(): Promise<StoredSession | null> {
-  if (memoryActiveAccountId && (await readAccountTombstones()).has(memoryActiveAccountId)) {
-    memoryActiveAccountId = null;
-  }
   if (memoryActiveAccountId) {
     const activeMemory = memorySessions.get(memoryActiveAccountId);
     if (activeMemory) {
@@ -1743,9 +1740,6 @@ export async function storeSession(
 
 export async function saveSession(session: StoredSession | null): Promise<StoredSession | null> {
   return serializeAccountWrite(async () => {
-    if (session?.access_token) {
-      await clearAccountTombstone(accountIdOf(session));
-    }
     const store = await readRuntimeAccountStoreUnlocked({ scheduleMigrations: false });
     if (session) {
       const id = accountIdOf(session);
@@ -1816,6 +1810,9 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
           } else {
             await commitSession(store, id, nextSession, existing, retiredSecretKeys);
           }
+        }
+        if (nextSession.access_token) {
+          await clearAccountTombstone(id);
         }
         forgetMemorySession(id);
         memoryActiveAccountId = null;

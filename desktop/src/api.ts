@@ -173,8 +173,10 @@ function assertPlaintextAccountStoreMutationAllowed(store: AccountStore): void {
   }
 }
 
-/** Canonical account ids only: tombstones never contain credential material. */
-function readAccountTombstones(): Set<string> {
+type AccountTombstones = Map<string, string | null>;
+
+/** Account ids and secret generations only: tombstones never contain credential material. */
+function readAccountTombstones(): AccountTombstones {
   if (typeof localStorage === 'undefined') {
     throw new SessionNetworkError('Local storage is unavailable for account tombstones');
   }
@@ -185,29 +187,47 @@ function readAccountTombstones(): Set<string> {
     const detail = error instanceof Error ? `: ${error.message}` : '';
     throw new SessionNetworkError(`Unable to read account tombstones${detail}`);
   }
-  if (raw === null) return new Set();
+  if (raw === null) return new Map();
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (
-      !Array.isArray(parsed) ||
-      parsed.some((accountId) => typeof accountId !== 'string' || accountId.length === 0)
-    ) {
+    let entries: Array<[string, string | null]>;
+    if (Array.isArray(parsed)) {
+      // Older builds stored bare ids. Their generation is unknown, so they
+      // remain v2 tombstones and cannot hide a newer v3 generation.
+      if (parsed.some((accountId) => typeof accountId !== 'string' || accountId.length === 0)) {
+        throw new Error('invalid shape');
+      }
+      entries = parsed.map((accountId) => [accountId, null]);
+    } else if (parsed && typeof parsed === 'object') {
+      entries = Object.entries(parsed);
+      if (
+        entries.some(
+          ([accountId, generation]) =>
+            accountId.length === 0 ||
+            (generation !== null && (typeof generation !== 'string' || generation.length === 0)),
+        )
+      ) {
+        throw new Error('invalid shape');
+      }
+    } else {
       throw new Error('invalid shape');
     }
-    return new Set([...new Set(parsed)].sort());
+    return new Map(entries.sort(([left], [right]) => left.localeCompare(right)));
   } catch {
     throw new SessionNetworkError('Unable to parse account tombstones; preserving fail-closed state');
   }
 }
 
-function writeAccountTombstones(accountIds: Iterable<string>): void {
+function writeAccountTombstones(tombstones: ReadonlyMap<string, string | null>): void {
   if (typeof localStorage === 'undefined') {
     throw new SessionNetworkError('Local storage is unavailable for account tombstones');
   }
   try {
     localStorage.setItem(
       ACCOUNT_TOMBSTONES_KEY,
-      JSON.stringify([...new Set(accountIds)].sort()),
+      JSON.stringify(
+        Object.fromEntries([...tombstones.entries()].sort(([left], [right]) => left.localeCompare(right))),
+      ),
     );
   } catch (error) {
     const detail = error instanceof Error ? `: ${error.message}` : '';
@@ -221,13 +241,27 @@ function clearAccountTombstone(accountId: string): void {
   writeAccountTombstones(tombstones);
 }
 
+function isTombstonedSession(
+  version: 2 | 3,
+  session: StoredSession,
+  tombstones: ReadonlyMap<string, string | null>,
+): boolean {
+  const accountId = accountIdOf(session);
+  if (!tombstones.has(accountId)) return false;
+  if (version === 2) return true;
+  const generation = tombstones.get(accountId);
+  return generation !== null && generation === secretGenerationOf(session);
+}
+
 function filterTombstonedAccounts(
   store: AccountStore,
-  tombstones: ReadonlySet<string> = readAccountTombstones(),
+  tombstones: AccountTombstones = readAccountTombstones(),
 ): AccountStore {
   if (tombstones.size === 0) return store;
   const accounts = Object.fromEntries(
-    Object.entries(store.accounts).filter(([, session]) => !tombstones.has(accountIdOf(session))),
+    Object.entries(store.accounts).filter(
+      ([, session]) => !isTombstonedSession(store.version, session, tombstones),
+    ),
   );
   const activeAccountId = store.activeAccountId && accounts[store.activeAccountId]
     ? store.activeAccountId
@@ -1142,9 +1176,8 @@ function readReferencedSecretKeys(): Set<string> {
     );
   }
   for (const session of Object.values(store.accounts)) {
-    const accountId = accountIdOf(session);
-    if (!tombstones.has(accountId)) {
-      referenced.add(secretKeyOf(session, accountId));
+    if (!isTombstonedSession(store.version, session, tombstones)) {
+      referenced.add(secretKeyOf(session, accountIdOf(session)));
     }
   }
   return referenced;
@@ -1739,8 +1772,14 @@ async function deleteSecretAndStore(
   await persistSecretDeletionIntent(
     inspections.filter((inspection) => inspection.raw !== null).map((inspection) => inspection.key),
   );
-  writeAccountStore(store, notify);
   const removedAccountId = accountIdOf(entries[0].session);
+  const tombstones = readAccountTombstones();
+  tombstones.set(
+    removedAccountId,
+    store.version === 3 ? secretGenerationOf(entries[0].session) : null,
+  );
+  writeAccountTombstones(tombstones);
+  writeAccountStore(store, notify);
   forgetMemorySession(removedAccountId);
   if (memoryActiveAccountId === removedAccountId) {
     memoryActiveAccountId = null;
@@ -2182,9 +2221,16 @@ export async function removeAccount(
 ): Promise<boolean> {
   return withAccountStoreLock(async () => {
     assertAccountAvailableInThisRealm(accountId);
+    const tombstones = readAccountTombstones();
+    const store = readRuntimeAccountStore({ scheduleMigrations: false });
+    const key = findAccountKey(store, accountId);
     // A tombstone is the durable deletion intent. Cleanup failures hide the
-    // account from normal reads, but explicit removal must retry them.
-    if (readAccountTombstones().has(accountId)) {
+    // account from normal reads, but explicit removal must retry them. A stale
+    // generation tombstone must not intercept removal of a newer committed login.
+    if (
+      tombstones.has(accountId) &&
+      (!key || isTombstonedSession(store.version, store.accounts[key], tombstones))
+    ) {
       forgetMemorySession(accountId);
       if (memoryActiveAccountId === accountId) {
         memoryActiveAccountId = null;
@@ -2198,8 +2244,6 @@ export async function removeAccount(
       }
       return true;
     }
-    const store = readRuntimeAccountStore({ scheduleMigrations: false });
-    const key = findAccountKey(store, accountId);
     if (!key) {
       forgetMemorySession(accountId);
       if (memoryActiveAccountId === accountId) {
@@ -2226,11 +2270,11 @@ export async function removeAccount(
       }
       // The tombstone is the durable deletion intent. Explicit removal may then
       // scrub only the matching plaintext records without rewriting other accounts.
-      const tombstones = readAccountTombstones();
+      const blockedTombstones = readAccountTombstones();
       for (const matchingKey of matchingKeys) {
-        tombstones.add(accountIdOf(store.accounts[matchingKey]));
+        blockedTombstones.set(accountIdOf(store.accounts[matchingKey]), null);
       }
-      writeAccountTombstones(tombstones);
+      writeAccountTombstones(blockedTombstones);
       forgetMemorySession(accountId);
       if (memoryActiveAccountId === accountId) {
         memoryActiveAccountId = null;

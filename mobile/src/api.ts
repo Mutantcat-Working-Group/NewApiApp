@@ -2011,6 +2011,16 @@ export async function setActiveAccount(accountId: string): Promise<StoredSession
 
 export async function removeAccount(accountId: string, expected?: StoredSession): Promise<boolean> {
   return serializeAccountWrite(async () => {
+    // A tombstone is the durable deletion intent. Cleanup failures hide the
+    // account from normal reads, but explicit removal must retry them.
+    if ((await readAccountTombstones()).has(accountId)) {
+      forgetMemorySession(accountId);
+      if (memoryActiveAccountId === accountId) {
+        memoryActiveAccountId = null;
+      }
+      await scrubBlockedPlaintextAccount(accountId);
+      return true;
+    }
     const store = await readRuntimeAccountStoreUnlocked({ scheduleMigrations: false });
     const key = findAccountKey(store, accountId);
     if (!key) {

@@ -311,7 +311,7 @@ describe('mobile secure session storage', () => {
     expect(storage.setItem.mock.calls.every(([key]) => key === OUTBOX_KEY)).toBe(true);
   });
 
-  test('scrubs every matching v2 entry after a failed secure migration and preserves unrelated raw records', async () => {
+  test('scrubs every matching v2 entry after a failed secure migration and preserves unrelated values', async () => {
     const active = makeSession();
     const other = makeSession({
       baseUrl: 'https://b.example',
@@ -355,9 +355,8 @@ describe('mobile secure session storage', () => {
     expect(storage.setItem.mock.calls[0][0]).toBe(TOMBSTONES_KEY);
     expect(JSON.parse(values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
     const scrubbed = values.get(V2_KEY) ?? '';
-    expect(scrubbed).toContain(otherLiteral);
     expect(scrubbed).not.toContain(active.access_token);
-    expect(JSON.parse(scrubbed)).toMatchObject({
+    expect(JSON.parse(scrubbed)).toEqual({
       version: 2,
       activeAccountId: null,
       accounts: { [otherId]: other },
@@ -402,7 +401,7 @@ describe('mobile secure session storage', () => {
     expect(JSON.parse(values.get(V2_KEY) ?? 'null').accounts).toEqual({ [otherId]: other });
   });
 
-  test('keeps the tombstone and publishes cleanup status when blocked v2 secret erasure fails', async () => {
+  test('retries tombstoned account cleanup and only succeeds after secure erasure', async () => {
     const session = makeSession();
     seedV2(session);
     jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
@@ -420,6 +419,7 @@ describe('mobile secure session storage', () => {
     const unsubscribe = api.subscribeSecureStorageStatus((status) => statuses.push(status));
 
     await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(/cleanup|secret/i);
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(/cleanup|secret/i);
     unsubscribe();
 
     expect(JSON.parse(values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
@@ -429,9 +429,23 @@ describe('mobile secure session storage', () => {
     expect(api.getSecureStorageStatus().cleanupPending).toBe(true);
     expect(statuses[statuses.length - 1]?.cleanupPending).toBe(true);
     expect(api.secureStorageWarningText(api.getSecureStorageStatus())).not.toBeNull();
+
+    jest.mocked(Keychain.resetGenericPassword).mockImplementation(async (options) => {
+      keychain.delete(options?.service ?? '');
+      return true;
+    });
+    await expect(api.removeAccount(ACCOUNT_ID)).resolves.toBe(true);
+
+    expect(JSON.parse(values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
+    expect(keychain.has(serviceFor(ACCOUNT_ID))).toBe(false);
+    expect(values.has(OUTBOX_KEY)).toBe(false);
+    expect(api.getSecureStorageStatus().cleanupPending).toBe(false);
+    await expect(api.listAccounts()).resolves.toEqual([]);
+    await expect(api.loadSession()).resolves.toBeNull();
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toBeNull();
   });
 
-  test('keeps the tombstone and warns when blocked v2 plaintext scrubbing cannot persist', async () => {
+  test('retries tombstoned plaintext scrubbing until the rewrite persists', async () => {
     const session = makeSession();
     const original = seedV2(session);
     jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
@@ -444,12 +458,24 @@ describe('mobile secure session storage', () => {
     });
 
     await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(/cleanup.*plaintext/i);
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(/cleanup.*plaintext/i);
 
     expect(JSON.parse(values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
     expect(values.get(V2_KEY)).toBe(original);
     expect(Keychain.resetGenericPassword).toHaveBeenCalledWith({ service: serviceFor(ACCOUNT_ID) });
     expect(api.getSecureStorageStatus().cleanupPending).toBe(true);
     expect(api.secureStorageWarningText(api.getSecureStorageStatus())).not.toBeNull();
+
+    storage.setItem.mockImplementation(setItem);
+    await expect(api.removeAccount(ACCOUNT_ID)).resolves.toBe(true);
+
+    expect(JSON.parse(values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
+    expect(JSON.parse(values.get(V2_KEY) ?? 'null').accounts).toEqual({});
+    expect(values.get(V2_KEY)).not.toBe(original);
+    expect(values.has(OUTBOX_KEY)).toBe(false);
+    expect(api.getSecureStorageStatus().cleanupPending).toBe(false);
+    await expect(api.listAccounts()).resolves.toEqual([]);
+    await expect(api.loadSession()).resolves.toBeNull();
   });
 
   test('allows logout to scrub a v2 account after a failed secure migration', async () => {

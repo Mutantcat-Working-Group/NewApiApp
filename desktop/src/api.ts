@@ -173,7 +173,22 @@ function assertPlaintextAccountStoreMutationAllowed(store: AccountStore): void {
   }
 }
 
-type AccountTombstones = Map<string, string | null>;
+type AccountTombstoneGeneration = string | null;
+type AccountTombstones = Map<string, AccountTombstoneGeneration[]>;
+
+function normalizeAccountTombstoneGenerations(
+  generations: Iterable<AccountTombstoneGeneration>,
+): AccountTombstoneGeneration[] {
+  return [...new Set(generations)].sort((left, right) => {
+    if (left === null) return right === null ? 0 : -1;
+    if (right === null) return 1;
+    return left.localeCompare(right);
+  });
+}
+
+function isAccountTombstoneGeneration(value: unknown): value is AccountTombstoneGeneration {
+  return value === null || (typeof value === 'string' && value.length > 0);
+}
 
 /** Account ids and secret generations only: tombstones never contain credential material. */
 function readAccountTombstones(): AccountTombstones {
@@ -190,25 +205,26 @@ function readAccountTombstones(): AccountTombstones {
   if (raw === null) return new Map();
   try {
     const parsed = JSON.parse(raw) as unknown;
-    let entries: Array<[string, string | null]>;
+    let entries: Array<[string, AccountTombstoneGeneration[]]>;
     if (Array.isArray(parsed)) {
       // Older builds stored bare ids. Their generation is unknown, so they
       // remain v2 tombstones and cannot hide a newer v3 generation.
       if (parsed.some((accountId) => typeof accountId !== 'string' || accountId.length === 0)) {
         throw new Error('invalid shape');
       }
-      entries = parsed.map((accountId) => [accountId, null]);
+      entries = parsed.map((accountId) => [accountId, [null]]);
     } else if (parsed && typeof parsed === 'object') {
-      entries = Object.entries(parsed);
-      if (
-        entries.some(
-          ([accountId, generation]) =>
-            accountId.length === 0 ||
-            (generation !== null && (typeof generation !== 'string' || generation.length === 0)),
-        )
-      ) {
-        throw new Error('invalid shape');
-      }
+      entries = Object.entries(parsed).map(([accountId, value]) => {
+        if (accountId.length === 0) throw new Error('invalid shape');
+        const generations = Array.isArray(value) ? value : [value];
+        if (
+          generations.length === 0 ||
+          generations.some((generation) => !isAccountTombstoneGeneration(generation))
+        ) {
+          throw new Error('invalid shape');
+        }
+        return [accountId, normalizeAccountTombstoneGenerations(generations)] as const;
+      });
     } else {
       throw new Error('invalid shape');
     }
@@ -218,16 +234,19 @@ function readAccountTombstones(): AccountTombstones {
   }
 }
 
-function writeAccountTombstones(tombstones: ReadonlyMap<string, string | null>): void {
+function writeAccountTombstones(tombstones: ReadonlyMap<string, AccountTombstoneGeneration[]>): void {
   if (typeof localStorage === 'undefined') {
     throw new SessionNetworkError('Local storage is unavailable for account tombstones');
   }
   try {
+    const entries = [...tombstones.entries()].map(([accountId, generations]) => {
+      const normalized = normalizeAccountTombstoneGenerations(generations);
+      if (normalized.length === 0) throw new Error('invalid shape');
+      return [accountId, normalized] as const;
+    });
     localStorage.setItem(
       ACCOUNT_TOMBSTONES_KEY,
-      JSON.stringify(
-        Object.fromEntries([...tombstones.entries()].sort(([left], [right]) => left.localeCompare(right))),
-      ),
+      JSON.stringify(Object.fromEntries(entries.sort(([left], [right]) => left.localeCompare(right)))),
     );
   } catch (error) {
     const detail = error instanceof Error ? `: ${error.message}` : '';
@@ -244,13 +263,12 @@ function clearAccountTombstone(accountId: string): void {
 function isTombstonedSession(
   version: 2 | 3,
   session: StoredSession,
-  tombstones: ReadonlyMap<string, string | null>,
+  tombstones: ReadonlyMap<string, AccountTombstoneGeneration[]>,
 ): boolean {
   const accountId = accountIdOf(session);
   if (!tombstones.has(accountId)) return false;
   if (version === 2) return true;
-  const generation = tombstones.get(accountId);
-  return generation !== null && generation === secretGenerationOf(session);
+  return (tombstones.get(accountId) ?? []).includes(secretGenerationOf(session));
 }
 
 function filterTombstonedAccounts(
@@ -1161,6 +1179,27 @@ function parseAccountStore(raw: string | null): AccountStore | null {
   }
 }
 
+function readPersistedV3Sessions(accountId: string): StoredSession[] {
+  const raw = localStorage.getItem(ACCOUNTS_V3_KEY);
+  if (raw === null) return [];
+  const store = parseAccountStore(raw);
+  if (!store || store.version !== 3) return [];
+  return Object.values(store.accounts).filter((session) => accountIdOf(session) === accountId);
+}
+
+function accountTombstoneSecretKeys(
+  accountId: string,
+  generations: Iterable<AccountTombstoneGeneration>,
+): string[] {
+  return [...new Set([...generations].map((generation) => generation ?? accountId))];
+}
+
+function removalSessionWithMemoryGeneration(accountId: string, session: StoredSession): StoredSession {
+  if (memorySessions.get(accountId) !== session) return session;
+  const generation = memorySessionGenerations.get(accountId);
+  return generation ? { ...session, secret_key: generation } : session;
+}
+
 function readReferencedSecretKeys(): Set<string> {
   const referenced = new Set<string>();
   const tombstones = readAccountTombstones();
@@ -1269,7 +1308,12 @@ async function scrubBlockedPlaintextAccount(accountId: string): Promise<void> {
 
   let queued = false;
   try {
-    queued = await secretDeletionOutbox.queue([accountId]);
+    const tombstones = readAccountTombstones();
+    const generations = new Set<AccountTombstoneGeneration>(tombstones.get(accountId) ?? []);
+    for (const session of readPersistedV3Sessions(accountId)) {
+      generations.add(secretGenerationOf(session));
+    }
+    queued = await secretDeletionOutbox.queue(accountTombstoneSecretKeys(accountId, generations));
   } catch (error) {
     failures.push(`secret deletion intent failed: ${cleanupErrorDetail(error)}`);
   }
@@ -1758,26 +1802,48 @@ async function deleteSecretAndStore(
   notify = true,
 ): Promise<void> {
   const entries = Array.isArray(removals) ? removals : [removals];
+  const removedAccountId = accountIdOf(entries[0].session);
+  // Runtime reads filter tombstones and apply memory overlays; raw metadata is
+  // still needed to retire every persisted generation before the commit.
+  const persistedEntries = store.version === 3
+    ? readPersistedV3Sessions(removedAccountId).map((session) => ({ session }))
+    : [];
+  const allEntries: SessionSecretRemoval[] = [...entries, ...persistedEntries].map((entry) => ({
+    ...entry,
+    session: removalSessionWithMemoryGeneration(removedAccountId, entry.session),
+  }));
+  const entriesByKey = new Map<string, SessionSecretRemoval>();
+  for (const entry of allEntries) {
+    const key = secretKeyOf(entry.session, removedAccountId);
+    const existing = entriesByKey.get(key);
+    if (!existing || (!existing.inspection && entry.inspection)) {
+      entriesByKey.set(key, entry);
+    }
+  }
   const inspectionsByKey = new Map<string, SecretInspection>();
   // Inspect every generation before the metadata commit. A missing secret is
   // already clean; any rejected read preserves the complete account state.
-  for (const entry of entries) {
-    const inspection = entry.inspection ?? (await inspectSecret(entry.session));
+  for (const entry of entriesByKey.values()) {
+    const inspection = entry.inspection
+      ? { ...entry.inspection, key: secretKeyOf(entry.session, removedAccountId) }
+      : await inspectSecret(entry.session);
     const existing = inspectionsByKey.get(inspection.key);
     if (!existing || (existing.raw === null && inspection.raw !== null)) {
       inspectionsByKey.set(inspection.key, inspection);
     }
   }
   const inspections = [...inspectionsByKey.values()];
-  await persistSecretDeletionIntent(
-    inspections.filter((inspection) => inspection.raw !== null).map((inspection) => inspection.key),
-  );
-  const removedAccountId = accountIdOf(entries[0].session);
   const tombstones = readAccountTombstones();
-  tombstones.set(
-    removedAccountId,
-    store.version === 3 ? secretGenerationOf(entries[0].session) : null,
-  );
+  const generations = new Set<AccountTombstoneGeneration>(tombstones.get(removedAccountId) ?? []);
+  if (store.version === 2) {
+    generations.add(null);
+  } else {
+    for (const inspection of inspections) {
+      generations.add(inspection.key);
+    }
+  }
+  await persistSecretDeletionIntent(accountTombstoneSecretKeys(removedAccountId, generations));
+  tombstones.set(removedAccountId, normalizeAccountTombstoneGenerations(generations));
   writeAccountTombstones(tombstones);
   writeAccountStore(store, notify);
   forgetMemorySession(removedAccountId);
@@ -2272,7 +2338,7 @@ export async function removeAccount(
       // scrub only the matching plaintext records without rewriting other accounts.
       const blockedTombstones = readAccountTombstones();
       for (const matchingKey of matchingKeys) {
-        blockedTombstones.set(accountIdOf(store.accounts[matchingKey]), null);
+        blockedTombstones.set(accountIdOf(store.accounts[matchingKey]), [null]);
       }
       writeAccountTombstones(blockedTombstones);
       forgetMemorySession(accountId);

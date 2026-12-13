@@ -18,6 +18,8 @@ export const SECURE_STORAGE_STATUS_EVENT = 'newapi-secure-storage-status';
 
 export type SecureStorageStatusListener = (status: SecureStorageMigrationStatus) => void;
 
+let cleanupPending = false;
+
 export type AccountsChangedEvent = {
   source: string;
   ignoreSelf?: boolean;
@@ -126,6 +128,23 @@ export function removeMemorySessionAccount(accountId: string): void {
   writeMemorySessionAccountGenerations(markers);
 }
 
+function hasPendingSecretDeletions(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    const raw = localStorage.getItem(PENDING_SECRET_DELETIONS_KEY);
+    if (raw === null) return false;
+    const parsed = JSON.parse(raw) as unknown;
+    return !Array.isArray(parsed) || parsed.length > 0;
+  } catch {
+    return true;
+  }
+}
+
+export function setSecureStorageCleanupPending(pending: boolean): void {
+  cleanupPending = pending;
+  notifySecureStorageStatus();
+}
+
 export function currentSecureStorageStatus(): SecureStorageMigrationStatus {
   let memorySessionActive = true;
   try {
@@ -142,7 +161,11 @@ export function currentSecureStorageStatus(): SecureStorageMigrationStatus {
     console.warn('Unable to read secure-storage failure state; failing closed', error);
     secureWriteFailed = true;
   }
-  return { secureWriteFailed, cleanupPending: false, memorySessionActive };
+  return {
+    secureWriteFailed,
+    cleanupPending: cleanupPending || hasPendingSecretDeletions(),
+    memorySessionActive,
+  };
 }
 
 export function notifySecureStorageStatus(): void {
@@ -157,7 +180,12 @@ export function notifySecureStorageStatus(): void {
 /** Storage events reach other windows; the custom event updates this window. */
 export function subscribeSecureStorageStatus(listener: SecureStorageStatusListener): () => void {
   const onStorage = (event: StorageEvent) => {
-    if (event.key && event.key !== MEMORY_SESSION_ACCOUNTS_KEY && event.key !== PLAINTEXT_PERSISTENCE_BLOCKED_KEY) {
+    if (
+      event.key &&
+      event.key !== MEMORY_SESSION_ACCOUNTS_KEY &&
+      event.key !== PLAINTEXT_PERSISTENCE_BLOCKED_KEY &&
+      event.key !== PENDING_SECRET_DELETIONS_KEY
+    ) {
       return;
     }
     listener(currentSecureStorageStatus());

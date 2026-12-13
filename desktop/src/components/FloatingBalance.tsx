@@ -61,6 +61,7 @@ export default function FloatingBalance({
     return {
       ...secureStorageStatus,
       secureWriteFailed: secureStorageStatus.secureWriteFailed || shared.secureWriteFailed,
+      cleanupPending: secureStorageStatus.cleanupPending || shared.cleanupPending,
       memorySessionActive: shared.memorySessionActive,
     };
   });
@@ -70,6 +71,7 @@ export default function FloatingBalance({
         setMigrationStatus((previous) => ({
           ...previous,
           secureWriteFailed: next.secureWriteFailed,
+          cleanupPending: next.cleanupPending,
           memorySessionActive: next.memorySessionActive,
         }));
       }),

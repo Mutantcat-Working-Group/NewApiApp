@@ -110,6 +110,7 @@ function mergeSecureStorageStatus(
     ...previous,
     ...migrated,
     secureWriteFailed: migrated.secureWriteFailed || shared.secureWriteFailed,
+    cleanupPending: migrated.cleanupPending || shared.cleanupPending,
     memorySessionActive: shared.memorySessionActive,
   };
 }
@@ -165,6 +166,7 @@ function MainApp({ secureStorageStatus }: { secureStorageStatus: SecureStorageMi
         setMigrationStatus((previous) => ({
           ...previous,
           secureWriteFailed: next.secureWriteFailed,
+          cleanupPending: next.cleanupPending,
           memorySessionActive: next.memorySessionActive,
         }));
       }),

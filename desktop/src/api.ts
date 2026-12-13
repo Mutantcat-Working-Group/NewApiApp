@@ -9,6 +9,7 @@ import {
 } from './secret-manifest';
 import {
   MEMORY_SESSION_ACCOUNTS_KEY,
+  PENDING_SECRET_DELETIONS_KEY,
   PLAINTEXT_PERSISTENCE_BLOCKED_KEY,
   SecretDeletionOutbox,
   addMemorySessionAccount,
@@ -18,8 +19,10 @@ import {
   readMemorySessionAccountGenerations,
   removeMemorySessionAccount,
   secretKeyOf,
+  setSecureStorageCleanupPending,
   type SecureStorageMigrationStatus,
 } from './secure-session-storage';
+import { scrubPlaintextAccountRecord } from './plaintext-account-scrubber';
 import { SessionExpiredError, SessionNetworkError } from './session-errors';
 import {
   acquireSlot,
@@ -376,6 +379,7 @@ export function __resetSecureMigrationStateForTests(): void {
   memoryActiveAccountId = null;
   clearPlaintextPersistenceBlock();
   legacyCleanupPending = false;
+  setSecureStorageCleanupPending(false);
 }
 
 export function isSameAccount(a: StoredSession, b: StoredSession): boolean {
@@ -876,9 +880,10 @@ function assertAccountAvailableInThisRealm(accountId: string): void {
 async function ensureSecureAccountStore(
   store: AccountStore,
   pending?: PendingSecureSession,
+  options: RecoveryOptions = {},
 ): Promise<AccountStore> {
   try {
-    return await secureAccountStore(store, pending);
+    return await secureAccountStore(store, pending, options);
   } catch (error) {
     blockPlaintextPersistenceAfterSecureFailure();
     if (error instanceof SecureStorageWriteError) {
@@ -900,12 +905,15 @@ function cleanupLegacyAccountKeys(): boolean {
     }
   }
   legacyCleanupPending = !cleaned;
+  setSecureStorageCleanupPending(!cleaned);
   return cleaned;
 }
 
 type RecoveryOptions = {
   /** Write credentials and metadata without finalizing recovery or memory cleanup. */
   deferRecovery?: boolean;
+  /** A committed fresh login may retire its tombstone before queued deletions flush. */
+  clearTombstoneAccountId?: string;
 };
 
 /** Moves a legacy store only after every credential has been stored securely. */
@@ -972,6 +980,9 @@ async function secureAccountStore(
     throw error;
   }
 
+  if (options.clearTombstoneAccountId) {
+    clearAccountTombstone(options.clearTombstoneAccountId);
+  }
   if (options.deferRecovery) {
     return secureStore;
   }
@@ -1118,6 +1129,7 @@ function parseAccountStore(raw: string | null): AccountStore | null {
 
 function readReferencedSecretKeys(): Set<string> {
   const referenced = new Set<string>();
+  const tombstones = readAccountTombstones();
   const secureRaw = localStorage.getItem(ACCOUNTS_V3_KEY);
   const raw = secureRaw !== null ? secureRaw : localStorage.getItem(ACCOUNTS_V2_KEY);
   if (raw === null) {
@@ -1130,7 +1142,10 @@ function readReferencedSecretKeys(): Set<string> {
     );
   }
   for (const session of Object.values(store.accounts)) {
-    referenced.add(secretKeyOf(session, accountIdOf(session)));
+    const accountId = accountIdOf(session);
+    if (!tombstones.has(accountId)) {
+      referenced.add(secretKeyOf(session, accountId));
+    }
   }
   return referenced;
 }
@@ -1172,7 +1187,83 @@ async function deleteSecretBestEffort(key: string): Promise<void> {
 }
 
 async function flushSecretDeletions(): Promise<void> {
-  await secretDeletionOutbox.flush();
+  try {
+    await secretDeletionOutbox.flush();
+  } finally {
+    setSecureStorageCleanupPending(hasPendingSecretDeletions());
+  }
+}
+
+function hasPendingSecretDeletions(): boolean {
+  try {
+    const raw = localStorage.getItem(PENDING_SECRET_DELETIONS_KEY);
+    if (raw === null) return false;
+    const parsed = JSON.parse(raw) as unknown;
+    return !Array.isArray(parsed) || parsed.length > 0;
+  } catch {
+    return true;
+  }
+}
+
+function cleanupErrorDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Explicit removal is allowed to scrub plaintext even while migration is blocked. */
+async function scrubBlockedPlaintextAccount(accountId: string): Promise<void> {
+  const failures: string[] = [];
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem(ACCOUNTS_V2_KEY);
+    if (raw !== null) {
+      const scrubbed = scrubPlaintextAccountRecord(raw, accountId, accountIdOf);
+      if (scrubbed !== raw) {
+        localStorage.setItem(ACCOUNTS_V2_KEY, scrubbed);
+      }
+    }
+  } catch (error) {
+    failures.push(`plaintext account cleanup failed: ${cleanupErrorDetail(error)}`);
+  }
+
+  try {
+    const legacyRaw = localStorage.getItem(LEGACY_SESSION_KEY);
+    if (legacySessionAccountId(legacyRaw) === accountId) {
+      localStorage.removeItem(LEGACY_SESSION_KEY);
+    }
+  } catch (error) {
+    failures.push(`legacy session cleanup failed: ${cleanupErrorDetail(error)}`);
+  }
+
+  let queued = false;
+  try {
+    queued = await secretDeletionOutbox.queue([accountId]);
+  } catch (error) {
+    failures.push(`secret deletion intent failed: ${cleanupErrorDetail(error)}`);
+  }
+  let deleted = false;
+  try {
+    await deleteSecretAndRecordKey(accountId);
+    deleted = true;
+  } catch (error) {
+    console.warn('Unable to delete the removed account secret; it remains queued for retry', error);
+  }
+  try {
+    await flushSecretDeletions();
+  } catch (error) {
+    failures.push(`queued secret cleanup failed: ${cleanupErrorDetail(error)}`);
+  }
+  const pending = hasPendingSecretDeletions();
+  if (pending) {
+    failures.push('secure credential cleanup is still pending');
+  } else if (!queued && !deleted) {
+    failures.push('secure credential deletion could not be persisted or completed');
+  }
+
+  legacyCleanupPending = failures.length > 0;
+  setSecureStorageCleanupPending(legacyCleanupPending);
+  if (failures.length > 0) {
+    throw new SessionNetworkError(`Account removal cleanup is incomplete: ${failures.join('; ')}`);
+  }
 }
 
 function parseLegacySession(raw: string | null): StoredSession | null {
@@ -1184,6 +1275,16 @@ function parseLegacySession(raw: string | null): StoredSession | null {
     return isStoredSession(parsed, 2) && parsed.baseUrl && parsed.access_token
       ? { ...parsed, access_expires_at: normalizeAccessExpiry(parsed.access_expires_at) }
       : null;
+  } catch {
+    return null;
+  }
+}
+
+function legacySessionAccountId(raw: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isStoredSession(parsed, 2) ? accountIdOf(parsed) : null;
   } catch {
     return null;
   }
@@ -1604,6 +1705,9 @@ async function commitSession(
     await queueSecretDeletions([secretKey]);
     throw error;
   }
+  if (options.clearTombstoneAccountId) {
+    clearAccountTombstone(options.clearTombstoneAccountId);
+  }
   if (options.deferRecovery) {
     return;
   }
@@ -1936,12 +2040,16 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
       try {
         const oldActiveId = activeIsSameAccount ? store.activeAccountId : null;
         if (store.version === 2) {
-          await ensureSecureAccountStore(store, {
-            accountId: id,
-            session: nextSession,
-            replacedKey: oldActiveId ?? undefined,
-            activeAccountId: id,
-          });
+          await ensureSecureAccountStore(
+            store,
+            {
+              accountId: id,
+              session: nextSession,
+              replacedKey: oldActiveId ?? undefined,
+              activeAccountId: id,
+            },
+            { clearTombstoneAccountId: id },
+          );
           notifyAccountsChanged();
         } else {
           const reuseSecret = Boolean(
@@ -1970,10 +2078,13 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
             await persistSecretDeletionIntent(retiredSecretKeys);
             store.accounts[id] = metadataOf({ ...nextSession, secret_key: preservedKey });
             writeAccountStore(store, true, [id]);
+            clearAccountTombstone(id);
             clearPlaintextPersistenceBlock();
             await flushSecretDeletions();
           } else {
-            await commitSession(store, id, nextSession, existing, retiredSecretKeys);
+            await commitSession(store, id, nextSession, existing, retiredSecretKeys, {
+              clearTombstoneAccountId: id,
+            });
           }
         }
         if (nextSession.access_token) {
@@ -2097,7 +2208,8 @@ export async function removeAccount(
       ) {
         return false;
       }
-      // Keep the fallback byte-for-byte intact; canonical ids hide every legacy alias.
+      // The tombstone is the durable deletion intent. Explicit removal may then
+      // scrub only the matching plaintext records without rewriting other accounts.
       const tombstones = readAccountTombstones();
       for (const matchingKey of matchingKeys) {
         tombstones.add(accountIdOf(store.accounts[matchingKey]));
@@ -2107,8 +2219,12 @@ export async function removeAccount(
       if (memoryActiveAccountId === accountId) {
         memoryActiveAccountId = null;
       }
-      if (options.notify !== false) {
-        void notifyAccountsChanged();
+      try {
+        await scrubBlockedPlaintextAccount(accountId);
+      } finally {
+        if (options.notify !== false) {
+          void notifyAccountsChanged();
+        }
       }
       return true;
     }

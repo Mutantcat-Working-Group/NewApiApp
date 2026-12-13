@@ -418,7 +418,7 @@ describe('desktop secure session storage', () => {
     expect(storage.values.has(V3_KEY)).toBe(false);
   });
 
-  it('durably removes a v2 account after a failed secure migration without rewriting v2', async () => {
+  it('scrubs every matching v2 entry after a failed secure migration and preserves unrelated raw records', async () => {
     const active = makeSession();
     const other = makeSession({
       baseUrl: 'https://b.example',
@@ -426,11 +426,19 @@ describe('desktop secure session storage', () => {
       user: makeUser({ id: 9, username: 'bob' }),
     });
     const otherId = api.accountIdOf(other);
-    const original = seedV2Accounts(ACCOUNT_ID, {
-      [ACCOUNT_ID]: active,
-      'legacy-alias': active,
-      [otherId]: other,
-    });
+    const otherLiteral = JSON.stringify(other);
+    const original = `{
+  "version": 2,
+  "activeAccountId": ${JSON.stringify(ACCOUNT_ID)},
+  "accounts": {
+    ${JSON.stringify(ACCOUNT_ID)}: ${JSON.stringify(active)},
+    "legacy-alias": ${JSON.stringify(active)},
+    ${JSON.stringify(otherId)}: ${otherLiteral}
+  },
+  "unrelated": { "keep": true }
+}`;
+    storage.values.set(V2_KEY, original);
+    storage.values.set(LEGACY_SESSION_KEY, JSON.stringify(active));
     secure.writeSecret
       .mockImplementationOnce(async (key: string, value: string) => {
         secure.secrets.set(key, value);
@@ -443,13 +451,28 @@ describe('desktop secure session storage', () => {
     const migratedKey = secure.writeSecret.mock.calls[0][0];
     expect(migratedKey).not.toBe(ACCOUNT_ID);
     expect(secure.secrets.get(migratedKey)).toBe(secretOf(active));
+    secure.secrets.set(ACCOUNT_ID, secretOf(active));
+    storage.setItem.mockClear();
 
     await expect(api.removeAccount(ACCOUNT_ID)).resolves.toBe(true);
 
+    expect(storage.setItem.mock.calls[0][0]).toBe(TOMBSTONES_KEY);
     expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
-    expect(secure.deleteSecret).not.toHaveBeenCalled();
-    expect(secure.secrets.get(migratedKey)).toBe(secretOf(active));
-    expect(storage.values.get(V2_KEY)).toBe(original);
+    const scrubbed = storage.values.get(V2_KEY) ?? '';
+    expect(scrubbed).toContain(otherLiteral);
+    expect(scrubbed).not.toContain(active.access_token);
+    expect(JSON.parse(scrubbed)).toMatchObject({
+      version: 2,
+      activeAccountId: null,
+      accounts: { [otherId]: other },
+      unrelated: { keep: true },
+    });
+    expect(storage.values.has(LEGACY_SESSION_KEY)).toBe(false);
+    expect(secure.deleteSecret).toHaveBeenCalledWith(ACCOUNT_ID);
+    expect(secure.deleteSecret).toHaveBeenCalledWith(migratedKey);
+    expect(secure.secrets.has(ACCOUNT_ID)).toBe(false);
+    expect(secure.secrets.has(migratedKey)).toBe(false);
+    expect(storage.values.has(OUTBOX_KEY)).toBe(false);
     expect(storage.values.has(V3_KEY)).toBe(false);
     expect(api.listAccounts()).toEqual([other]);
     expect(api.loadSession()).toBeNull();
@@ -464,12 +487,84 @@ describe('desktop secure session storage', () => {
     expect(reloadedApi.listAccounts()).toEqual([other]);
     expect(reloadedApi.loadSession()).toBeNull();
     expect(reloadedApi.loadSessionById(ACCOUNT_ID)).toBeNull();
-    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.get(V2_KEY)).toBe(scrubbed);
   });
 
-  it('allows logout to tombstone a v2 account after a failed secure migration', async () => {
+  it('preserves an unrelated legacy single-session record during blocked v2 scrubbing', async () => {
+    const active = makeSession();
+    const other = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'other-access',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const otherId = api.accountIdOf(other);
+    seedV2Accounts(ACCOUNT_ID, { [ACCOUNT_ID]: active, [otherId]: other });
+    const legacyRaw = JSON.stringify(other);
+    storage.values.set(LEGACY_SESSION_KEY, legacyRaw);
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await api.migrateLegacyAccountStore();
+
+    await expect(api.removeAccount(ACCOUNT_ID)).resolves.toBe(true);
+
+    expect(storage.values.get(LEGACY_SESSION_KEY)).toBe(legacyRaw);
+    expect(JSON.parse(storage.values.get(V2_KEY) ?? 'null').accounts).toEqual({
+      [otherId]: other,
+    });
+  });
+
+  it('keeps the tombstone and publishes cleanup status when blocked v2 secret erasure fails', async () => {
+    const session = makeSession();
+    seedV2(session);
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await api.migrateLegacyAccountStore();
+    secure.secrets.set(ACCOUNT_ID, secretOf(session));
+    secure.deleteSecret.mockImplementation(async (key: string) => {
+      if (key === ACCOUNT_ID) throw new Error('delete failed');
+      secure.secrets.delete(key);
+    });
+    const target = createWindow();
+    vi.stubGlobal('window', target);
+    const statuses: Array<{ secureWriteFailed: boolean; cleanupPending: boolean; memorySessionActive?: boolean }> = [];
+    const unsubscribe = api.subscribeSecureStorageStatus((status) => statuses.push(status));
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(/cleanup|secret/i);
+    unsubscribe();
+
+    expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
+    expect(JSON.parse(storage.values.get(V2_KEY) ?? 'null').accounts).toEqual({});
+    expect(secure.secrets.has(ACCOUNT_ID)).toBe(true);
+    expect(JSON.parse(storage.values.get(OUTBOX_KEY) ?? 'null')).toContain(ACCOUNT_ID);
+    expect(api.getSecureStorageStatus().cleanupPending).toBe(true);
+    expect(statuses[statuses.length - 1]?.cleanupPending).toBe(true);
+    expect(api.secureStorageWarningText(api.getSecureStorageStatus())).not.toBeNull();
+  });
+
+  it('keeps the tombstone and warns when blocked v2 plaintext scrubbing cannot persist', async () => {
     const session = makeSession();
     const original = seedV2(session);
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await api.migrateLegacyAccountStore();
+    const setItem = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key: string, value: string) => {
+      if (key === V2_KEY) throw new Error('plaintext write failed');
+      setItem(key, value);
+    });
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(/cleanup.*plaintext/i);
+
+    expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
+    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(secure.deleteSecret).toHaveBeenCalledWith(ACCOUNT_ID);
+    expect(api.getSecureStorageStatus().cleanupPending).toBe(true);
+    expect(api.secureStorageWarningText(api.getSecureStorageStatus())).not.toBeNull();
+  });
+
+  it('allows logout to scrub a v2 account after a failed secure migration', async () => {
+    const session = makeSession();
+    seedV2(session);
     secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
     vi.mocked(tauriFetch).mockRejectedValueOnce(new Error('offline'));
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -481,7 +576,8 @@ describe('desktop secure session storage', () => {
     await expect(new api.NewApiClient(SITE, ACCOUNT_ID).logout()).resolves.toBeUndefined();
 
     expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
-    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(JSON.parse(storage.values.get(V2_KEY) ?? 'null').accounts).toEqual({});
+    expect(storage.values.get(V2_KEY)).not.toContain(session.access_token);
     expect(storage.values.has(V3_KEY)).toBe(false);
     expect(api.listAccounts()).toEqual([]);
     expect(api.loadSession()).toBeNull();
@@ -527,6 +623,8 @@ describe('desktop secure session storage', () => {
     expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([]);
     expect(storage.values.has(V2_KEY)).toBe(false);
     expect(readV3().accounts[ACCOUNT_ID]).toEqual(metadataOf(login));
+    const secretKey = readV3().accounts[ACCOUNT_ID].secret_key!;
+    expect(secure.secrets.get(secretKey)).toBe(secretOf(login));
     expect(api.loadSessionById(ACCOUNT_ID)).toEqual(metadataOf(login));
     expect(storage.values.get(V2_KEY)).not.toBe(original);
   });
@@ -552,7 +650,8 @@ describe('desktop secure session storage', () => {
     expect(api.loadSession()).toEqual(login);
     expect(api.loadSessionById(ACCOUNT_ID)).toEqual(login);
     expect(api.listAccounts()).toEqual([login]);
-    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.get(V2_KEY)).not.toBe(original);
+    expect(JSON.parse(storage.values.get(V2_KEY) ?? 'null').accounts).toEqual({});
     expect(storage.values.has(V3_KEY)).toBe(false);
 
     vi.resetModules();
@@ -562,7 +661,8 @@ describe('desktop secure session storage', () => {
     expect(restarted.loadSession()).toBeNull();
     expect(restarted.loadSessionById(ACCOUNT_ID)).toBeNull();
     expect(restarted.listAccounts()).toEqual([]);
-    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.get(V2_KEY)).not.toBe(original);
+    expect(JSON.parse(storage.values.get(V2_KEY) ?? 'null').accounts).toEqual({});
     expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual([ACCOUNT_ID]);
 
     await expect(restarted.saveSession(login)).resolves.toEqual(login);

@@ -55,6 +55,7 @@ function mergeSecureStorageStatus(
     ...previous,
     ...migrated,
     secureWriteFailed: migrated.secureWriteFailed || current.secureWriteFailed,
+    cleanupPending: migrated.cleanupPending || current.cleanupPending,
     memorySessionActive: current.memorySessionActive,
   };
 }

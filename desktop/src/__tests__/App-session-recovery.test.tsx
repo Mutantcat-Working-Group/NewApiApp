@@ -212,6 +212,29 @@ describe('App expired secure-session recovery', () => {
     expect(tree!.root.findAllByType('div')).toHaveLength(0);
   });
 
+  it('updates the visible warning when another window reports pending credential cleanup', async () => {
+    const { listen } = await import('@tauri-apps/api/event');
+    vi.mocked(listen).mockResolvedValue(() => undefined);
+    storage.values.delete(V3_KEY);
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+    expect(tree!.root.findAllByType('div')).toHaveLength(0);
+
+    await ReactTestRenderer.act(async () => {
+      storage.values.set('newapi.pending-secret-deletions.v1', JSON.stringify(['retired-secret']));
+      window.dispatchEvent(new Event('storage'));
+      await drainMicrotasks();
+    });
+
+    expect(
+      tree!.root.findAllByType('div').some((node) =>
+        String(node.props.message).includes('明文数据清理未完成'),
+      ),
+    ).toBe(true);
+  });
+
   it('keeps an initial secure-storage failure visible when no shared marker exists', async () => {
     const { listen } = await import('@tauri-apps/api/event');
     vi.mocked(listen).mockResolvedValue(() => undefined);

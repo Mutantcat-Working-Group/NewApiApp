@@ -215,6 +215,35 @@ function isTombstonedSession(
   return (tombstones.get(accountId) ?? []).includes(secretGenerationOf(session));
 }
 
+function isTombstonedGeneration(
+  accountId: string,
+  generation: string | undefined,
+  tombstones: ReadonlyMap<string, AccountTombstoneGeneration[]>,
+): boolean {
+  return generation !== undefined && (tombstones.get(accountId) ?? []).includes(generation);
+}
+
+function withoutTombstonedGeneration(
+  session: StoredSession,
+  tombstones: ReadonlyMap<string, AccountTombstoneGeneration[]>,
+): StoredSession {
+  if (!isTombstonedGeneration(accountIdOf(session), session.secret_key, tombstones)) {
+    return session;
+  }
+  const stripped = { ...session };
+  delete stripped.secret_key;
+  return stripped;
+}
+
+async function createSessionSecretKey(accountId: string): Promise<string> {
+  const tombstones = await readAccountTombstones();
+  let secretKey = createSecretKey();
+  while (isTombstonedGeneration(accountId, secretKey, tombstones)) {
+    secretKey = createSecretKey();
+  }
+  return secretKey;
+}
+
 function filterTombstonedAccounts(
   store: AccountStore,
   tombstones: AccountTombstones,
@@ -899,13 +928,13 @@ async function secureAccountStore(
       if (pending && (key === pending.replacedKey || id === pending.accountId)) {
         continue;
       }
-      const secretKey = createSecretKey();
+      const secretKey = await createSessionSecretKey(id);
       writtenKeys.push(secretKey);
       await writeSecretAndRecordKey(secretKey, secretPayloadOf(session));
       secureStore.accounts[key] = { ...metadataOf(session), secret_key: secretKey };
     }
     if (pending) {
-      const secretKey = createSecretKey();
+      const secretKey = await createSessionSecretKey(pending.accountId);
       writtenKeys.push(secretKey);
       await writeSecretAndRecordKey(secretKey, secretPayloadOf(pending.session));
       if (pending.replacedKey) {
@@ -1388,7 +1417,7 @@ async function persistMemorySessions(): Promise<void> {
       const existingKey = findAccountKey(secureStore, accountId);
       const previous = existingKey ? secureStore.accounts[existingKey] : null;
       const previousKey = previous ? secretKeyOf(previous, accountIdOf(previous)) : null;
-      const secretKey = createSecretKey();
+      const secretKey = await createSessionSecretKey(accountId);
       await persistSecretDeletionIntent([
         secretKey,
         ...(previousKey && previousKey !== secretKey ? [previousKey] : []),
@@ -1602,7 +1631,7 @@ async function commitSession(
 ): Promise<void> {
   // A credential change always gets a new generation, even if the caller's
   // session object still carries the previous metadata key.
-  const secretKey = createSecretKey();
+  const secretKey = await createSessionSecretKey(accountId);
   const versioned = { ...session, secret_key: secretKey };
   if (memoryActiveAccountId === accountId) {
     store.activeAccountId = accountId;
@@ -1689,11 +1718,11 @@ async function deleteSecretAndStore(
   await persistSecretDeletionIntent(accountTombstoneSecretKeys(removedAccountId, generations));
   tombstones.set(removedAccountId, normalizeAccountTombstoneGenerations(generations));
   await writeAccountTombstones(tombstones);
-  await writeAccountStore(store);
   forgetMemorySession(removedAccountId);
   if (memoryActiveAccountId === removedAccountId) {
     memoryActiveAccountId = null;
   }
+  await writeAccountStore(store);
   for (const inspection of inspections) {
     if (inspection.raw !== null) {
       try {
@@ -1789,11 +1818,13 @@ export async function loadSessionById(accountId: string): Promise<StoredSession 
  * 将最新资料合并到刷新后的会话，除非调用方明确标记传入资料为最新。
  */
 export async function storeSession(
-  session: StoredSession,
+  incoming: StoredSession,
   expected?: StoredSession,
   options?: { preferSessionProfile?: boolean },
 ): Promise<StoredSession | null> {
   return serializeAccountWrite(async () => {
+    const tombstones = await readAccountTombstones();
+    const session = withoutTombstonedGeneration(incoming, tombstones);
     const store = await readRuntimeAccountStoreUnlocked({ scheduleMigrations: false });
     let nextSession = session;
     if (expected) {
@@ -1891,6 +1922,7 @@ export async function storeSession(
         const reuseSecret = Boolean(
           previous &&
           !memorySessions.has(id) &&
+          !isTombstonedGeneration(id, secretGenerationOf(previous), tombstones) &&
           isSameAccount(previous, nextSession) &&
           authStateEqual(previous, nextSession),
         );
@@ -1941,8 +1973,10 @@ export async function storeSession(
   });
 }
 
-export async function saveSession(session: StoredSession | null): Promise<StoredSession | null> {
+export async function saveSession(incoming: StoredSession | null): Promise<StoredSession | null> {
   return serializeAccountWrite(async () => {
+    const tombstones = await readAccountTombstones();
+    const session = incoming ? withoutTombstonedGeneration(incoming, tombstones) : null;
     const store = await readRuntimeAccountStoreUnlocked({ scheduleMigrations: false });
     if (session) {
       const id = accountIdOf(session);
@@ -1989,6 +2023,7 @@ export async function saveSession(session: StoredSession | null): Promise<Stored
           const reuseSecret = Boolean(
             existing &&
             !memorySessions.has(id) &&
+            !isTombstonedGeneration(id, secretGenerationOf(existing), tombstones) &&
             isSameAccount(existing, nextSession) &&
             authStateEqual(existing, nextSession),
           );

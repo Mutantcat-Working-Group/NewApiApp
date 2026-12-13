@@ -629,6 +629,43 @@ describe('desktop secure session storage', () => {
     expect(emit).not.toHaveBeenCalled();
   });
 
+  it('keeps the memory session when tombstone persistence fails', async () => {
+    const persisted = makeSession({
+      access_token: 'persisted-access',
+      secret_key: 'persisted-generation',
+    });
+    storage.values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: { [ACCOUNT_ID]: metadataOf(persisted) },
+      }),
+    );
+    secure.secrets.set('persisted-generation', secretOf(persisted));
+    const memory = makeSession({
+      access_token: 'memory-access',
+      refresh_token: 'memory-refresh',
+      session_id: 'memory-session',
+    });
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await expect(api.saveSession(memory)).resolves.toEqual(memory);
+    const original = storage.values.get(V3_KEY);
+    storage.setItem.mockImplementation((key: string, value: string) => {
+      if (key === TOMBSTONES_KEY) throw new Error('tombstone storage unavailable');
+      storage.values.set(key, value);
+    });
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(/tombstone/i);
+
+    expect(storage.values.get(V3_KEY)).toBe(original);
+    expect(storage.values.has(TOMBSTONES_KEY)).toBe(false);
+    expect(api.listAccounts()).toEqual([memory]);
+    expect(api.loadSession()).toEqual(memory);
+    expect(api.loadSessionById(ACCOUNT_ID)).toEqual(memory);
+  });
+
   it('keeps a committed fresh login visible when post-commit tombstone clearance fails', async () => {
     const session = makeSession();
     seedV2(session);
@@ -690,6 +727,22 @@ describe('desktop secure session storage', () => {
     expect(secure.secrets.has(ACCOUNT_ID)).toBe(true);
   });
 
+  it('strips a tombstoned incoming generation before a fresh login', async () => {
+    storage.values.set(TOMBSTONES_KEY, JSON.stringify({ [ACCOUNT_ID]: ['retired-generation'] }));
+    const login = makeSession({
+      access_token: 'fresh-login-token',
+      refresh_token: 'fresh-refresh-token',
+      session_id: 'fresh-session-id',
+      secret_key: 'retired-generation',
+    });
+
+    const saved = await api.saveSession(login);
+
+    expect(saved?.secret_key).toBeUndefined();
+    expect(readV3().accounts[ACCOUNT_ID].secret_key).not.toBe('retired-generation');
+    expect(JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null')).toEqual({});
+  });
+
   it('tombstones persisted and memory generations when removal metadata cannot be written', async () => {
     const persisted = makeSession({
       access_token: 'persisted-access',
@@ -738,6 +791,9 @@ describe('desktop secure session storage', () => {
       expect.arrayContaining(['persisted-generation', memoryGeneration]),
     );
     expect(readV3().accounts[ACCOUNT_ID].secret_key).toBe('persisted-generation');
+    expect(api.listAccounts()).toEqual([]);
+    expect(api.loadSession()).toBeNull();
+    expect(api.loadSessionById(ACCOUNT_ID)).toBeNull();
 
     vi.resetModules();
     const restarted = await import('../api');
@@ -746,6 +802,84 @@ describe('desktop secure session storage', () => {
     expect(restarted.listAccounts()).toEqual([]);
     expect(restarted.loadSession()).toBeNull();
     expect(restarted.loadSessionById(ACCOUNT_ID)).toBeNull();
+  });
+
+  it('keeps a fresh login visible after failed removal and tombstone clearance', async () => {
+    const persisted = makeSession({
+      access_token: 'persisted-access',
+      refresh_token: 'persisted-refresh',
+      session_id: 'persisted-session',
+      secret_key: 'persisted-generation',
+    });
+    storage.values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: { [ACCOUNT_ID]: metadataOf(persisted) },
+      }),
+    );
+    secure.secrets.set('persisted-generation', secretOf(persisted));
+    const memory = makeSession({
+      access_token: 'memory-access',
+      refresh_token: 'memory-refresh',
+      session_id: 'memory-session',
+    });
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await expect(api.saveSession(memory)).resolves.toEqual(memory);
+    const memoryGeneration = JSON.parse(
+      storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY) ?? 'null',
+    )[ACCOUNT_ID] as string;
+    const persist = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation((key, value) => {
+      if (key === V3_KEY) throw new Error('metadata write failed');
+      persist(key, value);
+    });
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow('metadata write failed');
+    const tombstones = JSON.parse(storage.values.get(TOMBSTONES_KEY) ?? 'null') as Record<
+      string,
+      string[]
+    >;
+    expect(tombstones[ACCOUNT_ID]).toEqual(
+      expect.arrayContaining(['persisted-generation', memoryGeneration]),
+    );
+
+    storage.setItem.mockImplementation(persist);
+    const login = makeSession({
+      access_token: 'fresh-login-token',
+      refresh_token: 'fresh-refresh-token',
+      session_id: 'fresh-session-id',
+      secret_key: memoryGeneration,
+    });
+    storage.setItem.mockImplementation((key, value) => {
+      if (key === TOMBSTONES_KEY) throw new Error('tombstone clearance failed');
+      persist(key, value);
+    });
+
+    await expect(api.saveSession(login)).rejects.toThrow(/tombstone/i);
+
+    const committed = readV3().accounts[ACCOUNT_ID];
+    const generation = committed.secret_key!;
+    expect(generation).not.toBe(memoryGeneration);
+    expect(generation).not.toBe('persisted-generation');
+    expect(tombstones[ACCOUNT_ID]).not.toContain(generation);
+    expect(committed).toEqual({ ...metadataOf(login), secret_key: generation });
+    expect(secure.secrets.get(generation)).toBe(secretOf(login));
+
+    vi.resetModules();
+    const restarted = await import('../api');
+    restarted.__resetSecureMigrationStateForTests();
+    storage.setItem.mockImplementation(persist);
+    await restarted.migrateLegacyAccountStore();
+
+    const expected = { ...metadataOf(login), secret_key: generation };
+    expect(restarted.listAccounts()).toEqual([expected]);
+    expect(restarted.loadSession()).toEqual(expected);
+    expect(restarted.loadSessionById(ACCOUNT_ID)).toEqual(expected);
+    expect(secure.secrets.has(generation)).toBe(true);
+    expect(storage.values.has(OUTBOX_KEY)).toBe(false);
   });
 
   it('tombstones every conflicting duplicate when removal metadata cannot be written', async () => {

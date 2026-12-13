@@ -519,6 +519,43 @@ describe('mobile secure session storage', () => {
     await expect(api.listAccounts()).resolves.toEqual([session]);
   });
 
+  test('keeps the memory session when tombstone persistence fails', async () => {
+    const persisted = makeSession({
+      access_token: 'persisted-access',
+      secret_key: 'persisted-generation',
+    });
+    values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: { [ACCOUNT_ID]: metadataOf(persisted) },
+      }),
+    );
+    keychain.set(serviceFor('persisted-generation'), secretOf(persisted));
+    const memory = makeSession({
+      access_token: 'memory-access',
+      refresh_token: 'memory-refresh',
+      session_id: 'memory-session',
+    });
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await expect(api.saveSession(memory)).resolves.toEqual(memory);
+    const original = values.get(V3_KEY);
+    storage.setItem.mockImplementation(async (key: string, value: string) => {
+      if (key === TOMBSTONES_KEY) throw new Error('tombstone storage unavailable');
+      values.set(key, value);
+    });
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow(/tombstone/i);
+
+    expect(values.get(V3_KEY)).toBe(original);
+    expect(values.has(TOMBSTONES_KEY)).toBe(false);
+    await expect(api.listAccounts()).resolves.toEqual([memory]);
+    await expect(api.loadSession()).resolves.toEqual(memory);
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toEqual(memory);
+  });
+
   test('keeps a committed fresh login visible when post-commit tombstone clearance fails', async () => {
     const session = makeSession();
     seedV2(session);
@@ -578,6 +615,22 @@ describe('mobile secure session storage', () => {
     expect(keychain.has(serviceFor(ACCOUNT_ID))).toBe(true);
   });
 
+  test('strips a tombstoned incoming generation before a fresh login', async () => {
+    values.set(TOMBSTONES_KEY, JSON.stringify({ [ACCOUNT_ID]: ['retired-generation'] }));
+    const login = makeSession({
+      access_token: 'fresh-login-token',
+      refresh_token: 'fresh-refresh-token',
+      session_id: 'fresh-session-id',
+      secret_key: 'retired-generation',
+    });
+
+    const saved = await api.saveSession(login);
+
+    expect(saved?.secret_key).toBeUndefined();
+    expect(readV3().accounts[ACCOUNT_ID].secret_key).not.toBe('retired-generation');
+    expect(JSON.parse(values.get(TOMBSTONES_KEY) ?? 'null')).toEqual({});
+  });
+
   test('tombstones persisted and memory generations when removal metadata cannot be written', async () => {
     const persisted = makeSession({
       access_token: 'persisted-access',
@@ -623,12 +676,88 @@ describe('mobile secure session storage', () => {
       expect.arrayContaining(['persisted-generation', ACCOUNT_ID]),
     );
     expect(readV3().accounts[ACCOUNT_ID].secret_key).toBe('persisted-generation');
+    await expect(api.listAccounts()).resolves.toEqual([]);
+    await expect(api.loadSession()).resolves.toBeNull();
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toBeNull();
 
     api.__resetSecureMigrationStateForTests();
 
     await expect(api.listAccounts()).resolves.toEqual([]);
     await expect(api.loadSession()).resolves.toBeNull();
     await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toBeNull();
+  });
+
+  test('keeps a fresh login visible after failed removal and tombstone clearance', async () => {
+    const persisted = makeSession({
+      access_token: 'persisted-access',
+      refresh_token: 'persisted-refresh',
+      session_id: 'persisted-session',
+      secret_key: 'persisted-generation',
+    });
+    values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: { [ACCOUNT_ID]: metadataOf(persisted) },
+      }),
+    );
+    keychain.set(serviceFor('persisted-generation'), secretOf(persisted));
+    const memory = makeSession({
+      access_token: 'memory-access',
+      refresh_token: 'memory-refresh',
+      session_id: 'memory-session',
+    });
+    jest.mocked(Keychain.setGenericPassword).mockRejectedValueOnce(new Error('keychain unavailable'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await expect(api.saveSession(memory)).resolves.toEqual(memory);
+    const persist = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementation(async (key: string, value: string) => {
+      if (key === V3_KEY) throw new Error('metadata write failed');
+      await persist(key, value);
+    });
+
+    await expect(api.removeAccount(ACCOUNT_ID)).rejects.toThrow('metadata write failed');
+    const tombstones = JSON.parse(values.get(TOMBSTONES_KEY) ?? 'null') as Record<string, string[]>;
+    expect(tombstones[ACCOUNT_ID]).toEqual(
+      expect.arrayContaining(['persisted-generation', ACCOUNT_ID]),
+    );
+
+    storage.setItem.mockImplementation(persist);
+    const login = makeSession({
+      access_token: 'fresh-login-token',
+      refresh_token: 'fresh-refresh-token',
+      session_id: 'fresh-session-id',
+      secret_key: ACCOUNT_ID,
+    });
+    storage.setItem.mockImplementation(async (key: string, value: string) => {
+      if (key === TOMBSTONES_KEY) throw new Error('tombstone clearance failed');
+      await persist(key, value);
+    });
+
+    await expect(api.saveSession(login)).rejects.toThrow(/tombstone/i);
+
+    const committed = readV3().accounts[ACCOUNT_ID];
+    const generation = committed.secret_key as string;
+    expect(generation).not.toBe(ACCOUNT_ID);
+    expect(generation).not.toBe('persisted-generation');
+    expect(tombstones[ACCOUNT_ID]).not.toContain(generation);
+    expect(committed).toEqual({ ...metadataOf(login), secret_key: generation });
+    expect(keychain.get(serviceFor(generation))).toBe(secretOf(login));
+
+    api.__resetSecureMigrationStateForTests();
+    storage.setItem.mockImplementation(persist);
+    await api.migrateLegacyAccountStore();
+
+    const expected = { ...metadataOf(login), secret_key: generation };
+    await expect(api.listAccounts()).resolves.toEqual([expect.objectContaining(expected)]);
+    await expect(api.loadSession()).resolves.toMatchObject({ ...login, secret_key: generation });
+    await expect(api.loadSessionById(ACCOUNT_ID)).resolves.toMatchObject({
+      ...login,
+      secret_key: generation,
+    });
+    expect(keychain.has(serviceFor(generation))).toBe(true);
+    expect(values.has(OUTBOX_KEY)).toBe(false);
   });
 
   test('tombstones every conflicting duplicate when removal metadata cannot be written', async () => {

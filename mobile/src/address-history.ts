@@ -3,6 +3,18 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 const HISTORY_KEY = 'newapi.base-url-history.v1';
 const HISTORY_LIMIT = 10;
 
+let mutationQueue: Promise<void> = Promise.resolve();
+
+function enqueueMutation(operation: () => Promise<void>): Promise<void> {
+  const result = mutationQueue.then(operation);
+  // Keep later mutations running even when the current storage operation fails.
+  mutationQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
 export function normalizeAddress(value: string): string {
   return value.trim().replace(/\/+$/, '');
 }
@@ -45,18 +57,25 @@ export async function addAddress(value: string): Promise<void> {
   const address = normalizeAddress(value);
   if (!address) return;
 
-  const existing = await listAddresses();
-  await saveAddresses([address, ...existing.filter(item => item !== address)]);
+  return enqueueMutation(async () => {
+    const existing = await listAddresses();
+    await saveAddresses([
+      address,
+      ...existing.filter(item => item !== address),
+    ]);
+  });
 }
 
 export async function removeAddress(value: string): Promise<void> {
   const address = normalizeAddress(value);
   if (!address) return;
 
-  const existing = await listAddresses();
-  await saveAddresses(existing.filter(item => item !== address));
+  return enqueueMutation(async () => {
+    const existing = await listAddresses();
+    await saveAddresses(existing.filter(item => item !== address));
+  });
 }
 
 export async function clearAddresses(): Promise<void> {
-  await AsyncStorage.removeItem(HISTORY_KEY);
+  return enqueueMutation(() => AsyncStorage.removeItem(HISTORY_KEY));
 }

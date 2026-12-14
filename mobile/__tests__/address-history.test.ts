@@ -13,6 +13,14 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 
 const HISTORY_KEY = 'newapi.base-url-history.v1';
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(resolvePromise => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
 beforeEach(async () => {
   jest.clearAllMocks();
   await AsyncStorage.clear();
@@ -87,6 +95,51 @@ test('clears all address history', async () => {
 
   await expect(listAddresses()).resolves.toEqual([]);
   await expect(AsyncStorage.getItem(HISTORY_KEY)).resolves.toBeNull();
+});
+
+test('serializes concurrent deletes without losing either update', async () => {
+  await AsyncStorage.setItem(
+    HISTORY_KEY,
+    JSON.stringify([
+      'https://a.example',
+      'https://b.example',
+      'https://c.example',
+    ]),
+  );
+
+  await Promise.all([
+    removeAddress(' https://a.example/ '),
+    removeAddress('https://b.example'),
+  ]);
+
+  await expect(listAddresses()).resolves.toEqual(['https://c.example']);
+});
+
+test('does not resurrect cleared entries when a delete overlaps clear', async () => {
+  await AsyncStorage.setItem(
+    HISTORY_KEY,
+    JSON.stringify(['https://a.example', 'https://b.example']),
+  );
+  const clearGate = deferred();
+  const removeItem = jest.mocked(AsyncStorage.removeItem);
+  const originalRemoveItem = removeItem.getMockImplementation();
+  if (!originalRemoveItem) {
+    throw new Error(
+      'AsyncStorage removeItem mock is missing its implementation',
+    );
+  }
+  removeItem.mockImplementationOnce(async key => {
+    await clearGate.promise;
+    await originalRemoveItem(key);
+  });
+
+  const clearing = clearAddresses();
+  const deleting = removeAddress('https://a.example');
+  clearGate.resolve();
+
+  await Promise.all([clearing, deleting]);
+
+  await expect(listAddresses()).resolves.toEqual([]);
 });
 
 test.each(['{invalid-json', '{}', 'null', '"https://a.example"'])(

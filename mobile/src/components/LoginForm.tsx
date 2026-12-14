@@ -84,6 +84,8 @@ export default function LoginForm({
   const [addressHistory, setAddressHistory] = useState<string[]>([]);
   const [historyVisible, setHistoryVisible] = useState(false);
   const [historyError, setHistoryError] = useState('');
+  const [pendingHistoryMutations, setPendingHistoryMutations] = useState(0);
+  const historyMutationPending = pendingHistoryMutations > 0;
 
   useEffect(() => {
     let active = true;
@@ -108,22 +110,28 @@ export default function LoginForm({
   }
 
   async function handleRemoveAddress(address: string): Promise<void> {
+    setPendingHistoryMutations(count => count + 1);
     setHistoryError('');
     try {
       await removeAddress(address);
       setAddressHistory(current => current.filter(item => item !== address));
     } catch {
       setHistoryError('无法删除地址，请稍后重试');
+    } finally {
+      setPendingHistoryMutations(count => count - 1);
     }
   }
 
   async function handleClearAddresses(): Promise<void> {
+    setPendingHistoryMutations(count => count + 1);
     setHistoryError('');
     try {
       await clearAddresses();
       setAddressHistory([]);
     } catch {
       setHistoryError('无法清空地址历史，请稍后重试');
+    } finally {
+      setPendingHistoryMutations(count => count - 1);
     }
   }
 
@@ -416,9 +424,15 @@ export default function LoginForm({
         onRequestClose={() => setHistoryVisible(false)}
       >
         <View style={styles.modalBackdrop}>
-          <View style={styles.historyModal}>
+          <View
+            style={styles.historyModal}
+            testID="login-address-history-modal"
+            accessibilityViewIsModal
+          >
             <View style={styles.historyHeader}>
-              <Text style={styles.historyTitle}>登录地址历史</Text>
+              <Text style={styles.historyTitle} accessibilityRole="header">
+                登录地址历史
+              </Text>
               <Pressable
                 style={styles.historyClose}
                 onPress={() => setHistoryVisible(false)}
@@ -430,7 +444,13 @@ export default function LoginForm({
             </View>
 
             {historyError ? (
-              <Text style={styles.historyError}>{historyError}</Text>
+              <Text
+                style={styles.historyError}
+                accessibilityRole="alert"
+                accessibilityLiveRegion="polite"
+              >
+                {historyError}
+              </Text>
             ) : null}
 
             {addressHistory.length > 0 ? (
@@ -460,8 +480,10 @@ export default function LoginForm({
                       style={({ pressed }) => [
                         styles.historyDelete,
                         pressed ? styles.historyDeletePressed : null,
+                        historyMutationPending ? styles.buttonDisabled : null,
                       ]}
                       onPress={() => handleRemoveAddress(address)}
+                      disabled={historyMutationPending}
                       accessibilityRole="button"
                       accessibilityLabel={`删除地址 ${address}`}
                     >
@@ -479,8 +501,10 @@ export default function LoginForm({
                 style={({ pressed }) => [
                   styles.historyClear,
                   pressed ? styles.historyClearPressed : null,
+                  historyMutationPending ? styles.buttonDisabled : null,
                 ]}
                 onPress={() => handleClearAddresses()}
+                disabled={historyMutationPending}
                 accessibilityRole="button"
                 accessibilityLabel="清空登录地址历史"
               >

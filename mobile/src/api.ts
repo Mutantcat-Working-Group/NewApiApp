@@ -445,17 +445,34 @@ const PROACTIVE_REFRESH_COOLDOWN_MS = 60_000;
  * "无权进行此操作，未登录且未提供 access token", so the status code alone cannot
  * tell a dead session from an ordinary failure.
  */
-const AUTH_FAILURE_PATTERN =
-  /未登录|未提供\s*access\s*token|access\s*token\s*(?:无效|缺失|错误|过期)|invalid\s+access\s+token|access\s+token\s+(?:expired|invalid)|unauthorized|not\s+logged\s+in|login\s+(?:has\s+)?expired/i;
+const EXPLICIT_AUTH_FAILURE_PATTERN =
+  /未登录|未提供\s*access\s*token|access\s*token\s*(?:无效|缺失|错误|过期)|invalid\s+access\s+token|access\s+token\s+(?:expired|invalid)|not\s+logged\s+in|login\s+(?:has\s+)?expired/i;
+const AUTH_FAILURE_PATTERN = new RegExp(
+  `${EXPLICIT_AUTH_FAILURE_PATTERN.source}|unauthorized`,
+  'i',
+);
+
+/** New API can prefix an ordinary permission denial with "Unauthorized". */
+const PERMISSION_DENIAL_PATTERN =
+  /insufficient privileges|forbidden|permission|access denied|无权|权限|拒绝访问|禁止访问|访问被拒绝/i;
 
 function isAuthFailure(response: RawResponse): boolean {
+  const message = response.data?.message ?? '';
+  // Keep explicit missing/expired credentials authoritative: new-api's
+  // unauthenticated message itself starts with "无权进行此操作".
+  if (
+    PERMISSION_DENIAL_PATTERN.test(message) &&
+    !EXPLICIT_AUTH_FAILURE_PATTERN.test(message)
+  ) {
+    return false;
+  }
   if (response.status === 401) {
     return true;
   }
   if (response.data?.success) {
     return false;
   }
-  return AUTH_FAILURE_PATTERN.test(response.data?.message ?? '');
+  return AUTH_FAILURE_PATTERN.test(message);
 }
 
 const REFRESH_AUTH_FAILURE_PATTERN =

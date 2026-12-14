@@ -1,8 +1,10 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   NewApiClient,
+  SessionExpiredError,
   __resetSecureMigrationStateForTests,
   isPermissionError,
+  loadSession,
 } from '../src/api';
 import { readSecret } from '../src/secure-store';
 import type {
@@ -198,6 +200,38 @@ describe('NewApiClient management API', () => {
 
     await expect(new NewApiClient(SITE).getChannels()).resolves.toEqual(page);
     expectRequest('/api/channel/?p=1&page_size=20');
+  });
+
+  test('preserves the session and propagates a channel permission denial', async () => {
+    const message = 'Unauthorized, insufficient privileges';
+    const client = new NewApiClient(SITE);
+    const refresh = jest.spyOn(client, 'refresh');
+    jest.mocked(readSecret).mockResolvedValue(
+      JSON.stringify({
+        access_token: ACCESS_TOKEN,
+        refresh_token: 'refresh-token',
+        session_id: '',
+      }),
+    );
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: false,
+      status: 403,
+      headers: {},
+      json: async () => ({ success: false, message }),
+    } as Response);
+
+    const error = await client.getChannels().catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(SessionExpiredError);
+    expect(error).toHaveProperty('message', message);
+    expect(isPermissionError(error)).toBe(true);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    await expect(loadSession()).resolves.toMatchObject({
+      access_token: ACCESS_TOKEN,
+      refresh_token: 'refresh-token',
+    });
   });
 
   test('creates a single channel in the expected envelope', async () => {

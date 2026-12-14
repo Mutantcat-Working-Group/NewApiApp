@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -19,13 +20,21 @@ import {
   hostOf,
 } from '../api';
 import type { StoredSession } from '../api';
+import {
+  addAddress,
+  clearAddresses,
+  listAddresses,
+  removeAddress,
+} from '../address-history';
 import type { LoginChallenge } from '../types';
 import { colors, radius, spacing } from '../theme';
 
 /** 登录与验证码走的是 new-api 的关键路由限额（默认 20 次 / 20 分钟）。 */
 function describeLoginError(error: unknown): string {
   if (error instanceof RateLimitError) {
-    const seconds = error.retryAfterMs ? Math.ceil(error.retryAfterMs / 1000) : null;
+    const seconds = error.retryAfterMs
+      ? Math.ceil(error.retryAfterMs / 1000)
+      : null;
     return seconds
       ? `站点登录接口已限流（429），请等待约 ${seconds} 秒后再试`
       : '站点登录接口已限流（429），请稍后再试';
@@ -68,8 +77,55 @@ export default function LoginForm({
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [verification, setVerification] = useState<PendingVerification | null>(null);
+  const [verification, setVerification] = useState<PendingVerification | null>(
+    null,
+  );
   const [verificationCode, setVerificationCode] = useState('');
+  const [addressHistory, setAddressHistory] = useState<string[]>([]);
+  const [historyVisible, setHistoryVisible] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    listAddresses()
+      .then(addresses => {
+        if (active) setAddressHistory(addresses);
+      })
+      .catch(() => {
+        if (active) setAddressHistory([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function recordSuccessfulAddress(address: string): Promise<void> {
+    try {
+      await addAddress(address);
+    } catch {
+      // Address history is optional; never turn a successful login into a failure.
+    }
+  }
+
+  async function handleRemoveAddress(address: string): Promise<void> {
+    setHistoryError('');
+    try {
+      await removeAddress(address);
+      setAddressHistory(current => current.filter(item => item !== address));
+    } catch {
+      setHistoryError('无法删除地址，请稍后重试');
+    }
+  }
+
+  async function handleClearAddresses(): Promise<void> {
+    setHistoryError('');
+    try {
+      await clearAddresses();
+      setAddressHistory([]);
+    } catch {
+      setHistoryError('无法清空地址历史，请稍后重试');
+    }
+  }
 
   async function handleLogin() {
     if (loading) {
@@ -105,6 +161,7 @@ export default function LoginForm({
         }
         throw loginError;
       }
+      await recordSuccessfulAddress(trimmedBaseUrl);
       onLoggedIn();
     } catch (loginError) {
       setError(describeLoginError(loginError));
@@ -124,6 +181,7 @@ export default function LoginForm({
         verification.challenge.flow_token,
         verificationCode,
       );
+      await recordSuccessfulAddress(verification.baseUrl);
       onLoggedIn();
     } catch (loginError) {
       setError(describeLoginError(loginError));
@@ -154,7 +212,11 @@ export default function LoginForm({
         </View>
 
         {onCancel ? (
-          <Pressable style={styles.backButton} onPress={onCancel} disabled={loading}>
+          <Pressable
+            style={styles.backButton}
+            onPress={onCancel}
+            disabled={loading}
+          >
             <Text style={styles.backButtonText}>← 返回看板</Text>
           </Pressable>
         ) : null}
@@ -162,7 +224,7 @@ export default function LoginForm({
         {accounts.length > 0 ? (
           <View style={styles.savedSection}>
             <Text style={styles.savedTitle}>已保存的账号</Text>
-            {accounts.map((account) => {
+            {accounts.map(account => {
               const id = accountIdOf(account);
               const isActive = id === activeAccountId;
               return (
@@ -170,14 +232,17 @@ export default function LoginForm({
                   <View style={styles.savedMain}>
                     <View style={styles.savedNameRow}>
                       <Text style={styles.savedName} numberOfLines={1}>
-                        {account.user?.display_name || account.user?.username || '未命名账号'}
+                        {account.user?.display_name ||
+                          account.user?.username ||
+                          '未命名账号'}
                       </Text>
                       {isActive ? (
                         <Text style={styles.savedCurrent}>当前</Text>
                       ) : null}
                     </View>
                     <Text style={styles.savedHost} numberOfLines={1}>
-                      {hostOf(account.baseUrl)} · {account.user?.username || '未知用户'}
+                      {hostOf(account.baseUrl)} ·{' '}
+                      {account.user?.username || '未知用户'}
                     </Text>
                   </View>
                   {isActive ? null : (
@@ -241,8 +306,12 @@ export default function LoginForm({
                 onPress={() => void handleVerify()}
                 disabled={loading}
               >
-                {loading ? <ActivityIndicator color="#ffffff" size="small" /> : null}
-                <Text style={styles.buttonText}>{loading ? '验证中…' : '验证并登录'}</Text>
+                {loading ? (
+                  <ActivityIndicator color="#ffffff" size="small" />
+                ) : null}
+                <Text style={styles.buttonText}>
+                  {loading ? '验证中…' : '验证并登录'}
+                </Text>
               </Pressable>
               <Pressable
                 style={styles.linkButton}
@@ -258,17 +327,36 @@ export default function LoginForm({
           ) : (
             <>
               <Text style={styles.label}>中转站根地址</Text>
-              <TextInput
-                style={styles.input}
-                value={baseUrl}
-                onChangeText={setBaseUrl}
-                placeholder="https://api.example.com"
-                placeholderTextColor={colors.textSecondary}
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="url"
-                returnKeyType="next"
-              />
+              <View style={styles.addressRow}>
+                <TextInput
+                  style={[styles.input, styles.addressInput]}
+                  value={baseUrl}
+                  onChangeText={setBaseUrl}
+                  placeholder="https://api.example.com"
+                  placeholderTextColor={colors.textSecondary}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  keyboardType="url"
+                  returnKeyType="next"
+                  accessibilityLabel="中转站根地址"
+                />
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.historyButton,
+                    pressed ? styles.historyButtonPressed : null,
+                    loading ? styles.buttonDisabled : null,
+                  ]}
+                  onPress={() => {
+                    setHistoryError('');
+                    setHistoryVisible(true);
+                  }}
+                  disabled={loading}
+                  accessibilityRole="button"
+                  accessibilityLabel="查看登录地址历史"
+                >
+                  <Text style={styles.historyButtonText}>历史</Text>
+                </Pressable>
+              </View>
 
               <Text style={styles.label}>账号</Text>
               <TextInput
@@ -305,15 +393,103 @@ export default function LoginForm({
                 onPress={() => void handleLogin()}
                 disabled={loading}
               >
-                {loading ? <ActivityIndicator color="#ffffff" size="small" /> : null}
-                <Text style={styles.buttonText}>{loading ? '登录中…' : '登录'}</Text>
+                {loading ? (
+                  <ActivityIndicator color="#ffffff" size="small" />
+                ) : null}
+                <Text style={styles.buttonText}>
+                  {loading ? '登录中…' : '登录'}
+                </Text>
               </Pressable>
             </>
           )}
         </View>
 
-        <Text style={styles.footer}>登录信息仅保存在本机，不会上传到第三方。</Text>
+        <Text style={styles.footer}>
+          登录信息仅保存在本机，不会上传到第三方。
+        </Text>
       </ScrollView>
+
+      <Modal
+        visible={historyVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setHistoryVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.historyModal}>
+            <View style={styles.historyHeader}>
+              <Text style={styles.historyTitle}>登录地址历史</Text>
+              <Pressable
+                style={styles.historyClose}
+                onPress={() => setHistoryVisible(false)}
+                accessibilityRole="button"
+                accessibilityLabel="关闭登录地址历史"
+              >
+                <Text style={styles.historyCloseText}>关闭</Text>
+              </Pressable>
+            </View>
+
+            {historyError ? (
+              <Text style={styles.historyError}>{historyError}</Text>
+            ) : null}
+
+            {addressHistory.length > 0 ? (
+              <ScrollView
+                style={styles.historyList}
+                contentContainerStyle={styles.historyListContent}
+              >
+                {addressHistory.map(address => (
+                  <View key={address} style={styles.historyRow}>
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.historySelect,
+                        pressed ? styles.historySelectPressed : null,
+                      ]}
+                      onPress={() => {
+                        setBaseUrl(address);
+                        setHistoryVisible(false);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`选择地址 ${address}`}
+                    >
+                      <Text style={styles.historyAddress} numberOfLines={2}>
+                        {address}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.historyDelete,
+                        pressed ? styles.historyDeletePressed : null,
+                      ]}
+                      onPress={() => handleRemoveAddress(address)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`删除地址 ${address}`}
+                    >
+                      <Text style={styles.historyDeleteText}>删除</Text>
+                    </Pressable>
+                  </View>
+                ))}
+              </ScrollView>
+            ) : (
+              <Text style={styles.historyEmpty}>暂无已保存的登录地址</Text>
+            )}
+
+            {addressHistory.length > 0 ? (
+              <Pressable
+                style={({ pressed }) => [
+                  styles.historyClear,
+                  pressed ? styles.historyClearPressed : null,
+                ]}
+                onPress={() => handleClearAddresses()}
+                accessibilityRole="button"
+                accessibilityLabel="清空登录地址历史"
+              >
+                <Text style={styles.historyClearText}>清空历史</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -469,6 +645,146 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.md,
     fontSize: 15,
     color: colors.text,
+  },
+  addressRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  addressInput: {
+    flex: 1,
+    minWidth: 0,
+  },
+  historyButton: {
+    minWidth: 64,
+    height: 44,
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border,
+    backgroundColor: colors.primarySoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.md,
+  },
+  historyButtonPressed: {
+    opacity: 0.7,
+  },
+  historyButtonText: {
+    color: colors.primary,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(22, 35, 60, 0.45)',
+    justifyContent: 'center',
+    padding: spacing.xl,
+  },
+  historyModal: {
+    width: '100%',
+    maxWidth: 480,
+    maxHeight: '80%',
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border,
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  historyHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+  },
+  historyTitle: {
+    flexShrink: 1,
+    color: colors.text,
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  historyClose: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  historyCloseText: {
+    color: colors.primary,
+    fontSize: 14,
+    fontWeight: '500',
+  },
+  historyError: {
+    color: colors.danger,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  historyList: {
+    flexShrink: 1,
+  },
+  historyListContent: {
+    gap: spacing.sm,
+    paddingBottom: spacing.sm,
+  },
+  historyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+    paddingVertical: spacing.xs,
+  },
+  historySelect: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 44,
+    justifyContent: 'center',
+  },
+  historySelectPressed: {
+    opacity: 0.65,
+  },
+  historyAddress: {
+    color: colors.text,
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  historyDelete: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.sm,
+  },
+  historyDeletePressed: {
+    opacity: 0.65,
+  },
+  historyDeleteText: {
+    color: colors.danger,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  historyEmpty: {
+    color: colors.textSecondary,
+    fontSize: 14,
+    paddingVertical: spacing.xl,
+    textAlign: 'center',
+  },
+  historyClear: {
+    minHeight: 44,
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: spacing.sm,
+  },
+  historyClearPressed: {
+    opacity: 0.65,
+  },
+  historyClearText: {
+    color: colors.danger,
+    fontSize: 14,
+    fontWeight: '600',
   },
   button: {
     marginTop: spacing.xl,

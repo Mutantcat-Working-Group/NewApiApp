@@ -457,6 +457,9 @@ const PERMISSION_DENIAL_PATTERN =
   /insufficient privileges|forbidden|permission|access denied|无权|权限|拒绝访问|禁止访问|访问被拒绝/i;
 
 function isAuthFailure(response: RawResponse): boolean {
+  if (response.status === 401) {
+    return true;
+  }
   const message = response.data?.message ?? '';
   // Keep explicit missing/expired credentials authoritative: new-api's
   // unauthenticated message itself starts with "无权进行此操作".
@@ -465,9 +468,6 @@ function isAuthFailure(response: RawResponse): boolean {
     !EXPLICIT_AUTH_FAILURE_PATTERN.test(message)
   ) {
     return false;
-  }
-  if (response.status === 401) {
-    return true;
   }
   if (response.data?.success) {
     return false;

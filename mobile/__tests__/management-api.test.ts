@@ -234,6 +234,25 @@ describe('NewApiClient management API', () => {
     });
   });
 
+  test('expires the session for HTTP 401 despite a mixed permission message', async () => {
+    const message = 'Unauthorized, insufficient privileges';
+    const client = new NewApiClient(SITE);
+    const refresh = jest.spyOn(client, 'refresh');
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: false,
+      status: 401,
+      headers: {},
+      json: async () => ({ success: false, message }),
+    } as Response);
+
+    const error = await client.getChannels().catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(SessionExpiredError);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    await expect(loadSession()).resolves.toBeNull();
+  });
+
   test('creates a single channel in the expected envelope', async () => {
     const channel: Partial<Channel> = {
       name: 'mobile-channel',

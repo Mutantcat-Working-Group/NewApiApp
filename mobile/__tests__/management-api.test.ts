@@ -1,0 +1,275 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import {
+  NewApiClient,
+  __resetSecureMigrationStateForTests,
+  isPermissionError,
+} from '../src/api';
+import { readSecret } from '../src/secure-store';
+import type { Channel, LogItem, PageResult, TokenPayload } from '../src/types';
+
+jest.mock('@react-native-async-storage/async-storage', () => ({
+  __esModule: true,
+  default: {
+    getItem: jest.fn(),
+    setItem: jest.fn(),
+    removeItem: jest.fn(),
+  },
+}));
+
+jest.mock('../src/secure-store', () => ({
+  readSecret: jest.fn(),
+  writeSecret: jest.fn(),
+  deleteSecret: jest.fn(),
+}));
+
+const SITE = 'https://relay.example';
+const ACCOUNT_ID = `${SITE}|7`;
+const SECRET_KEY = 'secure-session-generation';
+const ACCESS_TOKEN = 'secure-access-token';
+const ACCOUNTS_V3_KEY = 'newapi.accounts.v3';
+const storage = jest.mocked(AsyncStorage);
+const originalFetch = global.fetch;
+
+function successResponse(data: unknown): Response {
+  return {
+    ok: true,
+    status: 200,
+    headers: {},
+    json: async () => ({ success: true, data }),
+  } as Response;
+}
+
+function expectRequest(path: string, method = 'GET', body?: unknown): void {
+  expect(global.fetch).toHaveBeenCalledTimes(1);
+  const [url, init] = jest.mocked(global.fetch).mock.calls[0];
+  expect(String(url)).toBe(`${SITE}${path}`);
+  expect(init?.method).toBe(method);
+  expect(init?.headers).toMatchObject({
+    Accept: 'application/json',
+    Authorization: `Bearer ${ACCESS_TOKEN}`,
+  });
+  expect(init?.body).toBe(body === undefined ? undefined : JSON.stringify(body));
+}
+
+beforeEach(() => {
+  __resetSecureMigrationStateForTests();
+  jest.clearAllMocks();
+  const values = new Map<string, string>();
+  values.set(
+    ACCOUNTS_V3_KEY,
+    JSON.stringify({
+      version: 3,
+      activeAccountId: ACCOUNT_ID,
+      accounts: {
+        [ACCOUNT_ID]: {
+          baseUrl: SITE,
+          access_expires_at: 4_000_000_000,
+          secret_key: SECRET_KEY,
+          user: { id: 7, username: 'tester', display_name: 'Tester' },
+        },
+      },
+    }),
+  );
+  storage.getItem.mockImplementation(async (key) => values.get(key) ?? null);
+  storage.setItem.mockImplementation(async (key, value) => {
+    values.set(key, value);
+  });
+  storage.removeItem.mockImplementation(async (key) => {
+    values.delete(key);
+  });
+  jest.mocked(readSecret).mockImplementation(async (key) =>
+    key === SECRET_KEY
+      ? JSON.stringify({
+          access_token: ACCESS_TOKEN,
+          refresh_token: '',
+          session_id: '',
+        })
+      : null,
+  );
+  global.fetch = jest.fn();
+});
+
+afterEach(() => {
+  global.fetch = originalFetch;
+});
+
+describe('NewApiClient management API', () => {
+  test('gets a token page with the mobile pagination parameter names', async () => {
+    const page: PageResult<never> = { items: [], total: 0, page: 2, page_size: 5 };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(page));
+
+    await expect(new NewApiClient(SITE).getTokensPage(2, 5)).resolves.toEqual(page);
+    expectRequest('/api/token/?p=2&size=5');
+  });
+
+  test('gets the default token page', async () => {
+    const page: PageResult<never> = { items: [], total: 0, page: 1, page_size: 20 };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(page));
+
+    await expect(new NewApiClient(SITE).getTokensPage()).resolves.toEqual(page);
+    expectRequest('/api/token/?p=1&size=20');
+  });
+
+  test('encodes usage log filters and preserves pagination', async () => {
+    const page: PageResult<LogItem> = { items: [], total: 0, page: 3, page_size: 25 };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(page));
+
+    await expect(
+      new NewApiClient(SITE).getUsageLogs(3, 25, {
+        model_name: 'gpt-4o / beta&x',
+        token_name: 'token + 密钥',
+      }),
+    ).resolves.toEqual(page);
+    expectRequest(
+      '/api/log/self?p=3&size=25&model_name=gpt-4o%20%2F%20beta%26x&token_name=token%20%2B%20%E5%AF%86%E9%92%A5',
+    );
+  });
+
+  test('omits empty usage log filters and uses default pagination', async () => {
+    const page: PageResult<LogItem> = { items: [], total: 0, page: 1, page_size: 20 };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(page));
+
+    await expect(
+      new NewApiClient(SITE).getUsageLogs(1, 20, { model_name: '', token_name: undefined }),
+    ).resolves.toEqual(page);
+    expectRequest('/api/log/self?p=1&size=20');
+  });
+
+  test('creates a token with the JSON payload', async () => {
+    const payload: TokenPayload = {
+      name: 'mobile',
+      expired_time: -1,
+      remain_quota: 0,
+      unlimited_quota: true,
+      model_limits_enabled: false,
+      group: 'default',
+      cross_group_retry: false,
+    };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(undefined));
+
+    await expect(new NewApiClient(SITE).createToken(payload)).resolves.toBeUndefined();
+    expectRequest('/api/token/', 'POST', payload);
+    expect(jest.mocked(global.fetch).mock.calls[0][1]?.headers).toMatchObject({
+      'Content-Type': 'application/json',
+    });
+  });
+
+  test('updates only token status through the status-only endpoint', async () => {
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(undefined));
+
+    await expect(new NewApiClient(SITE).updateTokenStatus(12, 2)).resolves.toBeUndefined();
+    expectRequest('/api/token/?status_only=1', 'PUT', { id: 12, status: 2 });
+    expect(jest.mocked(global.fetch).mock.calls[0][1]?.headers).toMatchObject({
+      'Content-Type': 'application/json',
+    });
+  });
+
+  test('deletes a token by id', async () => {
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(undefined));
+
+    await expect(new NewApiClient(SITE).deleteToken(12)).resolves.toBeUndefined();
+    expectRequest('/api/token/12', 'DELETE');
+  });
+
+  test('unwraps the token key response', async () => {
+    jest.mocked(global.fetch).mockResolvedValue(successResponse({ key: 'sk-mobile-secret' }));
+
+    await expect(new NewApiClient(SITE).getTokenKey(12)).resolves.toBe('sk-mobile-secret');
+    expectRequest('/api/token/12/key', 'POST');
+  });
+
+  test('gets a channel page with the channel pagination parameter name', async () => {
+    const page: PageResult<Channel> = { items: [], total: 0, page: 2, page_size: 10 };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(page));
+
+    await expect(new NewApiClient(SITE).getChannels(2, 10)).resolves.toEqual(page);
+    expectRequest('/api/channel/?p=2&page_size=10');
+  });
+
+  test('gets the default channel page', async () => {
+    const page: PageResult<Channel> = { items: [], total: 0, page: 1, page_size: 20 };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(page));
+
+    await expect(new NewApiClient(SITE).getChannels()).resolves.toEqual(page);
+    expectRequest('/api/channel/?p=1&page_size=20');
+  });
+
+  test('creates a single channel in the expected envelope', async () => {
+    const channel: Partial<Channel> = {
+      name: 'mobile-channel',
+      type: 1,
+      models: 'gpt-4o',
+      group: 'default',
+    };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(undefined));
+
+    await expect(new NewApiClient(SITE).createChannel(channel)).resolves.toBeUndefined();
+    expectRequest('/api/channel/', 'POST', { mode: 'single', channel });
+    expect(jest.mocked(global.fetch).mock.calls[0][1]?.headers).toMatchObject({
+      'Content-Type': 'application/json',
+    });
+  });
+
+  test('updates a channel with its id in the JSON body', async () => {
+    const channel: Partial<Channel> & { id: number } = { id: 8, name: 'renamed-channel' };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(undefined));
+
+    await expect(new NewApiClient(SITE).updateChannel(channel)).resolves.toBeUndefined();
+    expectRequest('/api/channel/', 'PUT', channel);
+    expect(jest.mocked(global.fetch).mock.calls[0][1]?.headers).toMatchObject({
+      'Content-Type': 'application/json',
+    });
+  });
+
+  test('updates channel status through the status endpoint', async () => {
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(undefined));
+
+    await expect(new NewApiClient(SITE).updateChannelStatus(8, 1)).resolves.toBeUndefined();
+    expectRequest('/api/channel/8/status', 'POST', { status: 1 });
+    expect(jest.mocked(global.fetch).mock.calls[0][1]?.headers).toMatchObject({
+      'Content-Type': 'application/json',
+    });
+  });
+
+  test('encodes the channel test model and returns the response data', async () => {
+    const result = { message: 'ok' };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(result));
+
+    await expect(new NewApiClient(SITE).testChannel(8, 'gpt-4o / mini')).resolves.toEqual(result);
+    expectRequest('/api/channel/test/8?test_model=gpt-4o%20%2F%20mini');
+  });
+
+  test('tests a channel without adding an empty query string', async () => {
+    const result = { message: 'ok' };
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(result));
+
+    await expect(new NewApiClient(SITE).testChannel(8)).resolves.toEqual(result);
+    expectRequest('/api/channel/test/8');
+  });
+
+  test('deletes a channel by id', async () => {
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(undefined));
+
+    await expect(new NewApiClient(SITE).deleteChannel(8)).resolves.toBeUndefined();
+    expectRequest('/api/channel/8', 'DELETE');
+  });
+});
+
+describe('isPermissionError', () => {
+  test.each([
+    '请求失败 (403)',
+    'Forbidden',
+    'permission denied',
+    '无权进行此操作',
+    '权限不足',
+  ])('recognizes permission errors: %s', (message) => {
+    expect(isPermissionError(new Error(message))).toBe(true);
+  });
+
+  test.each([new Error('server error'), '403', { message: 'Forbidden' }, null])(
+    'rejects non-Error and unrelated failures: %p',
+    (error) => {
+      expect(isPermissionError(error)).toBe(false);
+    },
+  );
+});

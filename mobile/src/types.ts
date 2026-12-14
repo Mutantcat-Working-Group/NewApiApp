@@ -88,6 +88,71 @@ export type TokenItem = {
   model_limits_enabled: boolean;
 };
 
+export type TokenPayload = {
+  name: string;
+  expired_time: number;
+  remain_quota: number;
+  unlimited_quota: boolean;
+  model_limits_enabled: boolean;
+  group: string;
+  cross_group_retry: boolean;
+};
+
+export type LogItem = {
+  id: number;
+  user_id: number;
+  created_at: number;
+  type: number;
+  content?: string;
+  username?: string;
+  token_name: string;
+  model_name: string;
+  quota: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  use_time: number;
+  is_stream?: boolean;
+  channel?: number;
+  channel_name?: string;
+  token_id?: number;
+  group?: string;
+  ip?: string;
+  request_id?: string;
+};
+
+export type Channel = {
+  id: number;
+  type: number;
+  status: number;
+  name: string;
+  key?: string;
+  base_url?: string | null;
+  models: string;
+  group: string;
+  weight?: number | null;
+  priority?: number | null;
+  balance: number;
+  used_quota: number;
+  response_time: number;
+  test_time: number;
+  created_time: number;
+  model_mapping?: string | null;
+  test_model?: string | null;
+  auto_ban?: number | null;
+  status_code_mapping?: string | null;
+  tag?: string | null;
+  remark?: string | null;
+  setting?: string | null;
+  param_override?: string | null;
+  header_override?: string | null;
+  settings?: string | null;
+  other?: string;
+  channel_info?: {
+    is_multi_key?: boolean;
+    multi_key_size?: number;
+  };
+};
+
 export type LogStat = {
   quota: number;
   rpm: number;

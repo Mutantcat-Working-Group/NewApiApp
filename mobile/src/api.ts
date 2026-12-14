@@ -25,7 +25,9 @@ import {
 } from './rate-limit';
 import type {
   ApiEnvelope,
+  Channel,
   EncryptionKeyInfo,
+  LogItem,
   LogStat,
   LoginChallenge,
   LoginResult,
@@ -34,6 +36,7 @@ import type {
   QuotaDateItem,
   SelfUser,
   TokenItem,
+  TokenPayload,
 } from './types';
 
 export { SessionExpiredError, SessionNetworkError } from './session-errors';
@@ -362,6 +365,10 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
+export function isPermissionError(error: unknown): boolean {
+  return error instanceof Error && /(403|forbidden|permission|无权|权限)/i.test(error.message);
+}
+
 /** 站点在密码步骤后要求 2FA 验证码时抛出，登录页据此切换到验证码步骤。 */
 export class LoginVerificationRequiredError extends Error {
   readonly challenge: LoginChallenge;
@@ -475,6 +482,13 @@ export function accessTokenNeedsRefresh(session: StoredSession): boolean {
 
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.trim().replace(/\/+$/, '');
+}
+
+function buildQuery(values: Record<string, string | number | undefined>): string {
+  return Object.entries(values)
+    .filter((entry): entry is [string, string | number] => entry[1] !== undefined && entry[1] !== '')
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
+    .join('&');
 }
 
 export function accountIdOf(session: StoredSession): string {
@@ -2768,6 +2782,87 @@ export class NewApiClient {
       }
     }
     return items;
+  }
+
+  getTokensPage(page = 1, pageSize = 20): Promise<PageResult<TokenItem>> {
+    return this.request<PageResult<TokenItem>>(`/api/token/?p=${page}&size=${pageSize}`);
+  }
+
+  getUsageLogs(
+    page = 1,
+    pageSize = 20,
+    filters: { model_name?: string; token_name?: string } = {},
+  ): Promise<PageResult<LogItem>> {
+    const query = buildQuery({
+      p: page,
+      size: pageSize,
+      model_name: filters.model_name,
+      token_name: filters.token_name,
+    });
+    return this.request<PageResult<LogItem>>(`/api/log/self?${query}`);
+  }
+
+  createToken(payload: TokenPayload): Promise<void> {
+    return this.request<void>('/api/token/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateTokenStatus(id: number, status: number): Promise<void> {
+    return this.request<void>('/api/token/?status_only=1', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, status }),
+    });
+  }
+
+  deleteToken(id: number): Promise<void> {
+    return this.request<void>(`/api/token/${id}`, { method: 'DELETE' });
+  }
+
+  getTokenKey(id: number): Promise<string> {
+    return this.request<{ key: string }>(`/api/token/${id}/key`, { method: 'POST' }).then(
+      (data) => data.key,
+    );
+  }
+
+  getChannels(page = 1, pageSize = 20): Promise<PageResult<Channel>> {
+    return this.request<PageResult<Channel>>(`/api/channel/?p=${page}&page_size=${pageSize}`);
+  }
+
+  createChannel(channel: Partial<Channel>): Promise<void> {
+    return this.request<void>('/api/channel/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'single', channel }),
+    });
+  }
+
+  updateChannel(channel: Partial<Channel> & { id: number }): Promise<void> {
+    return this.request<void>('/api/channel/', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(channel),
+    });
+  }
+
+  updateChannelStatus(id: number, status: number): Promise<void> {
+    return this.request<void>(`/api/channel/${id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    });
+  }
+
+  testChannel(id: number, testModel?: string): Promise<unknown> {
+    const query = testModel ? `?test_model=${encodeURIComponent(testModel)}` : '';
+    return this.request<unknown>(`/api/channel/test/${id}${query}`);
+  }
+
+  deleteChannel(id: number): Promise<void> {
+    return this.request<void>(`/api/channel/${id}`, { method: 'DELETE' });
   }
 
   getSelfLogStat(): Promise<LogStat> {

@@ -575,25 +575,43 @@ describe('App mobile tab integration', () => {
     expect(clientSpies.getTokensPage).toHaveBeenCalledWith(1, 20);
 
     pressTab(tree!, '日志');
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+    // 第一次打开日志页只拉第 1 页（20 条），空筛选条件不带过滤参数。
+    expect(clientSpies.getUsageLogs).toHaveBeenCalledTimes(1);
+    expect(clientSpies.getUsageLogs).toHaveBeenCalledWith(1, 20, {
+      model_name: undefined,
+      token_name: undefined,
+    });
+
     pressTab(tree!, '渠道');
     pressTab(tree!, '看板');
     await ReactTestRenderer.act(async () => {
       await drainMicrotasks();
     });
 
-    // 日志/渠道还是占位页，切换它们不该发出任何请求。
-    expect(clientSpies.getUsageLogs).not.toHaveBeenCalled();
+    // 渠道还是占位页，切过去不该发出任何请求。
     expect(clientSpies.getChannels).not.toHaveBeenCalled();
+    // 切走的日志页只是 display:none：不重新加载，也不补下一页。
+    expect(clientSpies.getUsageLogs).toHaveBeenCalledTimes(1);
 
-    // 切回密钥时屏幕仍然挂载：不重新加载，也不补下一页。
+    // 切回密钥/日志时屏幕仍然挂载：不重新加载，也不补下一页。
     pressTab(tree!, '密钥');
     await ReactTestRenderer.act(async () => {
       await drainMicrotasks();
     });
+    pressTab(tree!, '日志');
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+    expect(clientSpies.getUsageLogs).toHaveBeenCalledTimes(1);
 
-    // 除了密钥页自己的第 1 页，其余客户端调用次数一点没涨。
+    // 除了密钥页和日志页各自的第 1 页，其余客户端调用次数一点没涨。
     const expected = clientMethods.map((method, index) =>
-      method === 'getTokensPage' ? 1 : before[index],
+      method === 'getTokensPage' || method === 'getUsageLogs'
+        ? 1
+        : before[index],
     );
     expect(clientCallCounts()).toEqual(expected);
     expect(fetchSpy).toHaveBeenCalledTimes(fetchBefore);

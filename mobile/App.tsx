@@ -85,13 +85,18 @@ const TAB_PLACEHOLDERS: Record<Exclude<MobileTab, 'dashboard'>, string> = {
   channels: '渠道管理即将上线',
 };
 
+/** new-api 的管理员角色值（>= 这个数才有渠道等管理权限）。 */
+const ADMIN_ROLE = 10;
+
 function MobileDashboard(props: DashboardScreenProps) {
   const [activeTab, setActiveTab] = useState<MobileTab>('dashboard');
-  const showChannels = (props.session.user?.role ?? 0) >= 10;
+  // 优先用刷新后的实时 self 资料判断权限；会话快照可能与服务端已经不一致，
+  // 只在拿不到实时资料时退回快照。
+  const role = props.user?.role ?? props.session.user?.role ?? 0;
+  const showChannels = role >= ADMIN_ROLE;
 
   return (
     <MobileTabShell
-      key={accountIdOf(props.session)}
       activeTab={activeTab}
       onTabChange={setActiveTab}
       showChannels={showChannels}
@@ -582,6 +587,9 @@ function AppContent() {
   }
 
   return (
+    // 这个 key 是账号切换的唯一重挂载点：换了账号就重建整个看板子树
+    // （tab 状态回到看板、占位页不残留上一个账号的界面）。MobileTabShell
+    // 里再挂一个同样的 key 是多余的，删掉免得两处各说一遍。
     <MobileDashboard
       key={accountIdOf(session)}
       session={session}

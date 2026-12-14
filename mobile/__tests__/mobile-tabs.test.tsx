@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { StyleSheet, Text } from 'react-native';
+import { AccessibilityInfo, ScrollView, StyleSheet, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import App from '../App';
 import {
@@ -13,13 +13,19 @@ import {
 } from '../src/api';
 import type { StoredSession } from '../src/api';
 import DashboardScreen from '../src/components/DashboardScreen';
+import type { DashboardScreenProps } from '../src/components/DashboardScreen';
 import MobileTabBar from '../src/components/MobileTabBar';
 import type { MobileTab } from '../src/components/MobileTabBar';
 import MobileTabShell from '../src/components/MobileTabShell';
+import type { LogStat, NewApiStatus, SelfUser } from '../src/types';
+import { colors, spacing } from '../src/theme';
+
+/** Mutable so a test can pretend the device has a home indicator (34pt). */
+const mockInsets = { top: 0, bottom: 0, left: 0, right: 0 };
 
 jest.mock('react-native-safe-area-context', () => ({
   SafeAreaProvider: ({ children }: { children: React.ReactNode }) => children,
-  useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
+  useSafeAreaInsets: () => mockInsets,
   initialWindowMetrics: null,
 }));
 
@@ -51,14 +57,17 @@ jest.mock('../src/api', () => {
   const actual = jest.requireActual('../src/api');
   return {
     ...actual,
-    NewApiClient: jest.fn(),
     loadSession: jest.fn(),
     listAccounts: jest.fn(),
     loadSessionById: jest.fn(),
     migrateLegacyAccountStore: jest.fn(),
     setActiveAccount: jest.fn(),
+    storeSession: jest.fn(async () => true),
   };
 });
+
+/** The mocked-out DashboardScreen, used where the tests only need a placeholder. */
+const MockedDashboardScreen = DashboardScreen;
 
 type ShellHarnessProps = {
   initialTab?: MobileTab;
@@ -106,6 +115,22 @@ function hostNodesWithProps(
   );
 }
 
+function hostNodeWithProps(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  props: Record<string, unknown>,
+): ReactTestRenderer.ReactTestInstance {
+  const nodes = hostNodesWithProps(tree, props);
+  expect(nodes).toHaveLength(1);
+  return nodes[0];
+}
+
+function screenNode(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  tab: MobileTab,
+): ReactTestRenderer.ReactTestInstance {
+  return hostNodeWithProps(tree, { testID: `mobile-screen-${tab}` });
+}
+
 function MountProbe({
   tab,
   onMount,
@@ -121,9 +146,7 @@ function screenDisplay(
   tree: ReactTestRenderer.ReactTestRenderer,
   tab: MobileTab,
 ): 'flex' | 'none' | undefined {
-  return StyleSheet.flatten(
-    tree.root.findByProps({ testID: `mobile-screen-${tab}` }).props.style,
-  ).display;
+  return StyleSheet.flatten(screenNode(tree, tab).props.style).display;
 }
 
 function makeSession(id: number, role: number): StoredSession {
@@ -140,14 +163,42 @@ function makeSession(id: number, role: number): StoredSession {
   };
 }
 
+function dashboardProps(session: StoredSession): DashboardScreenProps {
+  return {
+    session,
+    status: null,
+    user: null,
+    logStat: null,
+    quotaDates: null,
+    tokens: [],
+    accounts: [session],
+    activeAccountId: accountIdOf(session),
+    loading: false,
+    error: '',
+    secureStorageWarning: null,
+    dataSavedAt: null,
+    rateLimit: null,
+    onRefresh: jest.fn(),
+    onLogout: jest.fn(),
+    onSwitchAccount: jest.fn(),
+    onRemoveAccount: jest.fn(),
+    onAddAccount: jest.fn(),
+  };
+}
+
 async function drainMicrotasks(): Promise<void> {
   for (let index = 0; index < 20; index += 1) {
     await Promise.resolve();
   }
 }
 
+afterEach(() => {
+  mockInsets.top = 0;
+  mockInsets.bottom = 0;
+});
+
 describe('MobileTabBar', () => {
-  test('exposes labeled button semantics and selected state', () => {
+  test('uses tab semantics inside a tablist and marks the selected tab', () => {
     let tree: ReactTestRenderer.ReactTestRenderer | undefined;
     ReactTestRenderer.act(() => {
       tree = ReactTestRenderer.create(
@@ -155,18 +206,19 @@ describe('MobileTabBar', () => {
       );
     });
 
-    const selected = tree!.root.findByProps({ accessibilityLabel: '密钥' });
-    expect(selected.props.accessibilityRole).toBe('button');
+    expect(
+      hostNodesWithProps(tree!, { accessibilityRole: 'tablist' }),
+    ).toHaveLength(1);
+    const selected = hostNodeWithProps(tree!, { testID: 'mobile-tab-keys' });
+    expect(selected.props.accessibilityRole).toBe('tab');
     expect(selected.props.accessibilityState).toEqual({ selected: true });
     expect(
-      tree!.root.findByProps({ accessibilityLabel: '看板' }).props
+      hostNodeWithProps(tree!, { testID: 'mobile-tab-dashboard' }).props
         .accessibilityState,
-    ).toEqual({
-      selected: false,
-    });
+    ).toEqual({ selected: false });
   });
 
-  test('hides the channels button when channels are not allowed', () => {
+  test('hides the channels tab when channels are not allowed', () => {
     let tree: ReactTestRenderer.ReactTestRenderer | undefined;
     ReactTestRenderer.act(() => {
       tree = ReactTestRenderer.create(
@@ -184,6 +236,39 @@ describe('MobileTabBar', () => {
     expect(
       hostNodesWithProps(tree!, { accessibilityLabel: '日志' }),
     ).toHaveLength(1);
+  });
+
+  test('announces the new tab label and stays quiet when the tab does not change', () => {
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      let tree: ReactTestRenderer.ReactTestRenderer | undefined;
+      ReactTestRenderer.act(() => {
+        tree = ReactTestRenderer.create(
+          <MobileTabBar
+            activeTab="dashboard"
+            onTabChange={jest.fn()}
+            showChannels
+          />,
+        );
+      });
+
+      pressTab(tree!, '日志');
+      expect(announce).toHaveBeenCalledTimes(1);
+      expect(announce).toHaveBeenCalledWith('日志');
+
+      pressTab(tree!, '密钥');
+      expect(announce).toHaveBeenCalledTimes(2);
+      expect(announce).toHaveBeenLastCalledWith('密钥');
+
+      // 按的本来就是当前页：不重复播报，避免读屏一直念同一句。
+      announce.mockClear();
+      pressTab(tree!, '看板');
+      expect(announce).not.toHaveBeenCalled();
+    } finally {
+      announce.mockRestore();
+    }
   });
 });
 
@@ -300,6 +385,58 @@ describe('MobileTabShell', () => {
     ).toHaveLength(1);
   });
 
+  test('hides parked screens from assistive technology, keeps the active one reachable', () => {
+    ReactTestRenderer.act(() => {
+      tree = ReactTestRenderer.create(<ShellHarness showChannels />);
+    });
+
+    pressTab(tree!, '密钥');
+
+    const active = screenNode(tree!, 'keys');
+    expect(active.props.accessibilityElementsHidden).toBe(false);
+    expect(active.props.importantForAccessibility).toBe('auto');
+
+    const parked = screenNode(tree!, 'dashboard');
+    expect(parked.props.accessibilityElementsHidden).toBe(true);
+    expect(parked.props.importantForAccessibility).toBe('no-hide-descendants');
+  });
+
+  test('puts the bottom safe area on the tab bar without padding the dashboard twice', () => {
+    mockInsets.bottom = 34;
+    const RealDashboardScreen: React.ComponentType<DashboardScreenProps> =
+      jest.requireActual('../src/components/DashboardScreen').default;
+
+    ReactTestRenderer.act(() => {
+      tree = ReactTestRenderer.create(
+        <MobileTabShell
+          activeTab="dashboard"
+          onTabChange={jest.fn()}
+          showChannels
+          renderScreen={tab =>
+            tab === 'dashboard' ? (
+              <RealDashboardScreen {...dashboardProps(makeSession(1, 1))} />
+            ) : null
+          }
+        />,
+      );
+    });
+
+    // 壳层不再吃底部安全区，标签栏自己吃饱，底色铺到 home indicator 底下。
+    const shell = hostNodeWithProps(tree!, { testID: 'mobile-tab-shell' });
+    expect(StyleSheet.flatten(shell.props.style).paddingBottom).toBeUndefined();
+
+    const bar = hostNodeWithProps(tree!, { accessibilityRole: 'tablist' });
+    const barStyle = StyleSheet.flatten(bar.props.style);
+    expect(barStyle.paddingBottom).toBe(34);
+    expect(barStyle.backgroundColor).toBe(colors.surface);
+
+    // 看板内容只留自己的视觉留白，没有被安全区再顶一次。
+    const scroll = tree!.root.findByType(ScrollView);
+    const contentStyle = StyleSheet.flatten(scroll.props.contentContainerStyle);
+    expect(contentStyle.paddingBottom).toBe(spacing.xl);
+    expect(contentStyle.paddingTop).toBe(spacing.lg);
+  });
+
   test('never renders or selects hidden channels and normalizes channels to dashboard', () => {
     const onTabChange = jest.fn();
     const onMount = jest.fn();
@@ -330,27 +467,73 @@ describe('App mobile tab integration', () => {
   let tree: ReactTestRenderer.ReactTestRenderer | undefined;
   const admin = makeSession(1, 10);
   const regularUser = makeSession(2, 1);
+  /** What `getSelf()` answers per relay: the live profile, not the stored snapshot. */
+  let liveUsers: Record<string, SelfUser>;
+  let fetchSpy: jest.SpyInstance;
 
-  function mockClient(): void {
-    (NewApiClient as unknown as jest.Mock).mockImplementation(
-      (baseUrl: string) => ({
-        getStatus: jest.fn().mockResolvedValue({}),
-        getSelf: jest
-          .fn()
-          .mockResolvedValue(
-            baseUrl === admin.baseUrl ? admin.user : regularUser.user,
-          ),
-        getTokens: jest.fn().mockResolvedValue([]),
-        getSelfLogStat: jest.fn().mockResolvedValue({}),
-        getQuotaDates: jest.fn().mockResolvedValue(null),
-        logout: jest.fn().mockResolvedValue(undefined),
-      }),
-    );
+  /** Every client method the dashboard (or a future tab) can reach the network with. */
+  const clientMethods = [
+    'getStatus',
+    'getSelf',
+    'getTokens',
+    'getSelfLogStat',
+    'getQuotaDates',
+    'getTokensPage',
+    'getUsageLogs',
+    'getChannels',
+  ] as const;
+  type ClientMethod = (typeof clientMethods)[number];
+  let clientSpies: Record<ClientMethod, jest.SpyInstance>;
+
+  function clientCallCounts(): number[] {
+    return clientMethods.map(method => clientSpies[method].mock.calls.length);
+  }
+
+  function installClientSpies(): void {
+    clientSpies = {
+      getStatus: jest
+        .spyOn(NewApiClient.prototype, 'getStatus')
+        .mockResolvedValue({} as NewApiStatus),
+      getSelf: jest
+        .spyOn(NewApiClient.prototype, 'getSelf')
+        .mockImplementation(function (this: unknown) {
+          const baseUrl =
+            (this as { baseUrlInput?: string }).baseUrlInput ?? '';
+          const liveUser = liveUsers[baseUrl];
+          return liveUser
+            ? Promise.resolve(liveUser)
+            : Promise.reject(new Error(`no self for ${baseUrl}`));
+        }),
+      getTokens: jest
+        .spyOn(NewApiClient.prototype, 'getTokens')
+        .mockResolvedValue([]),
+      getSelfLogStat: jest
+        .spyOn(NewApiClient.prototype, 'getSelfLogStat')
+        .mockResolvedValue({} as LogStat),
+      getQuotaDates: jest
+        .spyOn(NewApiClient.prototype, 'getQuotaDates')
+        .mockResolvedValue([]),
+      // 这三个属于 tabs 还没接的页面：一旦被调就是预取，测试里只记次数。
+      getTokensPage: jest
+        .spyOn(NewApiClient.prototype, 'getTokensPage')
+        .mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20 }),
+      getUsageLogs: jest
+        .spyOn(NewApiClient.prototype, 'getUsageLogs')
+        .mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20 }),
+      getChannels: jest
+        .spyOn(NewApiClient.prototype, 'getChannels')
+        .mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20 }),
+    };
   }
 
   beforeEach(() => {
     jest.clearAllMocks();
-    mockClient();
+    liveUsers = {
+      [admin.baseUrl]: admin.user as SelfUser,
+      [regularUser.baseUrl]: regularUser.user as SelfUser,
+    };
+    installClientSpies();
+    fetchSpy = jest.spyOn(globalThis, 'fetch');
     jest.mocked(migrateLegacyAccountStore).mockResolvedValue({
       secureWriteFailed: false,
       cleanupPending: false,
@@ -368,23 +551,36 @@ describe('App mobile tab integration', () => {
   afterEach(() => {
     ReactTestRenderer.act(() => tree?.unmount());
     tree = undefined;
+    jest.restoreAllMocks();
   });
 
-  test('does not request data when switching tabs', async () => {
+  test('does not prefetch any data when switching tabs', async () => {
     await ReactTestRenderer.act(async () => {
       tree = ReactTestRenderer.create(<App />);
       await drainMicrotasks();
     });
 
-    const requestsBeforeTabSwitch = (NewApiClient as unknown as jest.Mock).mock
-      .calls.length;
+    // 看板是真的通过这批原型方法加载过，后面的“零新增”才有意义。
+    expect(clientSpies.getStatus.mock.calls.length).toBeGreaterThan(0);
+    const before = clientCallCounts();
+    const fetchBefore = fetchSpy.mock.calls.length;
+
     pressTab(tree!, '密钥');
     pressTab(tree!, '日志');
+    pressTab(tree!, '渠道');
     pressTab(tree!, '看板');
 
-    expect((NewApiClient as unknown as jest.Mock).mock.calls.length).toBe(
-      requestsBeforeTabSwitch,
-    );
+    expect(clientCallCounts()).toEqual(before);
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+    // 微任务排空后也不许补上迟到的预取请求。
+    expect(clientCallCounts()).toEqual(before);
+    expect(fetchSpy).toHaveBeenCalledTimes(fetchBefore);
+
+    expect(clientSpies.getTokensPage).not.toHaveBeenCalled();
+    expect(clientSpies.getUsageLogs).not.toHaveBeenCalled();
+    expect(clientSpies.getChannels).not.toHaveBeenCalled();
   });
 
   test('remounts the shell and resets to dashboard when the account changes', async () => {
@@ -406,7 +602,7 @@ describe('App mobile tab integration', () => {
 
     await ReactTestRenderer.act(async () => {
       await tree!.root
-        .findByType(DashboardScreen)
+        .findByType(MockedDashboardScreen)
         .props.onSwitchAccount(accountIdOf(regularUser));
       await drainMicrotasks();
     });
@@ -422,5 +618,31 @@ describe('App mobile tab integration', () => {
     expect(
       hostNodesWithProps(tree!, { accessibilityLabel: '渠道' }),
     ).toHaveLength(0);
+  });
+
+  test('gates channels on the live self role instead of a stale session snapshot', async () => {
+    // 会话快照里还是普通用户，刷新后的 self 已经是管理员：以实时资料为准。
+    const staleSession = makeSession(3, 1);
+    const promotedUser = {
+      ...admin.user,
+      id: staleSession.user!.id,
+    } as SelfUser;
+    liveUsers[staleSession.baseUrl] = promotedUser;
+    jest.mocked(loadSession).mockResolvedValue(staleSession);
+    jest.mocked(listAccounts).mockResolvedValue([staleSession]);
+    jest.mocked(loadSessionById).mockImplementation(async () => ({
+      ...staleSession,
+      user: promotedUser,
+    }));
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+
+    expect(tree!.root.findByType(MobileTabShell).props.showChannels).toBe(true);
+    expect(
+      hostNodesWithProps(tree!, { accessibilityLabel: '渠道' }),
+    ).toHaveLength(1);
   });
 });

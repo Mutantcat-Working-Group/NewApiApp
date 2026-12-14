@@ -125,13 +125,17 @@ export default function DashboardScreen({
     );
   }
 
+  // 底部安全区由 MobileTabShell/MobileTabBar 负责，这里只留视觉留白，
+  // 否则滚到底的内容会被再顶起一个 home indicator 的高度。
+  const contentPadding = {
+    paddingTop: insets.top + spacing.lg,
+    paddingBottom: spacing.xl,
+  };
+
   return (
     <ScrollView
       style={styles.flex}
-      contentContainerStyle={[
-        styles.content,
-        { paddingTop: insets.top + spacing.lg, paddingBottom: insets.bottom + spacing.xl },
-      ]}
+      contentContainerStyle={[styles.content, contentPadding]}
       refreshControl={
         <RefreshControl refreshing={loading} onRefresh={onRefresh} tintColor={colors.primary} />
       }

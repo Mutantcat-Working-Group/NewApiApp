@@ -1,4 +1,11 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  AccessibilityInfo,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { colors, radius, spacing } from '../theme';
 
 export type MobileTab = 'dashboard' | 'keys' | 'logs' | 'channels';
@@ -16,22 +23,42 @@ const TABS: { id: MobileTab; label: string }[] = [
   { id: 'channels', label: '渠道' },
 ];
 
+/**
+ * 安全区归属：底部安全区归标签栏（不是外层 MobileTabShell）。给自己加
+ * paddingBottom，标签栏底色才能一直铺到 home indicator 底下，同时内容区
+ * 只按自己的视觉留白收尾，不会和壳层重复内缩。顶部安全区不在这里处理。
+ */
 export default function MobileTabBar({
   activeTab,
   onTabChange,
   showChannels,
 }: MobileTabBarProps) {
+  const insets = useSafeAreaInsets();
+
+  function selectTab(tab: { id: MobileTab; label: string }) {
+    if (tab.id === activeTab) {
+      return;
+    }
+    // 读屏用户按下 tab 后没有整页刷新的反馈，这里主动播报一次新页名字。
+    AccessibilityInfo.announceForAccessibility(tab.label);
+    onTabChange(tab.id);
+  }
+
   return (
-    <View accessibilityRole="tablist" style={styles.bar}>
+    <View
+      testID="mobile-tab-bar"
+      accessibilityRole="tablist"
+      style={[styles.bar, { paddingBottom: insets.bottom }]}
+    >
       {TABS.filter(tab => showChannels || tab.id !== 'channels').map(tab => {
         const selected = tab.id === activeTab;
         return (
           <Pressable
             key={tab.id}
-            accessibilityRole="button"
+            accessibilityRole="tab"
             accessibilityLabel={tab.label}
             accessibilityState={{ selected }}
-            onPress={() => onTabChange(tab.id)}
+            onPress={() => selectTab(tab)}
             style={({ pressed }) => [styles.tab, pressed && styles.pressed]}
             testID={`mobile-tab-${tab.id}`}
           >

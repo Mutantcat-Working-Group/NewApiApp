@@ -554,33 +554,49 @@ describe('App mobile tab integration', () => {
     jest.restoreAllMocks();
   });
 
-  test('does not prefetch any data when switching tabs', async () => {
+  test('only the opened tab loads data, and never past page 1', async () => {
     await ReactTestRenderer.act(async () => {
       tree = ReactTestRenderer.create(<App />);
       await drainMicrotasks();
     });
 
-    // 看板是真的通过这批原型方法加载过，后面的“零新增”才有意义。
+    // 看板是真的通过这批原型方法加载过，后面的对比才有意义。
     expect(clientSpies.getStatus.mock.calls.length).toBeGreaterThan(0);
+    expect(clientSpies.getTokensPage).not.toHaveBeenCalled();
     const before = clientCallCounts();
     const fetchBefore = fetchSpy.mock.calls.length;
 
     pressTab(tree!, '密钥');
-    pressTab(tree!, '日志');
-    pressTab(tree!, '渠道');
-    pressTab(tree!, '看板');
-
-    expect(clientCallCounts()).toEqual(before);
     await ReactTestRenderer.act(async () => {
       await drainMicrotasks();
     });
-    // 微任务排空后也不许补上迟到的预取请求。
-    expect(clientCallCounts()).toEqual(before);
-    expect(fetchSpy).toHaveBeenCalledTimes(fetchBefore);
+    // 第一次打开密钥页只拉第 1 页（20 条），不自动补齐后续页。
+    expect(clientSpies.getTokensPage).toHaveBeenCalledTimes(1);
+    expect(clientSpies.getTokensPage).toHaveBeenCalledWith(1, 20);
 
-    expect(clientSpies.getTokensPage).not.toHaveBeenCalled();
+    pressTab(tree!, '日志');
+    pressTab(tree!, '渠道');
+    pressTab(tree!, '看板');
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+
+    // 日志/渠道还是占位页，切换它们不该发出任何请求。
     expect(clientSpies.getUsageLogs).not.toHaveBeenCalled();
     expect(clientSpies.getChannels).not.toHaveBeenCalled();
+
+    // 切回密钥时屏幕仍然挂载：不重新加载，也不补下一页。
+    pressTab(tree!, '密钥');
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+
+    // 除了密钥页自己的第 1 页，其余客户端调用次数一点没涨。
+    const expected = clientMethods.map((method, index) =>
+      method === 'getTokensPage' ? 1 : before[index],
+    );
+    expect(clientCallCounts()).toEqual(expected);
+    expect(fetchSpy).toHaveBeenCalledTimes(fetchBefore);
   });
 
   test('remounts the shell and resets to dashboard when the account changes', async () => {

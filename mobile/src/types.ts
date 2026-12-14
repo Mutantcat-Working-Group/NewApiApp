@@ -86,6 +86,8 @@ export type TokenItem = {
   used_quota?: number;
   unlimited_quota: boolean;
   model_limits_enabled: boolean;
+  /** 新版本 new-api 会返回令牌所属分组；老版本没有这个字段。 */
+  group?: string;
 };
 
 export type TokenPayload = {

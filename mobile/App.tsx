@@ -9,6 +9,7 @@ import { AppState, StatusBar, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import DashboardScreen from './src/components/DashboardScreen';
 import type { DashboardScreenProps } from './src/components/DashboardScreen';
+import KeysScreen from './src/components/KeysScreen';
 import LoginForm from './src/components/LoginForm';
 import MobileTabShell from './src/components/MobileTabShell';
 import type { MobileTab } from './src/components/MobileTabBar';
@@ -79,8 +80,7 @@ function errorMessageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-const TAB_PLACEHOLDERS: Record<Exclude<MobileTab, 'dashboard'>, string> = {
-  keys: '密钥管理即将上线',
+const TAB_PLACEHOLDERS: Record<'logs' | 'channels', string> = {
   logs: '日志查询即将上线',
   channels: '渠道管理即将上线',
 };
@@ -103,6 +103,10 @@ function MobileDashboard(props: DashboardScreenProps) {
       renderScreen={tab => {
         if (tab === 'dashboard') {
           return <DashboardScreen {...props} />;
+        }
+        if (tab === 'keys') {
+          // 密钥页自己管分页、刷新和缓存回退，只在第一次切到这个 tab 时挂载。
+          return <KeysScreen session={props.session} />;
         }
         return (
           <View style={styles.placeholder}>

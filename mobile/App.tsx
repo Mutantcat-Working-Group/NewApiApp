@@ -50,6 +50,15 @@ type DashboardSnapshot = {
 
 const SNAPSHOT_NAME = 'dashboard';
 
+/**
+ * 落盘前去掉令牌的明文 key。看板缓存是 AsyncStorage 里的明文 JSON，
+ * 留着一串复制即用的凭据只为了让卡片显示打了码的 key，不值得；
+ * 内存里的展示状态仍然保留 key，只有缓存这份副本被剥掉。
+ */
+function withoutTokenKeys(tokens: TokenItem[] | undefined): TokenItem[] {
+  return (tokens ?? []).map(token => ({ ...token, key: '' }));
+}
+
 function mergeSecureStorageStatus(
   previous: SecureStorageMigrationStatus,
   migrated: SecureStorageMigrationStatus,
@@ -235,7 +244,8 @@ function AppContent() {
           setUser(cached.data.user);
           setLogStat(cached.data.logStat);
           setQuotaDates(cached.data.quotaDates ?? null);
-          setTokens(cached.data.tokens);
+          // 旧版本缓存里可能还留着明文 key：读回来也先剥掉，卡片显示 “-”。
+          setTokens(withoutTokenKeys(cached.data.tokens));
           setDataSavedAt(cached.savedAt);
         }
       }
@@ -283,7 +293,8 @@ function AppContent() {
           user: nextUser,
           logStat: nextStat,
           quotaDates: nextQuotaDates,
-          tokens: nextTokens,
+          // 缓存副本剥掉明文 key：界面用的是内存里的 nextTokens，不受影响。
+          tokens: withoutTokenKeys(nextTokens),
         });
         // Merge into whatever is stored now: a refresh triggered by one of the
         // requests above may have rotated the tokens, and this snapshot is stale.

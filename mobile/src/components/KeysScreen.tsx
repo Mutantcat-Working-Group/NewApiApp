@@ -171,6 +171,12 @@ export default function KeysScreen({ session }: KeysScreenProps) {
   const generationRef = useRef(0);
   /** 复制请求的同步闩：连点两下只发一次 getTokenKey。 */
   const copyingRef = useRef<number | null>(null);
+  /**
+   * 开关/删除的同步闩。`mutating` 这个 state 要等下一次提交才生效，
+   * 同一帧里的第二下按压看不见它，只有同步闩能挡下来。
+   * 记录闩的持有者是哪个 scope：换账号后旧请求的收尾不能替新账号放行。
+   */
+  const mutatingRef = useRef<KeyScope | null>(null);
 
   const [items, setItems] = useState<TokenItem[]>([]);
   const [page, setPage] = useState(0);
@@ -346,6 +352,9 @@ export default function KeysScreen({ session }: KeysScreenProps) {
     // 换账号就是换一代：旧账号的在飞请求从此作废。
     invalidate();
     copyingRef.current = null;
+    // 旧账号的动作收尾时 scope 已经变了，它不会再清这些状态：
+    // 必须在这里复位，否则新账号的按钮会一直停在禁用态。
+    mutatingRef.current = null;
     applyItems([]);
     setPage(0);
     setTotal(0);
@@ -355,6 +364,9 @@ export default function KeysScreen({ session }: KeysScreenProps) {
     setForbidden(false);
     setFormOpen(false);
     setCopyingId(null);
+    setMutating(false);
+    setLoadingMore(false);
+    setRefreshing(false);
     setInitialLoading(true);
     void loadPage(scope, 1, 'initial');
     return () => {
@@ -460,9 +472,11 @@ export default function KeysScreen({ session }: KeysScreenProps) {
 
   async function toggleStatus(item: TokenItem) {
     const target = currentScope();
-    if (!target || forbidden) {
+    // 闩在 await 之前同步落位：同一帧里的第二下按压走不到发请求那一步。
+    if (!target || forbidden || mutatingRef.current !== null) {
       return;
     }
+    mutatingRef.current = target;
     const nextStatus = item.status === 1 ? 2 : 1;
     setMutating(true);
     try {
@@ -483,6 +497,10 @@ export default function KeysScreen({ session }: KeysScreenProps) {
       }
       handleActionError(cause, '切换状态失败');
     } finally {
+      // 只有闩的持有者能解开它：换账号后旧请求收尾不能放行新账号的第二下。
+      if (mutatingRef.current === target) {
+        mutatingRef.current = null;
+      }
       if (scopeRef.current === target) {
         setMutating(false);
       }
@@ -491,9 +509,10 @@ export default function KeysScreen({ session }: KeysScreenProps) {
 
   async function removeToken(item: TokenItem) {
     const target = currentScope();
-    if (!target || forbidden) {
+    if (!target || forbidden || mutatingRef.current !== null) {
       return;
     }
+    mutatingRef.current = target;
     setMutating(true);
     try {
       await target.client.deleteToken(item.id);
@@ -510,6 +529,9 @@ export default function KeysScreen({ session }: KeysScreenProps) {
       }
       handleActionError(cause, '删除失败');
     } finally {
+      if (mutatingRef.current === target) {
+        mutatingRef.current = null;
+      }
       if (scopeRef.current === target) {
         setMutating(false);
       }
@@ -517,7 +539,8 @@ export default function KeysScreen({ session }: KeysScreenProps) {
   }
 
   function confirmDelete(item: TokenItem) {
-    if (forbidden || mutating) {
+    // 同一帧里刚发起的动作还没提交 state：同步闩一起看，别再弹一个确认框。
+    if (forbidden || mutating || mutatingRef.current !== null) {
       return;
     }
     Alert.alert(
@@ -617,16 +640,18 @@ export default function KeysScreen({ session }: KeysScreenProps) {
             style={[styles.banner, styles.bannerDanger]}
             testID="keys-forbidden"
           >
-            <Text
-              style={styles.bannerDangerTitle}
+            {/* 播报范围盖住标题和原因：只播标题会让读屏用户听不到为什么被拒。 */}
+            <View
+              style={styles.bannerBody}
+              testID="keys-forbidden-live"
               accessibilityRole="alert"
               accessibilityLiveRegion="polite"
             >
-              站点拒绝访问
-            </Text>
-            <Text style={styles.bannerText}>
-              当前账号没有密钥管理权限，写操作已禁用。
-            </Text>
+              <Text style={styles.bannerDangerTitle}>站点拒绝访问</Text>
+              <Text style={styles.bannerText}>
+                当前账号没有密钥管理权限，写操作已禁用。
+              </Text>
+            </View>
           </View>
         ) : null}
 
@@ -635,14 +660,17 @@ export default function KeysScreen({ session }: KeysScreenProps) {
             style={[styles.banner, styles.bannerWarning]}
             testID="keys-notice"
           >
-            <Text
-              style={styles.bannerWarningTitle}
+            {/* 标题、降级原因和重试提示一起播报；“重试”按钮留在播报区外，
+                仍是独立的可聚焦控件。 */}
+            <View
+              style={styles.bannerBody}
+              testID="keys-notice-live"
               accessibilityRole="alert"
               accessibilityLiveRegion="polite"
             >
-              已降级显示
-            </Text>
-            <Text style={styles.bannerText}>{notice}</Text>
+              <Text style={styles.bannerWarningTitle}>已降级显示</Text>
+              <Text style={styles.bannerText}>{notice}</Text>
+            </View>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="重试加载密钥列表"
@@ -880,6 +908,9 @@ const styles = StyleSheet.create({
   banner: {
     borderRadius: radius.sm,
     padding: spacing.md,
+    gap: 2,
+  },
+  bannerBody: {
     gap: 2,
   },
   bannerDanger: {

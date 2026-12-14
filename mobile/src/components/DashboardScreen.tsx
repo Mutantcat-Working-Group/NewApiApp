@@ -63,7 +63,11 @@ function degradeText(dataSavedAt: number | null, rateLimit: RateLimitStatus | nu
   return parts.join('；');
 }
 
-function maskKey(key: string): string {
+/** 降级模式下缓存里没有 key：显示 “-”，不要显示空白让人以为字段丢了。 */
+function maskKey(key: string | undefined): string {
+  if (!key) {
+    return '-';
+  }
   if (key.length <= 12) {
     return key;
   }

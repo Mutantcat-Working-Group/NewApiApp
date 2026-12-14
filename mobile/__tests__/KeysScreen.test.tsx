@@ -586,6 +586,138 @@ test('切账号后旧账号写操作的失败不再冒错误提示', async () =>
   expect(tree.root.findAllByProps({ testID: 'keys-error' })).toHaveLength(0);
 });
 
+test('切账号会清掉上一轮动作留下的禁用态，新账号可以继续操作', async () => {
+  mockTokensPage(page([token({ id: 5, name: 'A', status: 1 })], 1));
+  const oldToggle = deferred<void>();
+  const newToggle = deferred<void>();
+  apiMock.__config.updateTokenStatus = () => oldToggle.promise;
+  const tree = render();
+  await flush();
+
+  await ReactTestRenderer.act(async () => {
+    tree.root.findByProps({ accessibilityLabel: '停用 A' }).props.onPress();
+  });
+  expect(client().updateTokenStatus).toHaveBeenCalledTimes(1);
+  // 旧账号的动作还在飞：写操作全体禁用。
+  expect(
+    tree.root.findByProps({ testID: 'keys-create' }).props.accessibilityState
+      .disabled,
+  ).toBe(true);
+  expect(
+    tree.root.findByProps({ accessibilityLabel: '停用 A' }).props
+      .accessibilityState.disabled,
+  ).toBe(true);
+
+  const other: StoredSession = { ...session, baseUrl: 'https://other.example' };
+  mockTokensPage(page([token({ id: 7, name: 'B', status: 1 })], 1));
+  await ReactTestRenderer.act(async () => {
+    tree.update(<KeysScreen session={other} />);
+  });
+  await flush();
+
+  // 新账号的三个写入口都必须是可用的：旧动作的收尾不会再清这些状态。
+  expect(
+    tree.root.findByProps({ testID: 'keys-create' }).props.accessibilityState
+      .disabled,
+  ).toBe(false);
+  expect(
+    tree.root.findByProps({ accessibilityLabel: '停用 B' }).props
+      .accessibilityState.disabled,
+  ).toBe(false);
+  expect(
+    tree.root.findByProps({ accessibilityLabel: '删除 B' }).props
+      .accessibilityState.disabled,
+  ).toBe(false);
+
+  // 闩也跟着复位：新账号的切换真的发得出去。
+  apiMock.__config.updateTokenStatus = () => newToggle.promise;
+  await ReactTestRenderer.act(async () => {
+    tree.root.findByProps({ accessibilityLabel: '停用 B' }).props.onPress();
+  });
+  const newClient = apiMock.__clients[1];
+  expect(newClient.updateTokenStatus).toHaveBeenCalledTimes(1);
+  expect(newClient.updateTokenStatus).toHaveBeenCalledWith(7, 2);
+
+  // 旧账号的请求最后才落地：它既不能解新账号的闩，也不能改新账号的界面。
+  await ReactTestRenderer.act(async () => {
+    oldToggle.resolve();
+  });
+  // 新账号的动作还在飞：旧请求的收尾不能替它放行第二次。
+  await ReactTestRenderer.act(async () => {
+    tree.root.findByProps({ accessibilityLabel: '停用 B' }).props.onPress();
+  });
+  expect(newClient.updateTokenStatus).toHaveBeenCalledTimes(1);
+
+  await ReactTestRenderer.act(async () => {
+    newToggle.resolve();
+  });
+  expect(
+    tree.root.findByProps({ accessibilityLabel: '启用 B' }).props
+      .accessibilityState.disabled,
+  ).toBe(false);
+  expect(textsOf(tree)).toContain('B');
+});
+
+test('同一帧连点停用只发一次状态更新，闩在收尾后复位', async () => {
+  mockTokensPage(page([token({ id: 5, name: 'A', status: 1 })], 1));
+  const togglePending = deferred<void>();
+  apiMock.__config.updateTokenStatus = () => togglePending.promise;
+  const screen = render();
+  await flush();
+
+  // 两次按压发生在同一帧：state 还没提交，只有同步闩能挡住第二次。
+  await ReactTestRenderer.act(async () => {
+    const button = screen.root.findByProps({ accessibilityLabel: '停用 A' });
+    button.props.onPress();
+    button.props.onPress();
+  });
+
+  expect(client().updateTokenStatus).toHaveBeenCalledTimes(1);
+  expect(client().updateTokenStatus).toHaveBeenCalledWith(5, 2);
+
+  await ReactTestRenderer.act(async () => {
+    togglePending.resolve();
+  });
+
+  // 闩复位后还能再点一次：状态已经翻转成“启用”。
+  apiMock.__config.updateTokenStatus = () => Promise.resolve(undefined);
+  await press(screen, '启用 A');
+  expect(client().updateTokenStatus).toHaveBeenCalledTimes(2);
+  expect(client().updateTokenStatus).toHaveBeenLastCalledWith(5, 1);
+});
+
+test('删除动作同样只发一次请求', async () => {
+  mockTokensPage(page([token({ id: 9, name: 'A' })], 1));
+  const deletePending = deferred<void>();
+  apiMock.__config.deleteToken = () => deletePending.promise;
+  const screen = render();
+  await flush();
+
+  const alertSpy = jest
+    .spyOn(Alert, 'alert')
+    .mockImplementation(() => undefined);
+  await press(screen, '删除 A');
+  const buttons = alertSpy.mock.calls[0][2] as
+    | Array<{ style?: string; onPress?: () => void }>
+    | undefined;
+  const confirm = buttons?.find(button => button.style === 'destructive');
+  expect(confirm).toBeDefined();
+
+  // 确认按两下（同一帧）：同步闩保证只有一次删除请求。
+  await ReactTestRenderer.act(async () => {
+    confirm?.onPress?.();
+    confirm?.onPress?.();
+  });
+  expect(client().deleteToken).toHaveBeenCalledTimes(1);
+  expect(client().deleteToken).toHaveBeenCalledWith(9);
+
+  await ReactTestRenderer.act(async () => {
+    deletePending.resolve();
+  });
+  expect(textsOf(screen)).not.toContain('A');
+  alertSpy.mockRestore();
+});
+
 test('第 1 页缓存只留展示字段，明文 key 不落盘', async () => {
   mockTokensPage(
     page([token({ id: 4, name: 'A', key: 'sk-plaintext-secret-123456' })], 1),
@@ -620,16 +752,25 @@ test('提示横幅用 alert/live-region 播报，两个“重试”按钮标签�
   const screen = render();
   await flush();
 
-  // 提示在文本节点上播报；横幅容器保持可穿透，里面的“重试”按钮还能被读屏点到。
+  // 播报区是包住标题和原因的容器：读屏一次把“为什么降级”念完。
   const notice = screen.root.findByProps({ testID: 'keys-notice' });
-  const alerting = notice
+  const live = screen.root.findByProps({ testID: 'keys-notice-live' });
+  expect(live.props.accessibilityRole).toBe('alert');
+  expect(live.props.accessibilityLiveRegion).toBe('polite');
+  const liveText = live
     .findAllByType(Text)
-    .filter(node => node.props.accessibilityRole === 'alert');
-  expect(alerting.length).toBeGreaterThan(0);
-  expect(alerting[0].props.accessibilityLiveRegion).toBe('polite');
+    .map(node => [node.props.children].flat(Infinity).join(''))
+    .join('\n');
+  expect(liveText).toContain('已降级显示');
+  expect(liveText).toContain('站点请求频率已到上限');
+  expect(liveText).toContain('9 秒后重试');
 
+  // 重试按钮留在播报区外：不会被当成一段朗读文本吞掉。
   expect(
-    screen.root.findAllByProps({ accessibilityLabel: '重试加载密钥列表' }).length,
+    live.findAllByProps({ accessibilityLabel: '重试加载密钥列表' }),
+  ).toHaveLength(0);
+  expect(
+    notice.findAllByProps({ accessibilityLabel: '重试加载密钥列表' }).length,
   ).toBeGreaterThan(0);
   expect(
     screen.root.findAllByProps({ accessibilityLabel: '重新加载密钥列表' })
@@ -639,6 +780,22 @@ test('提示横幅用 alert/live-region 播报，两个“重试”按钮标签�
   expect(screen.root.findAllByProps({ accessibilityLabel: '重试' })).toHaveLength(
     0,
   );
+});
+
+test('403 横幅的播报区包含原因文案，不只是标题', async () => {
+  mockTokensPage(Promise.reject(new Error('403 Forbidden')));
+  const screen = render();
+  await flush();
+
+  const live = screen.root.findByProps({ testID: 'keys-forbidden-live' });
+  expect(live.props.accessibilityRole).toBe('alert');
+  expect(live.props.accessibilityLiveRegion).toBe('polite');
+  const liveText = live
+    .findAllByType(Text)
+    .map(node => [node.props.children].flat(Infinity).join(''))
+    .join('\n');
+  expect(liveText).toContain('站点拒绝访问');
+  expect(liveText).toContain('当前账号没有密钥管理权限，写操作已禁用。');
 });
 
 test('复制结果横幅同样通过 alert 播报', async () => {

@@ -142,7 +142,9 @@ test('额度只接受非负安全整数：1e3、0x10、1.5 都拒绝', async () 
 
     expect(onSubmit).not.toHaveBeenCalled();
     expect(textsOf(tree)).toContain('请输入有效的剩余额度（非负整数）');
-    tree.unmount();
+    ReactTestRenderer.act(() => {
+      tree.unmount();
+    });
   }
 });
 

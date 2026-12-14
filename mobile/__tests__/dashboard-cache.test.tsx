@@ -1,0 +1,210 @@
+import React from 'react';
+import { Text } from 'react-native';
+import ReactTestRenderer from 'react-test-renderer';
+import App from '../App';
+import DashboardScreen from '../src/components/DashboardScreen';
+import {
+  NewApiClient,
+  accountIdOf,
+  listAccounts,
+  loadSession,
+  loadSessionById,
+  migrateLegacyAccountStore,
+  setActiveAccount,
+} from '../src/api';
+import type { StoredSession } from '../src/api';
+import { cacheKey, readCache, writeCache } from '../src/cache';
+import type { TokenItem } from '../src/types';
+
+/**
+ * 看板快照的落盘契约：缓存是为了限流时还能看到上一次的数据，
+ * 不值得为它把整串可复制的令牌 key 写在 AsyncStorage 明文里。
+ * 展示状态保留 key，只有缓存副本被剥掉；降级读回时卡片显示 “-”。
+ */
+
+jest.mock('react-native-safe-area-context', () => ({
+  SafeAreaProvider: ({ children }: { children: React.ReactNode }) => children,
+  useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
+  initialWindowMetrics: null,
+}));
+
+jest.mock('@react-native-async-storage/async-storage', () => ({
+  getItem: jest.fn(() => Promise.resolve(null)),
+  setItem: jest.fn(() => Promise.resolve()),
+  removeItem: jest.fn(() => Promise.resolve()),
+}));
+
+jest.mock('../src/cache', () => ({
+  ...jest.requireActual('../src/cache'),
+  readCache: jest.fn(async () => null),
+  writeCache: jest.fn(async () => undefined),
+  clearCachePrefix: jest.fn(async () => undefined),
+}));
+
+jest.mock('../src/api', () => {
+  const actual = jest.requireActual('../src/api');
+  return {
+    ...actual,
+    NewApiClient: jest.fn(),
+    loadSession: jest.fn(),
+    listAccounts: jest.fn(),
+    loadSessionById: jest.fn(),
+    migrateLegacyAccountStore: jest.fn(),
+    setActiveAccount: jest.fn(),
+  };
+});
+
+const PLAINTEXT_KEY = 'sk-plaintext-secret-1234567890';
+
+const session: StoredSession = {
+  baseUrl: 'https://relay.example',
+  access_token: 'access-token',
+  access_expires_at: 4_000_000_000,
+  user: {
+    id: 1,
+    username: 'tester',
+    display_name: 'Tester',
+  } as StoredSession['user'],
+};
+
+function token(overrides: Partial<TokenItem> = {}): TokenItem {
+  return {
+    id: 4,
+    name: '生产密钥',
+    key: PLAINTEXT_KEY,
+    status: 1,
+    created_time: 0,
+    accessed_time: 0,
+    expired_time: 0,
+    remain_quota: 500000,
+    unlimited_quota: false,
+    model_limits_enabled: false,
+    group: 'vip',
+    ...overrides,
+  };
+}
+
+/** 缓存的看板快照形状；测试只关心 tokens 这一段。 */
+type CachedSnapshot = {
+  status: unknown;
+  user: unknown;
+  logStat: unknown;
+  quotaDates: unknown;
+  tokens: TokenItem[];
+};
+
+function cachedSnapshots(): CachedSnapshot[] {
+  return jest
+    .mocked(writeCache)
+    .mock.calls.map(([, data]) => data as CachedSnapshot)
+    .filter(
+      data => Boolean(data) && Array.isArray((data as CachedSnapshot).tokens),
+    );
+}
+
+function textsOf(tree: ReactTestRenderer.ReactTestRenderer): string[] {
+  return tree.root
+    .findAllByType(Text)
+    .map(node => [node.props.children].flat(Infinity).join(''));
+}
+
+function mockClient(tokens: TokenItem[]): void {
+  (NewApiClient as unknown as jest.Mock).mockImplementation(() => ({
+    getStatus: jest.fn().mockResolvedValue({}),
+    getSelf: jest.fn().mockResolvedValue(session.user),
+    getTokens: jest.fn().mockResolvedValue(tokens),
+    getSelfLogStat: jest.fn().mockResolvedValue({}),
+    getQuotaDates: jest.fn().mockResolvedValue(null),
+    logout: jest.fn().mockResolvedValue(undefined),
+  }));
+}
+
+function mockStalledClient(): void {
+  const stall = () => new Promise<never>(() => undefined);
+  (NewApiClient as unknown as jest.Mock).mockImplementation(() => ({
+    getStatus: stall,
+    getSelf: stall,
+    getTokens: stall,
+    getSelfLogStat: stall,
+    getQuotaDates: stall,
+    logout: jest.fn().mockResolvedValue(undefined),
+  }));
+}
+
+describe('dashboard snapshot cache', () => {
+  let tree: ReactTestRenderer.ReactTestRenderer | undefined;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.mocked(writeCache).mockImplementation(async () => undefined);
+    jest.mocked(readCache).mockResolvedValue(null);
+    jest.mocked(loadSession).mockResolvedValue(session);
+    jest.mocked(listAccounts).mockResolvedValue([session]);
+    jest.mocked(loadSessionById).mockResolvedValue(session);
+    jest.mocked(migrateLegacyAccountStore).mockResolvedValue({
+      secureWriteFailed: false,
+      cleanupPending: false,
+    });
+    jest.mocked(setActiveAccount).mockResolvedValue(session);
+  });
+
+  afterEach(() => {
+    ReactTestRenderer.act(() => tree?.unmount());
+    tree = undefined;
+  });
+
+  async function renderApp(): Promise<void> {
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+    });
+    for (let index = 0; index < 20; index += 1) {
+      await ReactTestRenderer.act(async () => {
+        await Promise.resolve();
+      });
+    }
+  }
+
+  test('落盘前剥掉明文 key，界面上的展示数据仍然带着 key', async () => {
+    mockClient([token()]);
+
+    await renderApp();
+
+    // 展示态照旧：卡片还要用它显示打码后的 key。
+    const dashboard = tree!.root.findByType(DashboardScreen);
+    expect(dashboard.props.tokens[0].key).toBe(PLAINTEXT_KEY);
+
+    const snapshots = cachedSnapshots();
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0].tokens[0].name).toBe('生产密钥');
+    expect(snapshots[0].tokens[0].key).toBe('');
+    expect(JSON.stringify(snapshots[0])).not.toContain(PLAINTEXT_KEY);
+    // 缓存仍然按账号隔离：换账号读不到别人的快照。
+    expect(jest.mocked(writeCache).mock.calls[0][0]).toBe(
+      cacheKey(accountIdOf(session), 'dashboard'),
+    );
+  });
+
+  test('降级读回旧缓存时也不回显明文 key，卡片显示 “-”', async () => {
+    jest.mocked(readCache).mockResolvedValue({
+      savedAt: Date.now(),
+      data: {
+        status: null,
+        user: null,
+        logStat: null,
+        quotaDates: null,
+        // 旧版本缓存里可能还留着明文 key。
+        tokens: [token()],
+      },
+    });
+    // 本轮请求一直不返回：界面只能靠缓存铺底。
+    mockStalledClient();
+
+    await renderApp();
+
+    const dashboard = tree!.root.findByType(DashboardScreen);
+    expect(dashboard.props.tokens).toHaveLength(1);
+    expect(dashboard.props.tokens[0].name).toBe('生产密钥');
+    expect(dashboard.props.tokens[0].key).toBe('');
+    expect(textsOf(tree!)).toContain('-');
+  });
+});

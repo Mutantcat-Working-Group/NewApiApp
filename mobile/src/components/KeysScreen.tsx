@@ -43,9 +43,12 @@ type KeyScope = {
   client: NewApiClient;
 };
 
+/** 在飞请求连同它所属的 generation 一起记账，跨代一律不复用。 */
 type Flight = {
   scope: KeyScope;
   page: number;
+  generation: number;
+  mode: LoadMode;
   promise: Promise<PageResult<TokenItem>>;
 };
 
@@ -94,16 +97,41 @@ function appendItems(current: TokenItem[], incoming: TokenItem[]): TokenItem[] {
   return [...current, ...incoming.filter(item => !seen.has(item.id))];
 }
 
+/**
+ * 缓存白名单：只保留卡片展示要用的字段。明文 key 是复制时才单独取的，
+ * 既不能落盘，也不能从旧缓存里被回显。
+ */
+function withoutPlaintextKey(item: TokenItem): TokenItem {
+  return {
+    key: '',
+    id: item.id,
+    name: item.name,
+    status: item.status,
+    created_time: item.created_time,
+    accessed_time: item.accessed_time,
+    expired_time: item.expired_time,
+    remain_quota: item.remain_quota,
+    used_quota: item.used_quota,
+    unlimited_quota: item.unlimited_quota,
+    model_limits_enabled: item.model_limits_enabled,
+    group: item.group,
+  };
+}
+
 function degradedText(
   savedAt: number | null,
   retryAfterMs: number | null,
+  hasData: boolean,
 ): string {
   const parts = ['站点请求频率已到上限'];
-  parts.push(
-    savedAt === null
-      ? '已保留当前数据'
-      : `显示的是 ${formatCacheAge(savedAt)}缓存的数据`,
-  );
+  if (!hasData) {
+    // 没有数据也没有缓存：不能说“已保留当前数据”。
+    parts.push('暂时没有可显示的数据');
+  } else if (savedAt === null) {
+    parts.push('已保留当前数据');
+  } else {
+    parts.push(`显示的是 ${formatCacheAge(savedAt)}缓存的数据`);
+  }
   const seconds = retryAfterMs ? Math.ceil(retryAfterMs / 1000) : null;
   parts.push(seconds ? `约 ${seconds} 秒后重试` : '稍后重试');
   return parts.join('，');
@@ -117,8 +145,11 @@ export type KeysScreenProps = {
  * 密钥管理页。请求预算规则：
  * - 每个挂载实例只建一个客户端，用一个 AbortController 统一取消；
  * - 挂载只拉第 1 页，翻页必须手动点“加载更多”；
- * - 刷新、开关、删除、新建之后只重拉第 1 页；
- * - 同一页在飞行中的请求直接复用，切账号/卸载后的迟到响应一律丢弃。
+ * - 下拉刷新、新建成功之后只重拉第 1 页；
+ * - 开关和删除只改本地列表（服务端已经确认），不再回拉第 1 页；
+ * - 一页返回的行数少于 PAGE_SIZE 就夹住 total，翻页到此为止；
+ * - 只有同一代（generation）里同一页的在飞请求才复用；换账号、下拉刷新、
+ *   任何写操作都会推进 generation，旧一代的迟到响应一律丢弃。
  */
 export default function KeysScreen({ session }: KeysScreenProps) {
   const insets = useSafeAreaInsets();
@@ -136,6 +167,10 @@ export default function KeysScreen({ session }: KeysScreenProps) {
 
   const scopeRef = useRef<KeyScope | null>(null);
   const flightRef = useRef<Flight | null>(null);
+  /** 每个“重新开始”的时点推进一次：旧一代的响应再晚到也不能改界面。 */
+  const generationRef = useRef(0);
+  /** 复制请求的同步闩：连点两下只发一次 getTokenKey。 */
+  const copyingRef = useRef<number | null>(null);
 
   const [items, setItems] = useState<TokenItem[]>([]);
   const [page, setPage] = useState(0);
@@ -149,22 +184,45 @@ export default function KeysScreen({ session }: KeysScreenProps) {
   const [feedback, setFeedback] = useState('');
   const [forbidden, setForbidden] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
+  const [copyingId, setCopyingId] = useState<number | null>(null);
 
   const itemsRef = useRef<TokenItem[]>([]);
-  useEffect(() => {
-    itemsRef.current = items;
-  }, [items]);
+
+  /** 替换列表时必须同步刷新 ref：429 的空列表判断不能落后一次提交。 */
+  const applyItems = useCallback((next: TokenItem[]) => {
+    itemsRef.current = next;
+    setItems(next);
+  }, []);
+
+  /** 推进 generation：之前所有在飞请求从此刻起都作废。 */
+  const invalidate = useCallback(() => {
+    generationRef.current += 1;
+    return generationRef.current;
+  }, []);
 
   const loadPage = useCallback(
     async (target: KeyScope, nextPage: number, mode: LoadMode) => {
-      const isStale = () => scopeRef.current !== target;
+      const generation = generationRef.current;
+      const isStale = () =>
+        scopeRef.current !== target || generationRef.current !== generation;
       const request = () => {
         const flight = flightRef.current;
-        if (flight && flight.scope === target && flight.page === nextPage) {
+        if (
+          flight &&
+          flight.scope === target &&
+          flight.page === nextPage &&
+          flight.generation === generation
+        ) {
           return flight.promise;
         }
         const promise = target.client.getTokensPage(nextPage, PAGE_SIZE);
-        const entry: Flight = { scope: target, page: nextPage, promise };
+        const entry: Flight = {
+          scope: target,
+          page: nextPage,
+          generation,
+          mode,
+          promise,
+        };
         flightRef.current = entry;
         const settle = () => {
           if (flightRef.current === entry) {
@@ -194,22 +252,29 @@ export default function KeysScreen({ session }: KeysScreenProps) {
         if (isStale()) {
           return;
         }
-        const nextItems = result.items ?? [];
-        const nextTotal =
-          typeof result.total === 'number' ? result.total : nextItems.length;
-        setItems(current =>
-          mode === 'more' ? appendItems(current, nextItems) : nextItems,
-        );
+        const pageItems = result.items ?? [];
+        // 短页就是末页：把 total 夹到实际行数，“加载更多”随之消失，
+        // 之后也不会再为这一页发请求。
+        const shortPage = pageItems.length < PAGE_SIZE;
+        const merged =
+          mode === 'more' ? appendItems(itemsRef.current, pageItems) : pageItems;
+        const nextTotal = shortPage
+          ? merged.length
+          : typeof result.total === 'number'
+          ? result.total
+          : merged.length;
+        applyItems(merged);
         setPage(nextPage);
         setTotal(nextTotal);
         setForbidden(false);
         setNotice('');
         if (nextPage === 1) {
           // 只缓存成功的第一页：它是所有操作之后都要回到的那一页。
+          // 明文 key 永不进缓存，缓存只留卡片展示要用的字段。
           void writeCache<KeysCachePage>(
             cacheKey(target.accountId, CACHE_NAME),
             {
-              items: nextItems,
+              items: merged.map(withoutPlaintextKey),
               total: nextTotal,
             },
           );
@@ -228,19 +293,27 @@ export default function KeysScreen({ session }: KeysScreenProps) {
             if (isStale()) {
               return;
             }
-            if (cached && itemsRef.current.length === 0) {
-              const cachedItems = cached.data?.items ?? [];
-              savedAt = cached.savedAt;
-              setItems(cachedItems);
+            const cachedItems = (cached?.data?.items ?? []).map(
+              withoutPlaintextKey,
+            );
+            if (cachedItems.length > 0 && itemsRef.current.length === 0) {
+              savedAt = cached?.savedAt ?? null;
+              applyItems(cachedItems);
               setPage(1);
               setTotal(
-                typeof cached.data?.total === 'number'
+                typeof cached?.data?.total === 'number'
                   ? cached.data.total
                   : cachedItems.length,
               );
             }
           }
-          setNotice(degradedText(savedAt, cause.retryAfterMs));
+          setNotice(
+            degradedText(
+              savedAt,
+              cause.retryAfterMs,
+              itemsRef.current.length > 0,
+            ),
+          );
         } else if (isPermissionError(cause)) {
           setForbidden(true);
           setError('站点拒绝访问');
@@ -248,21 +321,32 @@ export default function KeysScreen({ session }: KeysScreenProps) {
           setError(messageOf(cause));
         }
       } finally {
-        if (!isStale()) {
-          setInitialLoading(false);
-          setLoadingMore(false);
-          setRefreshing(false);
+        if (scopeRef.current === target) {
+          const latest = flightRef.current;
+          // 已经被更新一代的请求接管时，加载态归后者管：这里清掉会闪一下空列表。
+          const superseded =
+            latest !== null &&
+            latest.scope === target &&
+            latest.generation > generation;
+          if (!superseded) {
+            setInitialLoading(false);
+            setLoadingMore(false);
+            setRefreshing(false);
+          }
         }
       }
     },
-    [],
+    [applyItems],
   );
 
   // 新 scope（首次挂载或换账号）清空旧界面重新拉第 1 页；离开时中断在途请求。
   useEffect(() => {
     scopeRef.current = scope;
     flightRef.current = null;
-    setItems([]);
+    // 换账号就是换一代：旧账号的在飞请求从此作废。
+    invalidate();
+    copyingRef.current = null;
+    applyItems([]);
     setPage(0);
     setTotal(0);
     setError('');
@@ -270,6 +354,7 @@ export default function KeysScreen({ session }: KeysScreenProps) {
     setFeedback('');
     setForbidden(false);
     setFormOpen(false);
+    setCopyingId(null);
     setInitialLoading(true);
     void loadPage(scope, 1, 'initial');
     return () => {
@@ -281,7 +366,7 @@ export default function KeysScreen({ session }: KeysScreenProps) {
         flightRef.current = null;
       }
     };
-  }, [scope, loadPage]);
+  }, [scope, loadPage, applyItems, invalidate]);
 
   const currentScope = () => scopeRef.current;
 
@@ -290,6 +375,19 @@ export default function KeysScreen({ session }: KeysScreenProps) {
     if (!target) {
       return;
     }
+    const flight = flightRef.current;
+    // 同一代里已经有一次下拉刷新在飞：复用它，别为同一次手势再烧一次预算。
+    if (
+      flight &&
+      flight.scope === target &&
+      flight.page === 1 &&
+      flight.mode === 'refresh' &&
+      flight.generation === generationRef.current
+    ) {
+      return;
+    }
+    // 下拉刷新开启新的一代：在飞的翻页请求不能再往替换后的列表里追加。
+    invalidate();
     void loadPage(target, 1, 'refresh');
   }
 
@@ -298,7 +396,18 @@ export default function KeysScreen({ session }: KeysScreenProps) {
     if (!target || loadingMore || initialLoading) {
       return;
     }
+    const flight = flightRef.current;
+    if (
+      flight &&
+      flight.scope === target &&
+      flight.mode !== 'more' &&
+      flight.generation === generationRef.current
+    ) {
+      // 第 1 页还在飞：等它落地再翻页，否则两代数据会拼进同一个列表。
+      return;
+    }
     if (itemsRef.current.length >= total) {
+      // 已经到末页（含服务端返回短页被夹住的情况）：不再发请求。
       return;
     }
     void loadPage(target, page + 1, 'more');
@@ -311,7 +420,9 @@ export default function KeysScreen({ session }: KeysScreenProps) {
       return;
     }
     if (cause instanceof RateLimitError) {
-      setNotice(degradedText(null, cause.retryAfterMs));
+      setNotice(
+        degradedText(null, cause.retryAfterMs, itemsRef.current.length > 0),
+      );
       return;
     }
     setError(`${prefix}：${messageOf(cause)}`);
@@ -319,17 +430,31 @@ export default function KeysScreen({ session }: KeysScreenProps) {
 
   async function copyKey(item: TokenItem) {
     const target = currentScope();
-    if (!target) {
+    // 闩在 await 之前同步落位：连点第二下不会走到发请求那一步。
+    if (!target || copyingRef.current !== null) {
       return;
     }
+    copyingRef.current = item.id;
+    setCopyingId(item.id);
     setFeedback('');
     try {
       // 明文 key 需要单独请求（关键路由），只在用户点复制时发一次。
       const key = await target.client.getTokenKey(item.id);
+      if (scopeRef.current !== target) {
+        return;
+      }
       Clipboard.setString(key);
       setFeedback(`已复制「${itemLabel(item)}」的密钥`);
     } catch (cause) {
+      if (scopeRef.current !== target) {
+        return;
+      }
       setFeedback(`复制失败：${messageOf(cause)}`);
+    } finally {
+      copyingRef.current = null;
+      if (scopeRef.current === target) {
+        setCopyingId(null);
+      }
     }
   }
 
@@ -338,14 +463,29 @@ export default function KeysScreen({ session }: KeysScreenProps) {
     if (!target || forbidden) {
       return;
     }
+    const nextStatus = item.status === 1 ? 2 : 1;
     setMutating(true);
     try {
-      await target.client.updateTokenStatus(item.id, item.status === 1 ? 2 : 1);
-      await loadPage(target, 1, 'refresh');
+      await target.client.updateTokenStatus(item.id, nextStatus);
+      if (scopeRef.current !== target) {
+        return;
+      }
+      // 服务端已确认：本地翻转状态，不再回拉第 1 页。
+      invalidate();
+      applyItems(
+        itemsRef.current.map(current =>
+          current.id === item.id ? { ...current, status: nextStatus } : current,
+        ),
+      );
     } catch (cause) {
+      if (scopeRef.current !== target) {
+        return;
+      }
       handleActionError(cause, '切换状态失败');
     } finally {
-      setMutating(false);
+      if (scopeRef.current === target) {
+        setMutating(false);
+      }
     }
   }
 
@@ -357,11 +497,22 @@ export default function KeysScreen({ session }: KeysScreenProps) {
     setMutating(true);
     try {
       await target.client.deleteToken(item.id);
-      await loadPage(target, 1, 'refresh');
+      if (scopeRef.current !== target) {
+        return;
+      }
+      // 删掉后就地收敛列表和总数，不再回拉第 1 页。
+      invalidate();
+      applyItems(itemsRef.current.filter(current => current.id !== item.id));
+      setTotal(current => Math.max(current - 1, 0));
     } catch (cause) {
+      if (scopeRef.current !== target) {
+        return;
+      }
       handleActionError(cause, '删除失败');
     } finally {
-      setMutating(false);
+      if (scopeRef.current === target) {
+        setMutating(false);
+      }
     }
   }
 
@@ -391,13 +542,18 @@ export default function KeysScreen({ session }: KeysScreenProps) {
     try {
       await target.client.createToken(payload);
     } catch (cause) {
-      if (isPermissionError(cause)) {
+      if (scopeRef.current === target && isPermissionError(cause)) {
         setForbidden(true);
         setError('站点拒绝访问');
       }
       // 交给弹窗展示，并保持打开状态。
       throw cause instanceof Error ? cause : new Error(messageOf(cause));
     }
+    if (scopeRef.current !== target) {
+      return;
+    }
+    // 新建是唯一还需要回拉第 1 页的动作：只有服务端知道新条目的完整字段。
+    invalidate();
     setFormOpen(false);
     await loadPage(target, 1, 'refresh');
   }
@@ -405,6 +561,8 @@ export default function KeysScreen({ session }: KeysScreenProps) {
   const hasMore = items.length > 0 && items.length < total;
   const showEmptyState = !initialLoading && items.length === 0;
   const actionDisabled = forbidden || mutating;
+  // 复制请求在飞时全体复制按钮一起禁用：闩是全局的，按钮也要说实话。
+  const copyDisabled = copyingId !== null;
 
   return (
     <View style={styles.root}>
@@ -459,7 +617,13 @@ export default function KeysScreen({ session }: KeysScreenProps) {
             style={[styles.banner, styles.bannerDanger]}
             testID="keys-forbidden"
           >
-            <Text style={styles.bannerDangerTitle}>站点拒绝访问</Text>
+            <Text
+              style={styles.bannerDangerTitle}
+              accessibilityRole="alert"
+              accessibilityLiveRegion="polite"
+            >
+              站点拒绝访问
+            </Text>
             <Text style={styles.bannerText}>
               当前账号没有密钥管理权限，写操作已禁用。
             </Text>
@@ -471,11 +635,17 @@ export default function KeysScreen({ session }: KeysScreenProps) {
             style={[styles.banner, styles.bannerWarning]}
             testID="keys-notice"
           >
-            <Text style={styles.bannerWarningTitle}>已降级显示</Text>
+            <Text
+              style={styles.bannerWarningTitle}
+              accessibilityRole="alert"
+              accessibilityLiveRegion="polite"
+            >
+              已降级显示
+            </Text>
             <Text style={styles.bannerText}>{notice}</Text>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="重试"
+              accessibilityLabel="重试加载密钥列表"
               onPress={handleRefresh}
               style={styles.bannerAction}
             >
@@ -489,7 +659,13 @@ export default function KeysScreen({ session }: KeysScreenProps) {
             style={[styles.banner, styles.bannerInfo]}
             testID="keys-feedback"
           >
-            <Text style={styles.bannerInfoText}>{feedback}</Text>
+            <Text
+              style={styles.bannerInfoText}
+              accessibilityRole="alert"
+              accessibilityLiveRegion="polite"
+            >
+              {feedback}
+            </Text>
           </View>
         ) : null}
 
@@ -498,7 +674,13 @@ export default function KeysScreen({ session }: KeysScreenProps) {
             style={[styles.banner, styles.bannerDanger]}
             testID="keys-error"
           >
-            <Text style={styles.bannerDangerTitle}>{error}</Text>
+            <Text
+              style={styles.bannerDangerTitle}
+              accessibilityRole="alert"
+              accessibilityLiveRegion="polite"
+            >
+              {error}
+            </Text>
           </View>
         ) : null}
 
@@ -523,7 +705,7 @@ export default function KeysScreen({ session }: KeysScreenProps) {
             </Text>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="重试"
+              accessibilityLabel="重新加载密钥列表"
               onPress={handleRefresh}
               style={styles.retryButton}
             >
@@ -577,10 +759,13 @@ export default function KeysScreen({ session }: KeysScreenProps) {
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`复制 ${itemLabel(item)}`}
+                accessibilityState={{ disabled: copyDisabled }}
+                disabled={copyDisabled}
                 onPress={() => void copyKey(item)}
                 style={({ pressed }) => [
                   styles.actionButton,
                   pressed && styles.actionPressed,
+                  copyDisabled && styles.disabledButton,
                 ]}
               >
                 <Text style={styles.actionText}>复制</Text>

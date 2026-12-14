@@ -115,7 +115,7 @@ test('限额模式校验额度，并把它写进 payload', async () => {
   await type(tree, 'key-form-quota', 'abc');
   await submit(tree);
   expect(onSubmit).not.toHaveBeenCalled();
-  expect(textsOf(tree)).toContain('请输入有效的剩余额度（不能为负）');
+  expect(textsOf(tree)).toContain('请输入有效的剩余额度（非负整数）');
 
   await type(tree, 'key-form-quota', '-1');
   await submit(tree);
@@ -128,6 +128,22 @@ test('限额模式校验额度，并把它写进 payload', async () => {
     remain_quota: 500000,
     unlimited_quota: false,
   });
+});
+
+test('额度只接受非负安全整数：1e3、0x10、1.5 都拒绝', async () => {
+  for (const raw of ['1e3', '0x10', '1.5', '1 000', '']) {
+    const onSubmit = submitMock();
+    const tree = render(onSubmit);
+
+    await type(tree, 'key-form-name', '额度校验');
+    await toggle(tree, '无限额度', false);
+    await type(tree, 'key-form-quota', raw);
+    await submit(tree);
+
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(textsOf(tree)).toContain('请输入有效的剩余额度（非负整数）');
+    tree.unmount();
+  }
 });
 
 test('无限额度时额度输入框禁用且额度归零', async () => {
@@ -216,4 +232,55 @@ test('关闭按钮回传给父级', async () => {
       .props.onPress();
   });
   expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+test('同一帧内连点创建只提交一次', async () => {
+  let resolveSubmit!: () => void;
+  const pending = new Promise<void>(resolve => {
+    resolveSubmit = resolve;
+  });
+  const onSubmit = submitMock(() => pending);
+  const tree = render(onSubmit);
+
+  await type(tree, 'key-form-name', '幂等密钥');
+  // 两次按压发生在同一帧：state 还没提交，只有同步闩能挡住第二次。
+  await ReactTestRenderer.act(async () => {
+    const button = tree.root.findByProps({ testID: 'key-form-submit' });
+    button.props.onPress();
+    button.props.onPress();
+  });
+
+  expect(onSubmit).toHaveBeenCalledTimes(1);
+
+  await ReactTestRenderer.act(async () => {
+    resolveSubmit();
+  });
+
+  // 提交结束后闩复位，用户还能再点一次。
+  await submit(tree);
+  expect(onSubmit).toHaveBeenCalledTimes(2);
+});
+
+test('弹窗暴露模态语义、可播报的错误和输入长度限制', async () => {
+  const onSubmit = submitMock();
+  const tree = render(onSubmit);
+
+  const sheet = tree.root.findByProps({ testID: 'key-form' });
+  expect(sheet.props.accessibilityViewIsModal).toBe(true);
+  expect(
+    tree.root.findAllByProps({ accessibilityRole: 'header' }).length,
+  ).toBeGreaterThan(0);
+  expect(
+    tree.root.findByProps({ testID: 'key-form-name' }).props.maxLength,
+  ).toBe(32);
+  expect(
+    tree.root.findByProps({ testID: 'key-form-group' }).props.maxLength,
+  ).toBe(32);
+  // 额度单位提示：说明的是 new-api 的 quota，而不是美元/点数。
+  expect(textsOf(tree).join('\n')).toContain('500000 ≈ 1 美元');
+
+  await submit(tree);
+  const errorText = tree.root.findByProps({ testID: 'key-form-error' });
+  expect(errorText.props.accessibilityRole).toBe('alert');
+  expect(errorText.props.accessibilityLiveRegion).toBe('polite');
 });

@@ -11,8 +11,8 @@ import type { PageResult, SelfUser, TokenItem } from '../src/types';
 
 /**
  * 组件测试守住的是“请求预算”契约：挂载只拉第 1 页、翻页只加一页、
- * 刷新只回第 1 页、同一查询在飞行中不重复发。网络在客户端边界上换掉，
- * 断言落在每个客户端方法的入参和调用次数上。
+ * 下拉刷新只回第 1 页、开关/删除改本地列表、同一代里同一页不重复发。
+ * 网络在客户端边界上换掉，断言落在每个客户端方法的入参和调用次数上。
  */
 
 jest.mock('react-native-safe-area-context', () => ({
@@ -253,20 +253,25 @@ test('挂载只请求第 1 页，页面满也不自动翻页', async () => {
 });
 
 test('“加载更多”只请求下一页并追加', async () => {
+  const firstPage = Array.from({ length: 20 }, (_, index) =>
+    token({ id: index + 1, name: `令牌${index + 1}` }),
+  );
   mockTokensPage(
-    page([token({ id: 1, name: 'A' })], 2),
-    page([token({ id: 2, name: 'B' })], 2),
+    page(firstPage, 21),
+    page([token({ id: 21, name: '最后一个' })], 21),
   );
   const screen = render();
   await flush();
 
+  expect(textsOf(screen)).toContain('加载更多');
   await press(screen, '加载更多');
 
   expect(client().getTokensPage).toHaveBeenCalledTimes(2);
   expect(client().getTokensPage).toHaveBeenLastCalledWith(2, 20);
   const texts = textsOf(screen);
-  expect(texts).toContain('A');
-  expect(texts).toContain('B');
+  expect(texts).toContain('令牌1');
+  expect(texts).toContain('最后一个');
+  // 第 2 页不足一页 → 夹住 total，页脚消失。
   expect(texts).not.toContain('加载更多');
 });
 
@@ -290,22 +295,29 @@ test('下拉刷新只重拉第 1 页并替换列表', async () => {
   expect(texts).not.toContain('旧名称');
 });
 
-test('同一查询在飞行中去重，不重复发请求', async () => {
-  const pending = deferred<PageResult<TokenItem>>();
-  mockTokensPage(pending.promise);
+test('下拉刷新接管挂载中的第 1 页请求，同一帧重复下拉只发一次', async () => {
+  const mountPending = deferred<PageResult<TokenItem>>();
+  const refreshPending = deferred<PageResult<TokenItem>>();
+  mockTokensPage(mountPending.promise, refreshPending.promise);
   const screen = render();
   // 挂载的请求还没回来时再拉两次第 1 页。
   await ReactTestRenderer.act(async () => {
     screen.root.findByType(RefreshControl).props.onRefresh();
     screen.root.findByType(RefreshControl).props.onRefresh();
   });
-  expect(client().getTokensPage).toHaveBeenCalledTimes(1);
+  // 下拉刷新开启新的一代：不复用挂载时的请求；但同一帧的第二下只算一次刷新。
+  expect(client().getTokensPage).toHaveBeenCalledTimes(2);
 
   await ReactTestRenderer.act(async () => {
-    pending.resolve(page([token({ id: 1, name: 'A' })]));
+    refreshPending.resolve(page([token({ id: 1, name: '刷新结果' })]));
   });
-  expect(client().getTokensPage).toHaveBeenCalledTimes(1);
-  expect(textsOf(screen)).toContain('A');
+  await ReactTestRenderer.act(async () => {
+    mountPending.resolve(page([token({ id: 1, name: '挂载结果' })]));
+  });
+  expect(client().getTokensPage).toHaveBeenCalledTimes(2);
+  const texts = textsOf(screen);
+  expect(texts).toContain('刷新结果');
+  expect(texts).not.toContain('挂载结果');
 });
 
 test('切换账号后丢弃旧账号的迟到响应', async () => {
@@ -335,6 +347,316 @@ test('切换账号后丢弃旧账号的迟到响应', async () => {
   expect(texts).not.toContain('旧站点密钥');
 });
 
+test('第 1 页刷新在飞时不接手翻页请求', async () => {
+  const firstPage = Array.from({ length: 20 }, (_, index) =>
+    token({ id: index + 1, name: `令牌${index + 1}` }),
+  );
+  mockTokensPage(page(firstPage, 40));
+  const screen = render();
+  await flush();
+
+  const refreshPending = deferred<PageResult<TokenItem>>();
+  apiMock.__config.getTokensPage = () => refreshPending.promise;
+  await ReactTestRenderer.act(async () => {
+    screen.root.findByType(RefreshControl).props.onRefresh();
+  });
+  expect(client().getTokensPage).toHaveBeenCalledTimes(2);
+
+  // 刷新还没落地：页脚还在，但翻页要等第 1 页先回来。
+  await press(screen, '加载更多');
+  expect(client().getTokensPage).toHaveBeenCalledTimes(2);
+
+  await ReactTestRenderer.act(async () => {
+    refreshPending.resolve(page(firstPage, 40));
+  });
+  expect(textsOf(screen)).toContain('加载更多');
+});
+
+test('被刷新接管的翻页请求结束后不会把“加载更多”卡在加载态', async () => {
+  const firstPage = Array.from({ length: 20 }, (_, index) =>
+    token({ id: index + 1, name: `令牌${index + 1}` }),
+  );
+  const loadMorePending = deferred<PageResult<TokenItem>>();
+  mockTokensPage(page(firstPage, 60), loadMorePending.promise, page(firstPage, 60));
+  const screen = render();
+  await flush();
+
+  await press(screen, '加载更多');
+  expect(screen.root.findAllByProps({ testID: 'load-more-spinner' }).length).toBeGreaterThan(0);
+
+  await ReactTestRenderer.act(async () => {
+    screen.root.findByType(RefreshControl).props.onRefresh();
+  });
+  expect(client().getTokensPage).toHaveBeenCalledTimes(3);
+
+  // 旧翻页请求最后才失败：它的加载态必须收敛，页脚不能永远转圈。
+  await ReactTestRenderer.act(async () => {
+    loadMorePending.reject(new Error('Network request failed'));
+  });
+
+  expect(screen.root.findAllByProps({ testID: 'load-more-spinner' })).toHaveLength(
+    0,
+  );
+  expect(
+    screen.root.findAllByProps({ accessibilityLabel: '加载更多' }).length,
+  ).toBeGreaterThan(0);
+});
+
+test('刷新替换列表后，迟到的翻页结果不再追加', async () => {
+  const initial = Array.from({ length: 20 }, (_, index) =>
+    token({ id: index + 1, name: `初始${index + 1}` }),
+  );
+  const refreshed = Array.from({ length: 20 }, (_, index) =>
+    token({ id: index + 100, name: `刷新${index + 1}` }),
+  );
+  const loadMorePending = deferred<PageResult<TokenItem>>();
+  mockTokensPage(
+    page(initial, 60),
+    loadMorePending.promise,
+    page(refreshed, 60),
+  );
+  const screen = render();
+  await flush();
+
+  // 第 2 页还在飞的时候下拉刷新：刷新开启新的一代。
+  await ReactTestRenderer.act(async () => {
+    screen.root.findByProps({ accessibilityLabel: '加载更多' }).props.onPress();
+  });
+  await ReactTestRenderer.act(async () => {
+    screen.root.findByType(RefreshControl).props.onRefresh();
+  });
+
+  expect(client().getTokensPage).toHaveBeenCalledTimes(3);
+  expect(client().getTokensPage).toHaveBeenLastCalledWith(1, 20);
+
+  await ReactTestRenderer.act(async () => {
+    loadMorePending.resolve(page([token({ id: 999, name: '迟到第2页' })], 60));
+  });
+
+  const texts = textsOf(screen);
+  expect(texts).toContain('刷新1');
+  expect(texts).not.toContain('迟到第2页');
+  // 刷新后列表从第 1 页重新开始：旧的翻页行不能留在里面。
+  expect(texts).not.toContain('初始1');
+});
+
+test('写操作之后，先于写操作发出的刷新结果不会覆盖本地更新', async () => {
+  mockTokensPage(page([token({ id: 5, name: 'A', status: 1 })], 1));
+  const screen = render();
+  await flush();
+
+  const refreshPending = deferred<PageResult<TokenItem>>();
+  apiMock.__config.getTokensPage = () => refreshPending.promise;
+  await ReactTestRenderer.act(async () => {
+    screen.root.findByType(RefreshControl).props.onRefresh();
+  });
+  expect(client().getTokensPage).toHaveBeenCalledTimes(2);
+
+  // 刷新还没回来时停用：写操作推进 generation，本地状态已经翻转。
+  await press(screen, '停用 A');
+  expect(client().updateTokenStatus).toHaveBeenCalledWith(5, 2);
+  expect(textsOf(screen)).toContain('禁用');
+
+  // 旧的刷新结果带着 status=1 迟到：必须被丢弃，不能把界面改回启用。
+  await ReactTestRenderer.act(async () => {
+    refreshPending.resolve(page([token({ id: 5, name: 'A', status: 1 })], 1));
+  });
+
+  const texts = textsOf(screen);
+  expect(texts).toContain('禁用');
+  expect(texts).not.toContain('停用');
+});
+
+test('连点复制只发一次 getTokenKey，请求在飞时按钮禁用', async () => {
+  mockTokensPage(page([token({ id: 3, name: 'A' })]));
+  const keyPending = deferred<string>();
+  apiMock.__config.getTokenKey = () => keyPending.promise;
+  const screen = render();
+  await flush();
+
+  await ReactTestRenderer.act(async () => {
+    const button = screen.root.findByProps({ accessibilityLabel: '复制 A' });
+    button.props.onPress();
+    button.props.onPress();
+    button.props.onPress();
+  });
+
+  expect(client().getTokenKey).toHaveBeenCalledTimes(1);
+  expect(client().getTokenKey).toHaveBeenCalledWith(3);
+  expect(
+    screen.root.findByProps({ accessibilityLabel: '复制 A' }).props
+      .accessibilityState.disabled,
+  ).toBe(true);
+
+  await ReactTestRenderer.act(async () => {
+    keyPending.resolve('sk-plain-key');
+  });
+
+  expect(Clipboard.setString).toHaveBeenCalledTimes(1);
+  expect(Clipboard.setString).toHaveBeenCalledWith('sk-plain-key');
+  expect(textsOf(screen)).toContain('已复制「A」的密钥');
+  expect(
+    screen.root.findByProps({ accessibilityLabel: '复制 A' }).props
+      .accessibilityState.disabled,
+  ).toBe(false);
+});
+
+test('第 1 页不足一页即末页：不显示“加载更多”，也不再发请求', async () => {
+  // 服务端声称还有 50 条，但这一页没有装满：按末页处理，别把预算烧在空页上。
+  mockTokensPage(page([token({ id: 1, name: 'A' })], 50));
+  const screen = render();
+  await flush();
+
+  const texts = textsOf(screen);
+  expect(texts).toContain('A');
+  expect(texts).not.toContain('加载更多');
+  expect(
+    screen.root.findAllByProps({ accessibilityLabel: '加载更多' }),
+  ).toHaveLength(0);
+  expect(client().getTokensPage).toHaveBeenCalledTimes(1);
+});
+
+test('空页直接判定没有更多数据', async () => {
+  mockTokensPage(page([], 30));
+  const screen = render();
+  await flush();
+
+  const texts = textsOf(screen);
+  expect(texts).toContain('还没有创建任何密钥');
+  expect(texts).not.toContain('加载更多');
+  expect(client().getTokensPage).toHaveBeenCalledTimes(1);
+});
+
+test('翻页返回短页后夹住 total，页脚消失且不再发请求', async () => {
+  const firstPage = Array.from({ length: 20 }, (_, index) =>
+    token({ id: index + 1, name: `令牌${index + 1}` }),
+  );
+  mockTokensPage(
+    page(firstPage, 40),
+    page([token({ id: 21, name: '第二十一' })], 40),
+  );
+  const screen = render();
+  await flush();
+
+  await press(screen, '加载更多');
+
+  expect(client().getTokensPage).toHaveBeenCalledTimes(2);
+  expect(textsOf(screen)).toContain('第二十一');
+  expect(textsOf(screen)).not.toContain('加载更多');
+  // 页脚没了就没有入口：总数被夹到实际行数。
+  expect(
+    screen.root.findAllByProps({ accessibilityLabel: '加载更多' }),
+  ).toHaveLength(0);
+  expect(textsOf(screen).join('\n')).toContain('共 21 个');
+});
+
+test('切账号后旧账号写操作的失败不再冒错误提示', async () => {
+  mockTokensPage(page([token({ id: 5, name: 'A', status: 1 })], 1));
+  const togglePending = deferred<void>();
+  apiMock.__config.updateTokenStatus = () => togglePending.promise;
+  const tree = render();
+  await flush();
+
+  await ReactTestRenderer.act(async () => {
+    tree.root
+      .findByProps({ accessibilityLabel: '停用 A' })
+      .props.onPress();
+  });
+  expect(client().updateTokenStatus).toHaveBeenCalledTimes(1);
+
+  const other: StoredSession = { ...session, baseUrl: 'https://other.example' };
+  mockTokensPage(page([token({ id: 2, name: '新站点密钥' })], 1));
+  await ReactTestRenderer.act(async () => {
+    tree.update(<KeysScreen session={other} />);
+  });
+  await flush();
+
+  await ReactTestRenderer.act(async () => {
+    togglePending.reject(new Error('服务端返回 551'));
+  });
+
+  const texts = textsOf(tree);
+  expect(texts).toContain('新站点密钥');
+  expect(texts.join('\n')).not.toContain('切换状态失败');
+  expect(texts.join('\n')).not.toContain('551');
+  // 旧站点的失败不能把新站点的界面标成被拒或失败。
+  expect(
+    tree.root.findAllByProps({ testID: 'keys-forbidden' }),
+  ).toHaveLength(0);
+  expect(tree.root.findAllByProps({ testID: 'keys-error' })).toHaveLength(0);
+});
+
+test('第 1 页缓存只留展示字段，明文 key 不落盘', async () => {
+  mockTokensPage(
+    page([token({ id: 4, name: 'A', key: 'sk-plaintext-secret-123456' })], 1),
+  );
+  render();
+  await flush();
+
+  const raw = storageMock.__store.get(
+    cacheKey(accountIdOf(session), 'keys:page1'),
+  );
+  expect(raw).toBeTruthy();
+  expect(raw).not.toContain('sk-plaintext-secret-123456');
+  const cached = JSON.parse(raw as string) as { data: KeysCachePage };
+  expect(cached.data.items[0].name).toBe('A');
+  expect(cached.data.items[0].key).toBe('');
+});
+
+test('429 且既无数据也无缓存时，不声称“已保留当前数据”', async () => {
+  mockTokensPage(Promise.reject(new RateLimitError(15_000)));
+  const screen = render();
+  await flush();
+
+  const joined = textsOf(screen).join('\n');
+  expect(joined).toContain('站点请求频率已到上限');
+  expect(joined).toContain('暂时没有可显示的数据');
+  expect(joined).not.toContain('已保留当前数据');
+  expect(client().getTokensPage).toHaveBeenCalledTimes(1);
+});
+
+test('提示横幅用 alert/live-region 播报，两个“重试”按钮标签可区分', async () => {
+  mockTokensPage(Promise.reject(new RateLimitError(9_000)));
+  const screen = render();
+  await flush();
+
+  // 提示在文本节点上播报；横幅容器保持可穿透，里面的“重试”按钮还能被读屏点到。
+  const notice = screen.root.findByProps({ testID: 'keys-notice' });
+  const alerting = notice
+    .findAllByType(Text)
+    .filter(node => node.props.accessibilityRole === 'alert');
+  expect(alerting.length).toBeGreaterThan(0);
+  expect(alerting[0].props.accessibilityLiveRegion).toBe('polite');
+
+  expect(
+    screen.root.findAllByProps({ accessibilityLabel: '重试加载密钥列表' }).length,
+  ).toBeGreaterThan(0);
+  expect(
+    screen.root.findAllByProps({ accessibilityLabel: '重新加载密钥列表' })
+      .length,
+  ).toBeGreaterThan(0);
+  // 不再有两个同名按钮让读屏无法区分。
+  expect(screen.root.findAllByProps({ accessibilityLabel: '重试' })).toHaveLength(
+    0,
+  );
+});
+
+test('复制结果横幅同样通过 alert 播报', async () => {
+  mockTokensPage(page([token({ id: 3, name: 'A' })]));
+  apiMock.__config.getTokenKey = () => Promise.resolve('sk-plain-key');
+  const screen = render();
+  await flush();
+
+  await press(screen, '复制 A');
+
+  const feedback = screen.root.findByProps({ testID: 'keys-feedback' });
+  const alerting = feedback
+    .findAllByType(Text)
+    .filter(node => node.props.accessibilityRole === 'alert');
+  expect(alerting).toHaveLength(1);
+  expect(alerting[0].props.accessibilityLiveRegion).toBe('polite');
+});
+
 test('复制成功把密钥写进剪贴板并提示', async () => {
   mockTokensPage(page([token({ id: 3, name: 'A' })]));
   apiMock.__config.getTokenKey = () => Promise.resolve('sk-plain-key');
@@ -360,11 +682,8 @@ test('复制失败提示错误且不写剪贴板', async () => {
   expect(textsOf(screen)).toContain('复制失败：密钥不存在');
 });
 
-test('停用只发一次状态更新，然后只刷新第 1 页', async () => {
-  mockTokensPage(
-    page([token({ id: 5, name: 'A', status: 1 })]),
-    page([token({ id: 5, name: 'A', status: 2 })]),
-  );
+test('停用只发一次状态更新，就地翻转状态且不回拉第 1 页', async () => {
+  mockTokensPage(page([token({ id: 5, name: 'A', status: 1 })], 1));
   const screen = render();
   await flush();
 
@@ -372,13 +691,17 @@ test('停用只发一次状态更新，然后只刷新第 1 页', async () => {
 
   expect(client().updateTokenStatus).toHaveBeenCalledTimes(1);
   expect(client().updateTokenStatus).toHaveBeenCalledWith(5, 2);
-  expect(client().getTokensPage).toHaveBeenCalledTimes(2);
-  expect(client().getTokensPage).toHaveBeenLastCalledWith(1, 20);
-  expect(textsOf(screen)).toContain('禁用');
+  // 服务端已确认：本地改状态，省掉一次第 1 页请求。
+  expect(client().getTokensPage).toHaveBeenCalledTimes(1);
+  const texts = textsOf(screen);
+  expect(texts).toContain('禁用');
+  expect(texts).not.toContain('停用');
 });
 
-test('删除先确认，确认后调用删除并刷新第 1 页', async () => {
-  mockTokensPage(page([token({ id: 9, name: 'A' })]), page([], 0));
+test('删除确认后就地移除条目并减少总数，不回拉第 1 页', async () => {
+  mockTokensPage(
+    page([token({ id: 9, name: 'A' }), token({ id: 10, name: 'B' })], 2),
+  );
   const screen = render();
   await flush();
 
@@ -400,8 +723,12 @@ test('删除先确认，确认后调用删除并刷新第 1 页', async () => {
   });
 
   expect(client().deleteToken).toHaveBeenCalledWith(9);
-  expect(client().getTokensPage).toHaveBeenCalledTimes(2);
-  expect(client().getTokensPage).toHaveBeenLastCalledWith(1, 20);
+  // 本地收敛列表：不为了删一条而重拉第 1 页。
+  expect(client().getTokensPage).toHaveBeenCalledTimes(1);
+  const texts = textsOf(screen);
+  expect(texts).not.toContain('A');
+  expect(texts).toContain('B');
+  expect(texts.join('\n')).toContain('共 1 个');
   alertSpy.mockRestore();
 });
 

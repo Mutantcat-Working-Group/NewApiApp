@@ -236,6 +236,131 @@ test('编辑时新填的 key 会随 payload 一起提交', async () => {
   expect(onSubmit.mock.calls[0][0].key).toBe('sk-rotated');
 });
 
+test('编辑时清空可空字符串字段发空串：new-api 只认 "" 才会真的清掉', async () => {
+  const initial = channel({
+    base_url: 'https://channel.example',
+    model_mapping: '{"gpt-4o":"gpt-4o-mini"}',
+    test_model: 'gpt-4o-mini',
+    remark: '原备注',
+    setting: '{"timeout":30}',
+    param_override: '{"temperature":0.5}',
+    header_override: '{"X-Test":"1"}',
+    settings: '{"force_format":true}',
+  });
+  const { tree, submit: onSubmit } = render({ mode: 'edit', initial });
+
+  [
+    'base-url',
+    'model-mapping',
+    'test-model',
+    'remark',
+    'setting',
+    'param-override',
+    'header-override',
+  ].forEach(field => type(tree, `channel-form-${field}`, ''));
+  await submitForm(tree);
+
+  expect(onSubmit).toHaveBeenCalledTimes(1);
+  const values = onSubmit.mock.calls[0][0] as ChannelFormValues;
+  expect(values.base_url).toBe('');
+  expect(values.model_mapping).toBe('');
+  expect(values.test_model).toBe('');
+  expect(values.remark).toBe('');
+  expect(values.setting).toBe('');
+  expect(values.param_override).toBe('');
+  expect(values.header_override).toBe('');
+  // 没动过的照常带出原值，别被“清空”逻辑顺手改掉。
+  expect(values.settings).toBe('{"force_format":true}');
+  expect(values.priority).toBe(5);
+  expect(values.weight).toBe(10);
+});
+
+test('编辑时清空 settings 不会假装清掉：普通 string 清不动，就保持原值', async () => {
+  const { tree, submit: onSubmit } = render({
+    mode: 'edit',
+    initial: channel({ settings: '{"force_format":true}' }),
+  });
+  type(tree, 'channel-form-settings', '');
+  await submitForm(tree);
+
+  expect(onSubmit.mock.calls[0][0].settings).toBe('{"force_format":true}');
+
+  // 原值本来就没有时，发 null 也不会在服务端制造一次假的“清空成功”。
+  const blank = render({ mode: 'edit', initial: channel() });
+  type(blank.tree, 'channel-form-settings', '');
+  await submitForm(blank.tree);
+  expect(blank.submit.mock.calls[0][0].settings).toBeNull();
+});
+
+test('编辑时清空数字字段沿用原值；显式 0 仍然照发', async () => {
+  const { tree, submit: onSubmit } = render({
+    mode: 'edit',
+    initial: channel({ priority: 5, weight: 0, auto_ban: 0 }),
+  });
+  ['priority', 'weight', 'auto-ban'].forEach(field =>
+    type(tree, `channel-form-${field}`, ''),
+  );
+  await submitForm(tree);
+
+  expect(onSubmit).toHaveBeenCalledTimes(1);
+  const values = onSubmit.mock.calls[0][0] as ChannelFormValues;
+  expect(values.priority).toBe(5);
+  // 0 是有意义的取值，不是“空”。
+  expect(values.weight).toBe(0);
+  expect(values.auto_ban).toBe(0);
+
+  const zeros = render({
+    mode: 'edit',
+    initial: channel({ priority: 5, weight: 8, auto_ban: 1 }),
+  });
+  type(zeros.tree, 'channel-form-priority', '0');
+  type(zeros.tree, 'channel-form-weight', '0');
+  type(zeros.tree, 'channel-form-auto-ban', '0');
+  await submitForm(zeros.tree);
+  expect(zeros.submit.mock.calls[0][0]).toMatchObject({
+    priority: 0,
+    weight: 0,
+    auto_ban: 0,
+  });
+});
+
+test.each([
+  ['edit' as const, channel()],
+  ['create' as const, undefined],
+])('%s 模式权重为负数时就地拦住，不发请求', async (mode, initial) => {
+  const { tree, submit: onSubmit } = render({ mode, initial });
+  if (mode === 'create') {
+    await fillRequired(tree);
+  }
+  type(tree, 'channel-form-weight', '-1');
+  await submitForm(tree);
+
+  expect(onSubmit).not.toHaveBeenCalled();
+  expect(textsOf(tree).join('\n')).toContain('权重不能为负数');
+});
+
+test('创建模式仍然对空的可选字段发 null', async () => {
+  const { tree, submit: onSubmit } = render();
+  await fillRequired(tree);
+  // 连默认的自动禁用也清掉：创建模式下“空”就是 null。
+  type(tree, 'channel-form-auto-ban', '');
+  await submitForm(tree);
+
+  expect(onSubmit.mock.calls[0][0]).toMatchObject({
+    base_url: null,
+    model_mapping: null,
+    priority: null,
+    weight: null,
+    test_model: null,
+    auto_ban: null,
+    remark: null,
+    setting: null,
+    param_override: null,
+    header_override: null,
+    settings: null,
+  });
+});
+
 test.each([
   [{ name: '' }, '请输入渠道名称'],
   [{ models: '' }, '请输入模型列表'],

@@ -947,6 +947,81 @@ test('编辑就地更新条目：不带状态只读字段，也不回拉第 1 �
   expect(joinedText(screen)).toContain('优先级 9');
 });
 
+test('编辑里清空 settings / 数字字段后，本地行不会被清空', async () => {
+  mockChannelsPage(
+    page(
+      [
+        channel({
+          id: 5,
+          name: '渠道A',
+          priority: 5,
+          weight: 10,
+          auto_ban: 0,
+          remark: '原备注',
+          settings: '{"force_format":true}',
+        }),
+      ],
+      1,
+    ),
+  );
+  const screen = render();
+  await flush();
+
+  await press(screen, '编辑 渠道A');
+  await ReactTestRenderer.act(async () => {
+    screen.root
+      .findByProps({ testID: 'channel-form-settings' })
+      .props.onChangeText('');
+    screen.root
+      .findByProps({ testID: 'channel-form-priority' })
+      .props.onChangeText('');
+    screen.root
+      .findByProps({ testID: 'channel-form-weight' })
+      .props.onChangeText('');
+    screen.root
+      .findByProps({ testID: 'channel-form-auto-ban' })
+      .props.onChangeText('');
+    screen.root
+      .findByProps({ testID: 'channel-form-remark' })
+      .props.onChangeText('');
+  });
+  await pressTestId(screen, 'channel-form-submit');
+
+  const payload = client().updateChannel.mock.calls[0][0] as Record<
+    string,
+    unknown
+  >;
+  // settings 清不动、数字清不掉：payload 里带的是原值，不是 null。
+  expect(payload).toMatchObject({
+    id: 5,
+    priority: 5,
+    weight: 10,
+    auto_ban: 0,
+    settings: '{"force_format":true}',
+  });
+  // 可空字符串字段用空串真的清掉。
+  expect(payload.remark).toBe('');
+  expect(client().getChannels).toHaveBeenCalledTimes(1);
+
+  // 本地合并后卡片上的数字还在，没出现“保存成功、刷新又回来”。
+  expect(joinedText(screen)).toContain('优先级 5 · 权重 10');
+
+  // 重新打开编辑，表单里读到的也是原值：本地行没有被 null 抹平。
+  await press(screen, '编辑 渠道A');
+  expect(
+    screen.root.findByProps({ testID: 'channel-form-settings' }).props.value,
+  ).toBe('{"force_format":true}');
+  expect(
+    screen.root.findByProps({ testID: 'channel-form-priority' }).props.value,
+  ).toBe('5');
+  expect(
+    screen.root.findByProps({ testID: 'channel-form-weight' }).props.value,
+  ).toBe('10');
+  expect(
+    screen.root.findByProps({ testID: 'channel-form-auto-ban' }).props.value,
+  ).toBe('0');
+});
+
 test('编辑失败保留弹窗，列表保持原样', async () => {
   mockChannelsPage(page([channel({ id: 5, name: '渠道A' })], 1));
   apiMock.__config.updateChannel = () =>

@@ -102,6 +102,54 @@ function numberValue(value: number | null | undefined): string {
 }
 
 /**
+ * new-api 用 GORM 的 `Updates(struct)` 落库，nil / 零值字段会被整个跳过。
+ * 所以「清空」在编辑模式里要发 `""`：BaseURL / ModelMapping / TestModel /
+ * Remark / Setting / ParamOverride / HeaderOverride 都是 `*string`，空串才是
+ * 能真正落库的零值。发 null 会被跳过，界面清了、刷新又回来。
+ */
+function clearableText(
+  value: string | null,
+  mode: ChannelFormMode,
+): string | null {
+  if (mode !== 'edit') {
+    return value;
+  }
+  return value ?? '';
+}
+
+/**
+ * `settings` 是普通 string，`""` 同样被 `Updates` 跳过，怎么发都清不掉。
+ * 所以编辑时留空就保持服务端原值，免得本地合并先把界面清成成功的样子。
+ */
+function keptText(
+  value: string | null,
+  fallback: string | null | undefined,
+  mode: ChannelFormMode,
+): string | null {
+  if (mode === 'edit' && value === null) {
+    return fallback ?? null;
+  }
+  return value;
+}
+
+/** 数字字段全是 `*int64` / `*uint` / `*int`：0 有意义，null 被跳过。 */
+function keptNumber(
+  value: number | null,
+  fallback: number | null | undefined,
+  mode: ChannelFormMode,
+): number | null {
+  if (value !== null) {
+    return value;
+  }
+  if (mode !== 'edit') {
+    return null;
+  }
+  return typeof fallback === 'number' && Number.isFinite(fallback)
+    ? fallback
+    : null;
+}
+
+/**
  * 渠道创建/编辑表单。
  *
  * payload 的形状由 new-api 的 POST /api/channel/（`{ mode: 'single', channel }`）
@@ -195,6 +243,11 @@ export default function ChannelFormModal({
       setError(parsedWeight.error);
       return null;
     }
+    // 服务端 weight 是 *uint：负数只会换回一句「参数错误」，这里先说清楚。
+    if (parsedWeight.value !== null && parsedWeight.value < 0) {
+      setError('权重不能为负数');
+      return null;
+    }
     const parsedAutoBan = readInteger(autoBan, '自动禁用');
     if (!parsedAutoBan.ok) {
       setError(parsedAutoBan.error);
@@ -221,17 +274,17 @@ export default function ChannelFormModal({
       name: trimmedName,
       models: trimmedModels,
       group: group.trim() || 'default',
-      base_url: baseUrl.trim() || null,
-      model_mapping: mapping.value,
-      priority: parsedPriority.value,
-      weight: parsedWeight.value,
-      test_model: testModel.trim() || null,
-      auto_ban: parsedAutoBan.value,
-      remark: remark.trim() || null,
-      setting: parsedJson.setting,
-      param_override: parsedJson.param_override,
-      header_override: parsedJson.header_override,
-      settings: parsedJson.settings,
+      base_url: clearableText(baseUrl.trim() || null, mode),
+      model_mapping: clearableText(mapping.value, mode),
+      priority: keptNumber(parsedPriority.value, channel?.priority, mode),
+      weight: keptNumber(parsedWeight.value, channel?.weight, mode),
+      test_model: clearableText(testModel.trim() || null, mode),
+      auto_ban: keptNumber(parsedAutoBan.value, channel?.auto_ban, mode),
+      remark: clearableText(remark.trim() || null, mode),
+      setting: clearableText(parsedJson.setting, mode),
+      param_override: clearableText(parsedJson.param_override, mode),
+      header_override: clearableText(parsedJson.header_override, mode),
+      settings: keptText(parsedJson.settings, channel?.settings, mode),
     };
     // 编辑时留空 = 保持原 key：属性整个不出现，避免把空串写回服务端。
     if (mode === 'create' || trimmedKey) {

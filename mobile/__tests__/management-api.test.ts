@@ -332,6 +332,13 @@ describe('isPermissionError', () => {
     expect(isPermissionError(new Error(message))).toBe(true);
   });
 
+  test.each(['Unauthorized, insufficient privileges', 'ACCESS DENIED'])(
+    'recognizes New API admin denial messages: %s',
+    (message) => {
+      expect(isPermissionError(new Error(message))).toBe(true);
+    },
+  );
+
   test.each([new Error('server error'), '403', { message: 'Forbidden' }, null])(
     'rejects non-Error and unrelated failures: %p',
     (error) => {

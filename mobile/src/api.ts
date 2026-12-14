@@ -367,7 +367,10 @@ function isAbortError(error: unknown): boolean {
 }
 
 export function isPermissionError(error: unknown): boolean {
-  return error instanceof Error && /(403|forbidden|permission|无权|权限)/i.test(error.message);
+  return (
+    error instanceof Error &&
+    /(403|forbidden|unauthorized|access denied|permission|无权|权限)/i.test(error.message)
+  );
 }
 
 /** 站点在密码步骤后要求 2FA 验证码时抛出，登录页据此切换到验证码步骤。 */

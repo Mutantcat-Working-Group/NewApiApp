@@ -562,7 +562,9 @@ describe('App mobile tab integration', () => {
 
     // 看板是真的通过这批原型方法加载过，后面的对比才有意义。
     expect(clientSpies.getStatus.mock.calls.length).toBeGreaterThan(0);
+    // 没打开过的标签页一律不预取：日志页此刻一次都不该被调用。
     expect(clientSpies.getTokensPage).not.toHaveBeenCalled();
+    expect(clientSpies.getUsageLogs).not.toHaveBeenCalled();
     const before = clientCallCounts();
     const fetchBefore = fetchSpy.mock.calls.length;
 

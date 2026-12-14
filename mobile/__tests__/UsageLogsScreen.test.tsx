@@ -210,6 +210,26 @@ function joinedText(tree: ReactTestRenderer.ReactTestRenderer): string {
   return textsOf(tree).join('\n');
 }
 
+/** 只认宿主节点：testID 同时挂在复合组件上，按 host 找才唯一。 */
+function hostWithTestID(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  testID: string,
+): ReactTestRenderer.ReactTestInstance {
+  const nodes = tree.root.findAll(
+    node => typeof node.type === 'string' && node.props.testID === testID,
+  );
+  expect(nodes).toHaveLength(1);
+  return nodes[0];
+}
+
+/** 播报区里到底念了什么：只取该节点子树里的文本。 */
+function regionText(node: ReactTestRenderer.ReactTestInstance): string {
+  return node
+    .findAllByType(Text)
+    .map(text => [text.props.children].flat(Infinity).join(''))
+    .join('\n');
+}
+
 function client(): FakeClient {
   return apiMock.__clients[apiMock.__clients.length - 1];
 }
@@ -438,6 +458,63 @@ test('下拉刷新只重拉第 1 页并替换列表', async () => {
   expect(texts).not.toContain('旧1');
 });
 
+test('首屏第 1 页还在飞时下拉刷新：复用同一请求，不重复花预算', async () => {
+  const firstPage = deferred<PageResult<LogItem>>();
+  const usageLogs = mockUsageLogs(
+    firstPage.promise,
+    page([logItem({ id: 99, model_name: '第二个请求' })]),
+  );
+  const tree = render();
+  await flush();
+
+  // 首屏那次请求还没落地：这次下拉刷新必须并进它，而不是再发一次。
+  await refresh(tree);
+  expect(usageLogs).toHaveBeenCalledTimes(1);
+  expect(mountClient().getUsageLogs).toHaveBeenCalledTimes(1);
+  expect(mountClient().getUsageLogs).toHaveBeenCalledWith(1, 20, {
+    model_name: undefined,
+    token_name: undefined,
+  });
+  // 没有为刷新新建客户端，也没有把首屏请求作废。
+  expect(apiMock.__clients).toHaveLength(1);
+  expect(mountClient().signal?.aborted).toBe(false);
+
+  await ReactTestRenderer.act(async () => {
+    firstPage.resolve(page([logItem({ id: 1, model_name: '首屏结果' })], 1));
+  });
+
+  const text = joinedText(tree);
+  expect(text).toContain('首屏结果');
+  expect(text).not.toContain('第二个请求');
+  expect(usageLogs).toHaveBeenCalledTimes(1);
+});
+
+test('上一次刷新还在飞时再次下拉，也不会补发第 1 页请求', async () => {
+  mockUsageLogs(page([logItem({ model_name: '首屏' })], 1));
+  const tree = render();
+  await flush();
+  expect(mountClient().getUsageLogs).toHaveBeenCalledTimes(1);
+
+  const refreshPending = deferred<PageResult<LogItem>>();
+  const usageLogs = mockUsageLogs(
+    refreshPending.promise,
+    page([logItem({ id: 3, model_name: '第三次' })]),
+  );
+  await refresh(tree);
+  expect(usageLogs).toHaveBeenCalledTimes(1);
+  await refresh(tree);
+  expect(usageLogs).toHaveBeenCalledTimes(1);
+  expect(mountClient().getUsageLogs).toHaveBeenCalledTimes(2);
+
+  await ReactTestRenderer.act(async () => {
+    refreshPending.resolve(
+      page([logItem({ id: 2, model_name: '刷新结果' })], 1),
+    );
+  });
+  expect(joinedText(tree)).toContain('刷新结果');
+  expect(usageLogs).toHaveBeenCalledTimes(1);
+});
+
 test('第 1 页不足一页即末页：不显示“加载更多”，也不再发请求', async () => {
   // 服务端声称还有 50 条，但这一页没装满：按末页处理。
   mockUsageLogs(page([logItem({ model_name: '唯一' })], 50));
@@ -560,6 +637,50 @@ test('网络错误保留当前数据并显示重试入口', async () => {
   expect(text).toContain('Network request failed');
   expect(
     tree.root.findAllByProps({ accessibilityLabel: '重新加载日志' }).length,
+  ).toBeGreaterThan(0);
+});
+
+test('降级提示：role/aria-live 齐全，原因在播报区内，重试按钮在外', async () => {
+  mockUsageLogs(new RateLimitError(15_000));
+  const tree = render();
+  await flush();
+
+  const region = hostWithTestID(tree, 'logs-notice-live');
+  expect(region.props.accessibilityRole).toBe('alert');
+  expect(region.props.accessibilityLiveRegion).toBe('polite');
+  // 播报区必须带上“为什么降级”的原因，只念标题等于没说。
+  expect(regionText(region)).toContain('站点请求频率已到上限');
+  expect(regionText(region)).toContain('约 15 秒后重试');
+
+  // 重试按钮是独立可聚焦控件：不能落进播报区，否则每次提示都把按钮念一遍。
+  expect(
+    region.findAllByProps({ accessibilityLabel: '重试加载日志' }),
+  ).toHaveLength(0);
+  const banner = hostWithTestID(tree, 'logs-notice');
+  expect(
+    banner.findAllByProps({ accessibilityLabel: '重试加载日志' }).length,
+  ).toBeGreaterThan(0);
+});
+
+test('加载失败提示：role/aria-live 齐全，原因在播报区内，重试按钮在外', async () => {
+  mockUsageLogs(page([logItem({ model_name: '保留的数据' })]));
+  const tree = render();
+  await flush();
+
+  mockUsageLogs(Promise.reject(new Error('Network request failed')));
+  await refresh(tree);
+
+  const region = hostWithTestID(tree, 'logs-error-live');
+  expect(region.props.accessibilityRole).toBe('alert');
+  expect(region.props.accessibilityLiveRegion).toBe('polite');
+  expect(regionText(region)).toContain('Network request failed');
+
+  expect(
+    region.findAllByProps({ accessibilityLabel: '重新加载日志' }),
+  ).toHaveLength(0);
+  const banner = hostWithTestID(tree, 'logs-error');
+  expect(
+    banner.findAllByProps({ accessibilityLabel: '重新加载日志' }).length,
   ).toBeGreaterThan(0);
 });
 

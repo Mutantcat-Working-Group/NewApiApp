@@ -157,7 +157,7 @@ export type UsageLogsScreenProps = {
  * - 搜索框 500ms 防抖，防抖后的条件变化才开新的一代；
  * - 条件变化时中断上一代请求（AbortController），迟到的结果一律丢弃；
  * - 同一代里同一页的在飞请求复用，不重复发；
- * - 下拉刷新只重拉第 1 页；
+ * - 下拉刷新只重拉第 1 页；第 1 页已在飞（首次加载或上一次刷新）就直接复用；
  * - 一页返回的行数少于 PAGE_SIZE 就夹住 total，翻页到此为止；
  * - 只有成功的第一页写缓存；429 只读同一查询、同一账号的缓存。
  */
@@ -401,12 +401,12 @@ export default function UsageLogsScreen({
       return;
     }
     const flight = flightRef.current;
-    // 同一代里已经有一次下拉刷新在飞：复用它，别为同一次手势再烧一次预算。
+    // 同一代里第 1 页还在飞（首次加载或上一次刷新）：复用它，既不为同一次
+    // 手势再烧一次预算，也不把首屏那次在飞请求作废成第二个重复请求。
     if (
       flight &&
       flight.scope === target &&
       flight.page === 1 &&
-      flight.mode === 'refresh' &&
       flight.generation === generationRef.current
     ) {
       return;

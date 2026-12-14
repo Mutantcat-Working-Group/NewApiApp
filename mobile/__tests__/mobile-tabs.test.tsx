@@ -219,6 +219,44 @@ describe('MobileTabBar', () => {
     ).toEqual({ selected: false });
   });
 
+  test('renders all four decorative icons with selected and unselected colors', () => {
+    let tree: ReactTestRenderer.ReactTestRenderer | undefined;
+    ReactTestRenderer.act(() => {
+      tree = ReactTestRenderer.create(
+        <MobileTabBar
+          activeTab="dashboard"
+          onTabChange={jest.fn()}
+          showChannels
+        />,
+      );
+    });
+
+    const expectedColors = {
+      dashboard: colors.primary,
+      keys: colors.textSecondary,
+      logs: colors.textSecondary,
+      channels: colors.textSecondary,
+    };
+    for (const [tab, color] of Object.entries(expectedColors)) {
+      const icon = hostNodeWithProps(tree!, {
+        testID: `mobile-tab-icon-${tab}`,
+      });
+      expect(icon.props.accessible).toBe(false);
+      expect(icon.props.accessibilityElementsHidden).toBe(true);
+      expect(icon.props.importantForAccessibility).toBe('no-hide-descendants');
+      expect(
+        icon
+          .findAll(node => typeof node.type === 'string')
+          .some(node => {
+            const style = StyleSheet.flatten(node.props.style);
+            return (
+              style?.backgroundColor === color || style?.borderColor === color
+            );
+          }),
+      ).toBe(true);
+    }
+  });
+
   test('hides the channels tab when channels are not allowed', () => {
     let tree: ReactTestRenderer.ReactTestRenderer | undefined;
     ReactTestRenderer.act(() => {
@@ -237,6 +275,9 @@ describe('MobileTabBar', () => {
     expect(
       hostNodesWithProps(tree!, { accessibilityLabel: '日志' }),
     ).toHaveLength(1);
+    expect(
+      hostNodesWithProps(tree!, { testID: 'mobile-tab-icon-channels' }),
+    ).toHaveLength(0);
   });
 
   test('announces the new tab label and stays quiet when the tab does not change', () => {

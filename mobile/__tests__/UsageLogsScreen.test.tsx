@@ -865,6 +865,43 @@ test('缺失字段回退到未知模型/未知令牌/短横线，零耗时不编
   expect(text).toContain('用时 0s');
 });
 
+test.each([
+  {
+    case: '优先显示非空渠道名',
+    item: logItem({ channel: 12, channel_name: '主渠道' }),
+    expected: '主渠道',
+  },
+  {
+    case: '渠道名为空时显示数字 ID',
+    item: logItem({ channel: 12, channel_name: '' }),
+    expected: '#12',
+  },
+  {
+    case: '渠道名仅为空白时显示数字 ID',
+    item: logItem({ channel: 12, channel_name: '   ' }),
+    expected: '#12',
+  },
+  {
+    case: '缺少渠道 ID 时显示短横线',
+    item: logItem({ channel: undefined, channel_name: '' }),
+    expected: '-',
+  },
+  {
+    case: '渠道 ID 为零时显示短横线',
+    item: logItem({ channel: 0, channel_name: '' }),
+    expected: '-',
+  },
+])('$case', async ({ item, expected }) => {
+  mockUsageLogs(page([item]));
+  const tree = render();
+  await flush();
+
+  expect(joinedText(tree)).toContain(`渠道 ${expected}`);
+  // 渠道展示只使用当前日志响应，不增加渠道列表请求或自动翻页。
+  expect(mountClient().getUsageLogs).toHaveBeenCalledTimes(1);
+  expect(apiMock.__clients).toHaveLength(1);
+});
+
 test('formatUseTime 保留两位小数并区分零/缺值', () => {
   expect(formatUseTime(1.234)).toBe('1.23s');
   expect(formatUseTime(12)).toBe('12.00s');

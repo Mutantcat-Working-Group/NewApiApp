@@ -81,6 +81,19 @@ export function logsCacheKey(accountId: string, query: LogQuery): string {
   return cacheKey(accountId, `${CACHE_PREFIX}${queryFingerprint(query)}`);
 }
 
+/** /api/log/self 通常只带数字渠道 ID，名称缺省时用 ID 兜底。 */
+function formatLogChannel(item: LogItem): string {
+  const channelName = item.channel_name?.trim();
+  if (channelName) {
+    return channelName;
+  }
+  return typeof item.channel === 'number' &&
+    Number.isFinite(item.channel) &&
+    item.channel > 0
+    ? `#${item.channel}`
+    : '-';
+}
+
 /** use_time 以秒为单位返回；0 表示瞬时完成，负数/缺值不编造耗时。 */
 export function formatUseTime(useTime: number | undefined): string {
   if (typeof useTime !== 'number' || !Number.isFinite(useTime) || useTime < 0) {
@@ -598,7 +611,7 @@ export default function UsageLogsScreen({
             </Text>
             <Text style={styles.cardMeta} numberOfLines={1}>
               令牌 {item.token_name || '未知令牌'} · 渠道{' '}
-              {item.channel_name || '-'}
+              {formatLogChannel(item)}
             </Text>
             <Text style={styles.cardMeta} numberOfLines={1}>
               Tokens {item.prompt_tokens ?? 0} + {item.completion_tokens ?? 0} ={' '}

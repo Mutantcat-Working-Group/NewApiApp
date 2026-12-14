@@ -315,7 +315,19 @@ describe('NewApiClient management API', () => {
     await expect(loadSession()).resolves.toBeNull();
   });
 
-  test.each(['无效的令牌', '令牌已过期', 'token expired', 'invalid token'])(
+  test.each([
+    '无效的令牌',
+    '令牌已过期',
+    '令牌已经过期',
+    '令牌已失效',
+    '令牌失效',
+    '令牌过期',
+    'token expired',
+    'token has expired',
+    'token is expired',
+    'access token has expired',
+    'invalid token',
+  ])(
     'expires the session for a 403 that reports an expired token: %s',
     async (message) => {
       const client = new NewApiClient(SITE);
@@ -338,7 +350,14 @@ describe('NewApiClient management API', () => {
     },
   );
 
-  test.each(['需要管理员权限', '仅限管理员', 'permission required'])(
+  test.each([
+    '需要管理员权限',
+    '需要管理权限',
+    '仅限管理员',
+    '无管理员权限',
+    '管理员权限不足',
+    'permission required',
+  ])(
     'keeps a 403 with admin-only wording a permission error: %s',
     async (message) => {
       const client = new NewApiClient(SITE);
@@ -448,6 +467,51 @@ describe('NewApiClient management API', () => {
     expect(isPermissionError(error)).toBe(false);
     expect(error).toHaveProperty('message', '渠道「权限组A」已存在');
   });
+
+  test.each(['管理员权限配置已保存', '已授予管理员权限'])(
+    'leaves a success-toned admin-permission message a plain error: %s',
+    async (message) => {
+      const client = new NewApiClient(SITE);
+      const refresh = jest.spyOn(client, 'refresh');
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({ success: false, message }),
+      } as Response);
+
+      const error = await client.getChannels().catch((caught: unknown) => caught);
+
+      // 「管理员权限」本身不是拒绝：只在配置/授予成功这类业务文案里出现，
+      // 当成 PermissionError 就会把保存成功的回执拦成无权限横幅。
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(PermissionError);
+      expect(error).not.toBeInstanceOf(SessionExpiredError);
+      expect(isPermissionError(error)).toBe(false);
+      expect(error).toHaveProperty('message', message);
+      expect(refresh).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each(['管理员权限配置已保存', '已授予管理员权限'])(
+    'keeps a 403 with success-toned admin wording a permission error: %s',
+    async (message) => {
+      const client = new NewApiClient(SITE);
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: false,
+        status: 403,
+        headers: {},
+        json: async () => ({ success: false, message }),
+      } as Response);
+
+      const error = await client.getChannels().catch((caught: unknown) => caught);
+
+      // 403 本身足够权威：文案再像成功回执也还是权限问题，不是掉线。
+      expect(error).toBeInstanceOf(PermissionError);
+      expect(error).toHaveProperty('status', 403);
+      expect(error).not.toBeInstanceOf(SessionExpiredError);
+    },
+  );
 
   test('creates a single channel in the expected envelope', async () => {
     const channel: Partial<Channel> = {
@@ -587,9 +651,10 @@ describe('isPermissionError', () => {
     '没有权限执行该操作',
     '权限不足',
     '需要管理员权限',
-    '需要权限',
+    '需要管理权限',
     '仅限管理员',
-    '管理员权限',
+    '无管理员权限',
+    '管理员权限不足',
     'Unauthorized: 需要管理员权限',
     'permission required',
     'Administrator permission required',
@@ -608,6 +673,11 @@ describe('isPermissionError', () => {
     '权限组已更新',
     'permission group updated',
     '管理权限配置已保存',
+    // 「管理员权限」只是名词：成功回执和裸措辞都不能当成拒绝。
+    '管理员权限',
+    '管理员权限配置已保存',
+    '已授予管理员权限',
+    '需要权限',
   ])('does not treat ordinary business errors as denials: %s', (message) => {
     expect(isPermissionError(new Error(message))).toBe(false);
   });

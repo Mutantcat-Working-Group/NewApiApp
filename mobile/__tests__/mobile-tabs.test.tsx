@@ -588,15 +588,20 @@ describe('App mobile tab integration', () => {
     });
 
     pressTab(tree!, '渠道');
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+    // 管理员第一次打开渠道页同样只拉第 1 页（20 条）。
+    expect(clientSpies.getChannels).toHaveBeenCalledTimes(1);
+    expect(clientSpies.getChannels).toHaveBeenCalledWith(1, 20);
+
     pressTab(tree!, '看板');
     await ReactTestRenderer.act(async () => {
       await drainMicrotasks();
     });
-
-    // 渠道还是占位页，切过去不该发出任何请求。
-    expect(clientSpies.getChannels).not.toHaveBeenCalled();
-    // 切走的日志页只是 display:none：不重新加载，也不补下一页。
+    // 切走的日志/渠道页只是 display:none：不重新加载，也不补下一页。
     expect(clientSpies.getUsageLogs).toHaveBeenCalledTimes(1);
+    expect(clientSpies.getChannels).toHaveBeenCalledTimes(1);
 
     // 切回密钥/日志时屏幕仍然挂载：不重新加载，也不补下一页。
     pressTab(tree!, '密钥');
@@ -609,9 +614,11 @@ describe('App mobile tab integration', () => {
     });
     expect(clientSpies.getUsageLogs).toHaveBeenCalledTimes(1);
 
-    // 除了密钥页和日志页各自的第 1 页，其余客户端调用次数一点没涨。
+    // 除了密钥/日志/渠道页各自的第 1 页，其余客户端调用次数一点没涨。
     const expected = clientMethods.map((method, index) =>
-      method === 'getTokensPage' || method === 'getUsageLogs'
+      method === 'getTokensPage' ||
+      method === 'getUsageLogs' ||
+      method === 'getChannels'
         ? 1
         : before[index],
     );
@@ -654,6 +661,25 @@ describe('App mobile tab integration', () => {
     expect(
       hostNodesWithProps(tree!, { accessibilityLabel: '渠道' }),
     ).toHaveLength(0);
+  });
+
+  test('non-admin users get no channels tab and never call the channel API', async () => {
+    jest.mocked(loadSession).mockResolvedValue(regularUser);
+    jest.mocked(listAccounts).mockResolvedValue([regularUser]);
+    jest.mocked(loadSessionById).mockResolvedValue(regularUser);
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+
+    expect(tree!.root.findByType(MobileTabShell).props.showChannels).toBe(false);
+    expect(
+      hostNodesWithProps(tree!, { accessibilityLabel: '渠道' }),
+    ).toHaveLength(0);
+    // 没有入口就没有挂载：渠道接口一次都不该被调用。
+    expect(clientSpies.getChannels).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   test('gates channels on the live self role instead of a stale session snapshot', async () => {

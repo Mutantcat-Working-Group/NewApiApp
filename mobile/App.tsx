@@ -5,8 +5,9 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, StatusBar, StyleSheet, Text, View } from 'react-native';
+import { AppState, StatusBar, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import ChannelsScreen from './src/components/ChannelsScreen';
 import DashboardScreen from './src/components/DashboardScreen';
 import type { DashboardScreenProps } from './src/components/DashboardScreen';
 import KeysScreen from './src/components/KeysScreen';
@@ -90,10 +91,6 @@ function errorMessageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-const TAB_PLACEHOLDERS: Record<'channels', string> = {
-  channels: '渠道管理即将上线',
-};
-
 /** new-api 的管理员角色值（>= 这个数才有渠道等管理权限）。 */
 const ADMIN_ROLE = 10;
 
@@ -124,14 +121,9 @@ function MobileDashboard(props: DashboardScreenProps) {
             <UsageLogsScreen session={props.session} status={props.status} />
           );
         }
-        return (
-          <View style={styles.placeholder}>
-            <Text style={styles.placeholderTitle}>{TAB_PLACEHOLDERS[tab]}</Text>
-            <Text style={styles.placeholderText}>
-              该页面将在后续任务中接入。
-            </Text>
-          </View>
-        );
+        // 渠道页只有管理员看得到（标签栏已经按角色过滤），
+        // 打开时同样只拉第 1 页，写操作不再回拉。
+        return <ChannelsScreen session={props.session} />;
       }}
     />
   );
@@ -643,23 +635,6 @@ const styles = StyleSheet.create({
   boot: {
     flex: 1,
     backgroundColor: colors.background,
-  },
-  placeholder: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    padding: 24,
-    backgroundColor: colors.background,
-  },
-  placeholderTitle: {
-    fontSize: 17,
-    fontWeight: '700',
-    color: colors.text,
-  },
-  placeholderText: {
-    fontSize: 14,
-    color: colors.textSecondary,
   },
 });
 

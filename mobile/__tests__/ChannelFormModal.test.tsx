@@ -1,0 +1,377 @@
+import React from 'react';
+import { KeyboardAvoidingView, Text, TextInput } from 'react-native';
+import ReactTestRenderer from 'react-test-renderer';
+import ChannelFormModal from '../src/components/ChannelFormModal';
+import type { ChannelFormValues } from '../src/components/ChannelFormModal';
+import type { Channel } from '../src/types';
+
+/**
+ * 弹窗测试守住三件事：必填/整数/JSON 的校验，payload 的形状（编辑不带只读字段、
+ * 空 key 不回传），以及同步闩挡下的双击提交。
+ */
+
+function channel(overrides: Partial<Channel> = {}): Channel {
+  return {
+    id: 8,
+    type: 1,
+    status: 1,
+    name: '生产渠道',
+    key: 'sk-channel-secret-abcdef',
+    base_url: 'https://channel.example',
+    models: 'gpt-4o',
+    group: 'vip',
+    weight: 10,
+    priority: 5,
+    balance: 12.5,
+    used_quota: 100,
+    response_time: 200,
+    test_time: 300,
+    created_time: 400,
+    ...overrides,
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+type RenderOptions = {
+  mode?: 'create' | 'edit';
+  initial?: Channel;
+  defaultGroup?: string;
+  onSubmit?: (values: ChannelFormValues) => Promise<void>;
+};
+
+function render({
+  mode = 'create',
+  initial,
+  defaultGroup = 'default',
+  onSubmit = async () => undefined,
+}: RenderOptions = {}) {
+  const submit = jest.fn(onSubmit);
+  let tree: ReactTestRenderer.ReactTestRenderer | undefined;
+  ReactTestRenderer.act(() => {
+    tree = ReactTestRenderer.create(
+      <ChannelFormModal
+        mode={mode}
+        channel={initial}
+        defaultGroup={defaultGroup}
+        onClose={jest.fn()}
+        onSubmit={submit}
+      />,
+    );
+  });
+  return { tree: tree!, submit };
+}
+
+function type(
+  tree: ReactTestRenderer.ReactTestRenderer,
+  testID: string,
+  value: string,
+): void {
+  ReactTestRenderer.act(() => {
+    tree.root.findByProps({ testID }).props.onChangeText(value);
+  });
+}
+
+async function submitForm(
+  tree: ReactTestRenderer.ReactTestRenderer,
+): Promise<void> {
+  await ReactTestRenderer.act(async () => {
+    tree.root.findByProps({ testID: 'channel-form-submit' }).props.onPress();
+  });
+}
+
+function textsOf(tree: ReactTestRenderer.ReactTestRenderer): string[] {
+  return tree.root
+    .findAllByType(Text)
+    .map(node => [node.props.children].flat(Infinity).join(''));
+}
+
+async function fillRequired(
+  tree: ReactTestRenderer.ReactTestRenderer,
+): Promise<void> {
+  type(tree, 'channel-form-name', '新渠道');
+  type(tree, 'channel-form-key', 'sk-new-key');
+  type(tree, 'channel-form-models', 'gpt-4o,gpt-4o-mini');
+}
+
+test('创建模式提交固定字段，选中的类型和默认分组都在 payload 里', async () => {
+  const { tree, submit: onSubmit } = render({ defaultGroup: 'vip' });
+  await fillRequired(tree);
+  await submitForm(tree);
+
+  expect(onSubmit).toHaveBeenCalledTimes(1);
+  expect(onSubmit).toHaveBeenCalledWith({
+    type: 1,
+    name: '新渠道',
+    key: 'sk-new-key',
+    models: 'gpt-4o,gpt-4o-mini',
+    group: 'vip',
+    base_url: null,
+    model_mapping: null,
+    priority: null,
+    weight: null,
+    test_model: null,
+    auto_ban: 1,
+    remark: null,
+    setting: null,
+    param_override: null,
+    header_override: null,
+    settings: null,
+  });
+});
+
+test('切换常用类型或手填数字都改得到类型', async () => {
+  const { tree, submit: onSubmit } = render();
+  await fillRequired(tree);
+
+  ReactTestRenderer.act(() => {
+    tree.root.findByProps({ testID: 'channel-form-type-24' }).props.onPress();
+  });
+  expect(
+    tree.root.findByProps({ testID: 'channel-form-type' }).props.value,
+  ).toBe('24');
+  await submitForm(tree);
+  expect(onSubmit.mock.calls[0][0].type).toBe(24);
+
+  const second = render();
+  await fillRequired(second.tree);
+  type(second.tree, 'channel-form-type', '97');
+  await submitForm(second.tree);
+  expect(second.submit.mock.calls[0][0].type).toBe(97);
+});
+
+test('全部字段填好后按原样进 payload，JSON 仍是原始字符串', async () => {
+  const { tree, submit: onSubmit } = render();
+  await fillRequired(tree);
+  type(tree, 'channel-form-base-url', 'https://upstream.example/v1');
+  type(tree, 'channel-form-group', 'default');
+  type(tree, 'channel-form-model-mapping', '{"gpt-4o":"gpt-4o-mini"}');
+  type(tree, 'channel-form-priority', '7');
+  type(tree, 'channel-form-weight', '3');
+  type(tree, 'channel-form-test-model', 'gpt-4o-mini');
+  type(tree, 'channel-form-auto-ban', '0');
+  type(tree, 'channel-form-remark', '备注');
+  type(tree, 'channel-form-setting', '{"timeout":30}');
+  type(tree, 'channel-form-param-override', '{"temperature":0.5}');
+  type(tree, 'channel-form-header-override', '{"X-Test":"1"}');
+  type(tree, 'channel-form-settings', '{"force_format":true}');
+  await submitForm(tree);
+
+  expect(onSubmit).toHaveBeenCalledWith({
+    type: 1,
+    name: '新渠道',
+    key: 'sk-new-key',
+    models: 'gpt-4o,gpt-4o-mini',
+    group: 'default',
+    base_url: 'https://upstream.example/v1',
+    model_mapping: '{"gpt-4o":"gpt-4o-mini"}',
+    priority: 7,
+    weight: 3,
+    test_model: 'gpt-4o-mini',
+    auto_ban: 0,
+    remark: '备注',
+    setting: '{"timeout":30}',
+    param_override: '{"temperature":0.5}',
+    header_override: '{"X-Test":"1"}',
+    settings: '{"force_format":true}',
+  });
+});
+
+test('编辑模式带出原值，且只回传可写字段（不含状态/余额/时序）', async () => {
+  const initial = channel({
+    model_mapping: '{"gpt-4o":"gpt-4o-mini"}',
+    test_model: 'gpt-4o-mini',
+    auto_ban: 0,
+    remark: '原备注',
+    setting: '{"timeout":30}',
+    param_override: '{}',
+    header_override: '{}',
+    settings: '{}',
+  });
+  const { tree, submit: onSubmit } = render({ mode: 'edit', initial });
+
+  expect(
+    tree.root.findByProps({ testID: 'channel-form-name' }).props.value,
+  ).toBe('生产渠道');
+  expect(tree.root.findByProps({ testID: 'channel-form-type' }).props.value).toBe(
+    '1',
+  );
+  expect(tree.root.findByProps({ testID: 'channel-form-models' }).props.value).toBe(
+    'gpt-4o',
+  );
+  // 编辑时密钥框永远是空的：服务端不回明文，留空就是保持原 key。
+  expect(tree.root.findByProps({ testID: 'channel-form-key' }).props.value).toBe(
+    '',
+  );
+
+  await submitForm(tree);
+
+  const values = onSubmit.mock.calls[0][0] as ChannelFormValues;
+  expect(values.name).toBe('生产渠道');
+  expect(values).not.toHaveProperty('key');
+  ['status', 'balance', 'used_quota', 'response_time', 'test_time', 'created_time', 'channel_info', 'id'].forEach(
+    field => expect(values).not.toHaveProperty(field),
+  );
+});
+
+test('编辑时新填的 key 会随 payload 一起提交', async () => {
+  const { tree, submit: onSubmit } = render({
+    mode: 'edit',
+    initial: channel(),
+  });
+  type(tree, 'channel-form-key', ' sk-rotated ');
+  await submitForm(tree);
+
+  expect(onSubmit.mock.calls[0][0].key).toBe('sk-rotated');
+});
+
+test.each([
+  [{ name: '' }, '请输入渠道名称'],
+  [{ models: '' }, '请输入模型列表'],
+  [{ key: '' }, '请输入渠道密钥'],
+])('创建时必填项缺失会拦住提交：%p', async (override, message) => {
+  const { tree, submit: onSubmit } = render();
+  await fillRequired(tree);
+  Object.entries(override).forEach(([field, value]) => {
+    type(tree, `channel-form-${field}`, value);
+  });
+  await submitForm(tree);
+
+  expect(onSubmit).not.toHaveBeenCalled();
+  const error = tree.root.findByProps({ testID: 'channel-form-error' });
+  expect(
+    error.findAllByType(Text).map(node => node.props.children).join(''),
+  ).toBe(message);
+});
+
+test.each(['setting', 'param_override', 'header_override', 'settings', 'model_mapping'])(
+  '%s 填了就必须是合法 JSON',
+  async field => {
+    const { tree, submit: onSubmit } = render();
+    await fillRequired(tree);
+    type(tree, `channel-form-${field.replace('_', '-')}`, '{oops}');
+    await submitForm(tree);
+
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(textsOf(tree).join('\n')).toContain('不是合法的 JSON');
+  },
+);
+
+test.each([
+  ['priority', '1.5'],
+  ['priority', 'abc'],
+  ['weight', '-2.5'],
+  ['auto-ban', '2.5'],
+])('%s 只接受整数：%s', async (field, value) => {
+  const { tree, submit: onSubmit } = render();
+  await fillRequired(tree);
+  type(tree, `channel-form-${field}`, value);
+  await submitForm(tree);
+
+  expect(onSubmit).not.toHaveBeenCalled();
+  expect(textsOf(tree).join('\n')).toContain('必须是整数');
+});
+
+test('同一帧内连点提交只交一次；失败保留弹窗并就地报错', async () => {
+  const pending = deferred<void>();
+  const { tree, submit: onSubmit } = render({
+    onSubmit: () => pending.promise,
+  });
+  await fillRequired(tree);
+
+  await ReactTestRenderer.act(async () => {
+    const button = tree.root.findByProps({ testID: 'channel-form-submit' });
+    button.props.onPress();
+    button.props.onPress();
+  });
+  expect(onSubmit).toHaveBeenCalledTimes(1);
+
+  await ReactTestRenderer.act(async () => {
+    pending.reject(new Error('渠道名称已存在'));
+  });
+
+  // 失败不关弹窗：字段还在，错误贴在弹窗里。
+  expect(tree.root.findAllByProps({ testID: 'channel-form-name' })).not.toHaveLength(
+    0,
+  );
+  const error = tree.root.findByProps({ testID: 'channel-form-error' });
+  expect(error.props.accessibilityRole).toBe('alert');
+  expect(error.props.accessibilityLiveRegion).toBe('polite');
+  expect(
+    error.findAllByType(Text).map(node => node.props.children).join(''),
+  ).toBe('渠道名称已存在');
+
+  // 闩已复位：改完可以再交一次。
+  const retry = deferred<void>();
+  const { tree: retryTree, submit: retrySubmit } = render({
+    onSubmit: () => retry.promise,
+  });
+  await fillRequired(retryTree);
+  await submitForm(retryTree);
+  await ReactTestRenderer.act(async () => {
+    retry.resolve();
+  });
+  expect(retrySubmit).toHaveBeenCalledTimes(1);
+});
+
+test('弹窗声明为模态、标题是 header、整体包在 KeyboardAvoidingView 里', () => {
+  const { tree } = render();
+  const sheet = tree.root.findByProps({ testID: 'channel-form' });
+  expect(sheet.props.accessibilityViewIsModal).toBe(true);
+  expect(tree.root.findAllByType(KeyboardAvoidingView)).toHaveLength(1);
+  const header = tree.root
+    .findAllByType(Text)
+    .filter(node => node.props.accessibilityRole === 'header');
+  expect(header.map(node => node.props.children)).toContain('创建渠道');
+});
+
+test('编辑模式的标题和提交按钮都写明是保存', () => {
+  const { tree } = render({ mode: 'edit', initial: channel() });
+  const header = tree.root
+    .findAllByType(Text)
+    .filter(node => node.props.accessibilityRole === 'header');
+  expect(header.map(node => node.props.children)).toContain('编辑渠道');
+  expect(
+    tree.root.findByProps({ testID: 'channel-form-submit' }).props
+      .accessibilityLabel,
+  ).toBe('保存渠道');
+});
+
+test('类型不是正整数时报错，不发请求', async () => {
+  const { tree, submit: onSubmit } = render();
+  await fillRequired(tree);
+  type(tree, 'channel-form-type', '0');
+  await submitForm(tree);
+
+  expect(onSubmit).not.toHaveBeenCalled();
+  expect(textsOf(tree).join('\n')).toContain('请输入有效的渠道类型');
+});
+
+test('名称和模型先 trim 再校验', async () => {
+  const { tree, submit: onSubmit } = render();
+  type(tree, 'channel-form-name', '   ');
+  type(tree, 'channel-form-models', '  ');
+  await submitForm(tree);
+
+  expect(onSubmit).not.toHaveBeenCalled();
+  expect(textsOf(tree).join('\n')).toContain('请输入渠道名称');
+});
+
+test('弹窗里没有任何明文密钥的展示', async () => {
+  const { tree } = render({ mode: 'edit', initial: channel() });
+  const inputs = tree.root.findAllByType(TextInput);
+  inputs.forEach(input => {
+    expect(String(input.props.value ?? '')).not.toBe(
+      'sk-channel-secret-abcdef',
+    );
+  });
+  expect(textsOf(tree).join('\n')).not.toContain('sk-channel-secret-abcdef');
+});

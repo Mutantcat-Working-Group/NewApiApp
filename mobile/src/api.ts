@@ -390,7 +390,30 @@ const EXPLICIT_PERMISSION_DENIAL_PATTERN = new RegExp(
 /** HTTP 403 本身就足够权威，即便服务端没写任何拒绝措辞。 */
 const FORBIDDEN_STATUS_PATTERN = /(?:^|\D)403(?:\D|$)/;
 
+/**
+ * 站点明确拒绝一次操作时抛出。带上状态码，界面就不必再从提示文案里猜
+ * 这是不是权限问题——403 和不带「Unauthorized」前缀的拒绝提示
+ * （比如「需要管理员权限」）都不会被当成会话失效。
+ */
+export class PermissionError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message?: string) {
+    super(message || `请求被拒绝 (${status})`);
+    this.name = 'PermissionError';
+    this.status = status;
+  }
+}
+
+/**
+ * 分成两条来源：类型化的 PermissionError 是权威结论，其余靠文案兜底
+ * （200 + success:false 的管理端拒绝会被 request 也包成 PermissionError，
+ * 但从别处递上来的纯文本错误仍按收紧后的措辞判断）。
+ */
 export function isPermissionError(error: unknown): boolean {
+  if (error instanceof PermissionError) {
+    return true;
+  }
   if (!(error instanceof Error)) {
     return false;
   }
@@ -490,10 +513,13 @@ function isAuthFailure(response: RawResponse): boolean {
   const message = response.data?.message ?? '';
   // Keep explicit missing/expired credentials authoritative: new-api's
   // unauthenticated message itself starts with "无权进行此操作".
-  if (
-    EXPLICIT_PERMISSION_DENIAL_PATTERN.test(message) &&
-    !EXPLICIT_AUTH_FAILURE_PATTERN.test(message)
-  ) {
+  const credentialFailure = EXPLICIT_AUTH_FAILURE_PATTERN.test(message);
+  if (response.status === 403) {
+    // 403 说的是“这个账号有会话但没有这项权限”，重试刷新只会白白丢掉会话；
+    // 只有提示本身写明凭据缺失/过期时才当掉线处理。
+    return credentialFailure;
+  }
+  if (EXPLICIT_PERMISSION_DENIAL_PATTERN.test(message) && !credentialFailure) {
     return false;
   }
   if (response.data?.success) {
@@ -510,6 +536,22 @@ function isRefreshAuthFailure(response: RawResponse): boolean {
     isAuthFailure(response) ||
     REFRESH_AUTH_FAILURE_PATTERN.test(response.data?.message ?? '')
   );
+}
+
+/**
+ * - 403 一律是权限问题，不管服务端有没有写拒绝措辞；
+ * - 200 + success:false 的管理端拒绝（new-api 有时这么回）靠收紧后的措辞识别。
+ * 其余失败保持普通 Error，界面照原样展示服务端的话。
+ */
+function failureOf(response: RawResponse): Error {
+  const message = response.data?.message ?? '';
+  if (
+    response.status === 403 ||
+    EXPLICIT_PERMISSION_DENIAL_PATTERN.test(message)
+  ) {
+    return new PermissionError(response.status, message);
+  }
+  return new Error(message || `请求失败 (${response.status})`);
 }
 
 /**
@@ -2504,7 +2546,7 @@ export class NewApiClient {
         throw new RateLimitError(retryAfterMsOf(response.headers));
       }
       if (!response.data.success) {
-        throw new Error(response.data.message || `请求失败 (${response.status})`);
+        throw failureOf(response);
       }
       return response.data.data as T;
     }
@@ -2583,7 +2625,7 @@ export class NewApiClient {
     }
 
     if (!response.data.success) {
-      throw new Error(response.data.message || `请求失败 (${response.status})`);
+      throw failureOf(response);
     }
     return response.data.data as T;
   }

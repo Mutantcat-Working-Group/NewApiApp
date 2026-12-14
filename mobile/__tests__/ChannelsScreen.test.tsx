@@ -3,7 +3,7 @@ import { Alert, RefreshControl, Text, TextInput } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import ChannelsScreen from '../src/components/ChannelsScreen';
 import type { ChannelsCachePage } from '../src/components/ChannelsScreen';
-import { RateLimitError, accountIdOf } from '../src/api';
+import { PermissionError, RateLimitError, accountIdOf } from '../src/api';
 import type { StoredSession } from '../src/api';
 import { cacheKey, writeCache } from '../src/cache';
 import type { Channel, PageResult, SelfUser } from '../src/types';
@@ -1280,4 +1280,89 @@ test('渠道重名的普通报错不会把页面切进无权限态', async () =>
   // 仍然可以继续填入并重试：写入口没有被禁用。
   expect(isDisabled(screen, { testID: 'channels-create' })).toBe(false);
   expect(client().getChannels).toHaveBeenCalledTimes(1);
+});
+
+test('新建成功但刷新被限流时，回执不声称缓存列表里有新渠道', async () => {
+  mockChannelsPage(page([]));
+  const screen = render();
+  await flush();
+
+  apiMock.__config.getChannels = () =>
+    Promise.reject(new RateLimitError(15_000));
+
+  await fillCreateForm(screen);
+  await pressTestId(screen, 'channel-form-submit');
+
+  // 回执要等刷新落地：这一轮只拿到了限流，列表里没有新渠道。
+  const feedback = screen.root.findByProps({ testID: 'channels-feedback' });
+  const feedbackText = feedback
+    .findAllByType(Text)
+    .map(node => [node.props.children].flat(Infinity).join(''))
+    .join('\n');
+  expect(feedbackText).toContain('已创建渠道「新渠道」');
+  expect(feedbackText).toContain('刷新成功后会出现在列表里');
+  expect(feedbackText).not.toContain('已出现在列表');
+  // 降级不等于失败：限流横幅照旧提示原因。
+  expect(joinedText(screen)).toContain('站点请求频率已到上限');
+});
+
+test('下拉刷新会清掉上一轮的回执', async () => {
+  mockChannelsPage(
+    page([]),
+    page([channel({ id: 11, name: '新渠道' })], 1),
+    page([channel({ id: 11, name: '新渠道' })], 1),
+  );
+  const screen = render();
+  await flush();
+
+  await fillCreateForm(screen);
+  await pressTestId(screen, 'channel-form-submit');
+  expect(joinedText(screen)).toContain('已创建渠道「新渠道」');
+
+  // 回执描述的是刷新前的列表，刷新一发起就该收起来。
+  await ReactTestRenderer.act(async () => {
+    screen.root.findByType(RefreshControl).props.onRefresh();
+  });
+
+  expect(
+    screen.root.findAllByProps({ testID: 'channels-feedback' }),
+  ).toHaveLength(0);
+  expect(joinedText(screen)).not.toContain('已创建渠道');
+});
+
+test('非措辞的 403（需要管理员权限）进入无权限态而不是掉线', async () => {
+  mockChannelsPage(page([]));
+  apiMock.__config.createChannel = () =>
+    Promise.reject(new PermissionError(403, '需要管理员权限'));
+  const screen = render();
+  await flush();
+
+  await fillCreateForm(screen);
+  await pressTestId(screen, 'channel-form-submit');
+
+  // 提示里没有「无权限」这类措辞，靠状态码也得进无权限态。
+  expect(
+    screen.root.findAllByProps({ testID: 'channels-forbidden' }).length,
+  ).toBeGreaterThan(0);
+  expect(joinedText(screen)).toContain('当前账号没有渠道管理权限');
+  // 写入口一起禁用；页面本身还在，没有把用户踢回登录。
+  expect(isDisabled(screen, { testID: 'channels-create' })).toBe(true);
+  expect(joinedText(screen)).not.toContain('登录状态已失效');
+});
+
+test('权限组A 这类普通报错仍不进无权限态', async () => {
+  mockChannelsPage(page([]));
+  apiMock.__config.createChannel = () =>
+    Promise.reject(new Error('渠道「权限组A」已存在'));
+  const screen = render();
+  await flush();
+
+  await fillCreateForm(screen);
+  await pressTestId(screen, 'channel-form-submit');
+
+  expect(joinedText(screen)).toContain('渠道「权限组A」已存在');
+  expect(
+    screen.root.findAllByProps({ testID: 'channels-forbidden' }),
+  ).toHaveLength(0);
+  expect(isDisabled(screen, { testID: 'channels-create' })).toBe(false);
 });

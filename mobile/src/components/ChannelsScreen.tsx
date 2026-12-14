@@ -85,6 +85,12 @@ export function toCachedChannel(channel: Channel): CachedChannel {
 
 type LoadMode = 'initial' | 'more' | 'refresh';
 
+/**
+ * 一次加载的结局。新建成功后的回执必须按它分档措辞：降级时列表里
+ * 并没有新渠道，不能顺势说“已出现在列表里”。
+ */
+type LoadOutcome = 'loaded' | 'degraded' | 'failed' | 'stale';
+
 type ChannelsScope = {
   accountId: string;
   controller: AbortController;
@@ -205,6 +211,23 @@ function degradedText(
   return parts.join('，');
 }
 
+/**
+ * 新建成功的回执按刷新结局分档：
+ * - loaded：第 1 页真的从服务端回来了，新渠道就在这份列表里；
+ * - degraded（429 降级）：界面上是缓存或上一轮的数据，里面没有新渠道，
+ *   只能说“刷新成功后会出现在列表里”；
+ * - failed：刷新失败，原因另有横幅，回执照样只承诺它确实建成了。
+ */
+function createFeedback(name: string, outcome: LoadOutcome): string {
+  if (outcome === 'loaded') {
+    return `已创建渠道「${name}」`;
+  }
+  if (outcome === 'degraded') {
+    return `已创建渠道「${name}」，列表暂未刷新（显示的是缓存数据），刷新成功后会出现在列表里`;
+  }
+  return `已创建渠道「${name}」，列表刷新失败，请下拉刷新确认`;
+}
+
 export type ChannelsScreenProps = {
   session: StoredSession;
 };
@@ -297,7 +320,11 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
   }, []);
 
   const loadPage = useCallback(
-    async (target: ChannelsScope, nextPage: number, mode: LoadMode) => {
+    async (
+      target: ChannelsScope,
+      nextPage: number,
+      mode: LoadMode,
+    ): Promise<LoadOutcome> => {
       const generation = generationRef.current;
       const isStale = () =>
         scopeRef.current !== target || generationRef.current !== generation;
@@ -346,7 +373,7 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
       try {
         const result = await request();
         if (isStale()) {
-          return;
+          return 'stale';
         }
         const pageItems = result.items ?? [];
         // 短页就是末页：把 total 夹到实际行数，“加载更多”随之消失。
@@ -375,9 +402,10 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
             },
           );
         }
+        return 'loaded';
       } catch (cause) {
         if (isStale() || isAbortError(cause)) {
-          return;
+          return 'stale';
         }
         if (cause instanceof RateLimitError) {
           // 限流只代表这一轮没拿到数据：保留界面上的内容，最多补一份缓存。
@@ -387,7 +415,7 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
               cacheKey(target.accountId, CACHE_NAME),
             );
             if (isStale()) {
-              return;
+              return 'stale';
             }
             // 读也要过一遍投影：更早版本写下的缓存里可能还有 key 或覆盖配置，
             // 它们不能借“降级铺底”这条路回到 state 里。
@@ -412,6 +440,7 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
               itemsRef.current.length > 0,
             ),
           );
+          return 'degraded';
         } else if (isPermissionError(cause)) {
           // 403 不自动重试：权限不会自己变，重发只会继续烧预算。
           setForbidden(true);
@@ -419,6 +448,7 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
         } else {
           setError(messageOf(cause));
         }
+        return 'failed';
       } finally {
         if (scopeRef.current === target) {
           const latest = flightRef.current;
@@ -495,6 +525,8 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
     }
     // 下拉刷新开启新的一代：在飞的翻页请求不能再往替换后的列表里追加。
     invalidate();
+    // 上一轮的“已创建/已保存/测试通过”描述的是刷新前的列表，刷新一发起就作废。
+    setFeedback('');
     void loadPage(target, 1, 'refresh');
   }
 
@@ -708,8 +740,13 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
       invalidate();
       setForm(null);
       // 弹窗一关，失败原因就没了着落；成功也要给一句回执，别让用户猜。
-      setFeedback(`已创建渠道「${values.name}」`);
-      await loadPage(target, 1, 'refresh');
+      // 回执放在刷新之后：刷新可能降级成缓存，那时列表里并没有新渠道，
+      // 措辞必须说清“稍后刷新才看得到”，不能让人以为已经在列表里了。
+      const outcome = await loadPage(target, 1, 'refresh');
+      if (scopeRef.current !== target || outcome === 'stale') {
+        return;
+      }
+      setFeedback(createFeedback(values.name, outcome));
       return;
     }
 

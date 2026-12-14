@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   NewApiClient,
+  PermissionError,
   SessionExpiredError,
   __resetSecureMigrationStateForTests,
   isPermissionError,
@@ -253,6 +254,102 @@ describe('NewApiClient management API', () => {
     await expect(loadSession()).resolves.toBeNull();
   });
 
+  test('classifies HTTP 403 by status even without a denial phrase', async () => {
+    const message = '需要管理员权限';
+    const client = new NewApiClient(SITE);
+    const refresh = jest.spyOn(client, 'refresh');
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: false,
+      status: 403,
+      headers: {},
+      json: async () => ({ success: false, message }),
+    } as Response);
+
+    const error = await client.getChannels().catch((caught: unknown) => caught);
+
+    // 没有拒绝措辞、也没有「Unauthorized」前缀：靠状态码就够。
+    expect(error).toBeInstanceOf(PermissionError);
+    expect(error).toHaveProperty('status', 403);
+    expect(error).toHaveProperty('message', message);
+    expect(isPermissionError(error)).toBe(true);
+    expect(error).not.toBeInstanceOf(SessionExpiredError);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    // 403 不是掉线：会话必须原样留着，用户不该被登出。
+    await expect(loadSession()).resolves.toMatchObject({
+      access_token: ACCESS_TOKEN,
+    });
+  });
+
+  test('keeps a 403 with a bare Unauthorized prefix out of the auth path', async () => {
+    const client = new NewApiClient(SITE);
+    const refresh = jest.spyOn(client, 'refresh');
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: false,
+      status: 403,
+      headers: {},
+      json: async () => ({ success: false, message: 'Unauthorized' }),
+    } as Response);
+
+    const error = await client.getChannels().catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(PermissionError);
+    expect(refresh).not.toHaveBeenCalled();
+    await expect(loadSession()).resolves.toMatchObject({
+      access_token: ACCESS_TOKEN,
+    });
+  });
+
+  test('still expires a 403 that explicitly reports a dead credential', async () => {
+    const client = new NewApiClient(SITE);
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: false,
+      status: 403,
+      headers: {},
+      json: async () => ({ success: false, message: '未登录且未提供 access token' }),
+    } as Response);
+
+    const error = await client.getChannels().catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(SessionExpiredError);
+    await expect(loadSession()).resolves.toBeNull();
+  });
+
+  test('wraps a 200-with-success-false permission denial in the typed error', async () => {
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({ success: false, message: '没有权限执行该操作' }),
+    } as Response);
+
+    const error = await new NewApiClient(SITE)
+      .getChannels()
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(PermissionError);
+    expect(error).toHaveProperty('status', 200);
+    expect(isPermissionError(error)).toBe(true);
+  });
+
+  test('leaves an ordinary business failure as a plain error', async () => {
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({ success: false, message: '渠道「权限组A」已存在' }),
+    } as Response);
+
+    const error = await new NewApiClient(SITE)
+      .getChannels()
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(PermissionError);
+    expect(isPermissionError(error)).toBe(false);
+    expect(error).toHaveProperty('message', '渠道「权限组A」已存在');
+  });
+
   test('creates a single channel in the expected envelope', async () => {
     const channel: Partial<Channel> = {
       name: 'mobile-channel',
@@ -375,6 +472,11 @@ describe('NewApiClient management API', () => {
 });
 
 describe('isPermissionError', () => {
+  test('recognizes the typed permission error regardless of wording', () => {
+    expect(isPermissionError(new PermissionError(403, '需要管理员权限'))).toBe(true);
+    expect(isPermissionError(new PermissionError(403))).toBe(true);
+  });
+
   test.each([
     '请求失败 (403)',
     'Forbidden',

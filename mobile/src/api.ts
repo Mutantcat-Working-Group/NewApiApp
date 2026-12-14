@@ -371,14 +371,14 @@ function isAbortError(error: unknown): boolean {
  * 「渠道「权限组A」已存在」这种普通业务报错也会命中，界面就会误进无权限态。
  * 也不收「管理员权限」这种光秃秃的名词：new-api 的成功回执里同样会出现它
  * （「管理员权限配置已保存」「已授予管理员权限」），匹配上就把保存成功当成
- * 拒绝。这里只收自带否定或要求语义的拒绝形状——「无管理员权限」「管理员权限
- * 不足」「需要管理员权限」「仅限管理员」——外加英文的
+ * 拒绝。这里只收自带否定或要求语义的拒绝形状——「无/没有/缺少/未授予管理员
+ * 权限」「管理员权限不足/缺失」「需要管理员权限」「仅限管理员」——外加英文的
  * 「permission required」/「administrator permission required」。这些是管理端
  * 接口表达拒绝的常见措辞，而且常常还带着「Unauthorized」前缀，不写进这张表
  * 就会被当成会话失效而登出。
  */
 const PERMISSION_DENIAL_PHRASES =
-  'insufficient privileges|forbidden|permission denied|access denied|permission required|admin(?:istrator)? permission required|无权限|没有权限|权限不足|无管理员权限|管理员权限不足|需要管理员权限|需要管理权限|仅限管理员|无权|拒绝访问|禁止访问|访问被拒绝';
+  'insufficient privileges|forbidden|permission denied|access denied|permission required|admin(?:istrator)? permission required|无权限|没有权限|权限不足|(?:无|没有|缺少|未授予)管理员权限|管理员权限(?:不足|缺失)|需要管理员权限|需要管理权限|仅限管理员|无权|拒绝访问|禁止访问|访问被拒绝';
 
 export const PERMISSION_DENIAL_PATTERN = new RegExp(
   `unauthorized|${PERMISSION_DENIAL_PHRASES}`,
@@ -507,9 +507,13 @@ const PROACTIVE_REFRESH_COOLDOWN_MS = 60_000;
  * either side of the noun (「无效的令牌」 vs 「令牌失效」, "invalid token" vs
  * "token invalid") and often prefix it with 已/已经 or "has/is", so both orders
  * and those fillers are accepted.
+ *
+ * 「令牌过期」只在说的是凭据本身时才算失效：new-api 的令牌编辑接口会用
+ * 「令牌过期时间不能早于当前时间」「令牌过期时间已更新」这类业务文案，把它们
+ * 当成掉线会在保存表单时把用户踢出登录，所以后面紧跟 时间/日期/天数 时不算。
  */
 const EXPLICIT_AUTH_FAILURE_PATTERN =
-  /未登录|未提供\s*access\s*token|access\s*token\s*(?:无效|缺失|错误|过期)|invalid\s+(?:access\s+)?token|(?:access\s+)?token\s+(?:has\s+|is\s+)?(?:expired|invalid)|无效的?令牌|令牌\s*(?:已(?:经)?\s*)?(?:无效|过期|失效)|not\s+logged\s+in|login\s+(?:has\s+)?expired/i;
+  /未登录|未提供\s*access\s*token|access\s*token\s*(?:无效|缺失|错误|过期)|invalid\s+(?:access\s+)?token|(?:access\s+)?token\s+(?:has\s+|is\s+)?(?:expired|invalid)|无效的?令牌|令牌\s*(?:已(?:经)?\s*)?(?:无效|失效)|令牌\s*(?:已(?:经)?\s*)?过期(?!\s*(?:时间|日期|天数))|not\s+logged\s+in|login\s+(?:has\s+)?expired/i;
 const AUTH_FAILURE_PATTERN = new RegExp(
   `${EXPLICIT_AUTH_FAILURE_PATTERN.source}|unauthorized`,
   'i',

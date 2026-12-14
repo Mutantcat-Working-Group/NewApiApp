@@ -351,6 +351,77 @@ describe('NewApiClient management API', () => {
   );
 
   test.each([
+    '无效的令牌',
+    '令牌已失效',
+    '令牌失效',
+    '令牌已经过期',
+    '令牌过期',
+    'token has expired',
+    'access token has expired',
+  ])(
+    'still expires a 200 that reports an expired token: %s',
+    async (message) => {
+      const client = new NewApiClient(SITE);
+      // 没有刷新令牌：失效结论落地时客户端直接丢掉会话，不会再去打关键路由
+      // （刷新接口的客户端预算极小，测试里真发出去会把后面的用例堵住）。
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({ success: false, message }),
+      } as Response);
+
+      const error = await client.getChannels().catch((caught: unknown) => caught);
+
+      // 200 + success:false 也一样：凭据失效的措辞仍然优先于普通业务失败。
+      expect(error).toBeInstanceOf(SessionExpiredError);
+      expect(error).not.toBeInstanceOf(PermissionError);
+      await expect(loadSession()).resolves.toBeNull();
+    },
+  );
+
+  test.each([
+    '令牌过期时间已更新',
+    '令牌过期时间不能早于当前时间',
+    '令牌过期日期不能早于今天',
+    '令牌过期天数必须是正数',
+  ])(
+    'keeps a token-expiry business message a plain error: %s',
+    async (message) => {
+      const client = new NewApiClient(SITE);
+      const refresh = jest.spyOn(client, 'refresh');
+      jest.mocked(readSecret).mockResolvedValue(
+        JSON.stringify({
+          access_token: ACCESS_TOKEN,
+          refresh_token: 'refresh-token',
+          session_id: '',
+        }),
+      );
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({ success: false, message }),
+      } as Response);
+
+      const error = await client.getChannels().catch((caught: unknown) => caught);
+
+      // 「令牌过期时间」说的是表单字段，不是凭据：保存失败不能把人踢下线。
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(SessionExpiredError);
+      expect(error).not.toBeInstanceOf(PermissionError);
+      expect(isPermissionError(error)).toBe(false);
+      expect(error).toHaveProperty('message', message);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      await expect(loadSession()).resolves.toMatchObject({
+        access_token: ACCESS_TOKEN,
+        refresh_token: 'refresh-token',
+      });
+    },
+  );
+
+  test.each([
     '需要管理员权限',
     '需要管理权限',
     '仅限管理员',
@@ -449,6 +520,42 @@ describe('NewApiClient management API', () => {
     expect(error).toHaveProperty('status', 200);
     expect(isPermissionError(error)).toBe(true);
   });
+
+  test.each(['没有管理员权限', '缺少管理员权限', '您没有管理员权限'])(
+    'wraps a 200 admin denial in the typed error and keeps the session: %s',
+    async (message) => {
+      const client = new NewApiClient(SITE);
+      const refresh = jest.spyOn(client, 'refresh');
+      jest.mocked(readSecret).mockResolvedValue(
+        JSON.stringify({
+          access_token: ACCESS_TOKEN,
+          refresh_token: 'refresh-token',
+          session_id: '',
+        }),
+      );
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({ success: false, message }),
+      } as Response);
+
+      const error = await client.getChannels().catch((caught: unknown) => caught);
+
+      // 「没有/缺少管理员权限」是拒绝而不是掉线：会话和刷新令牌都要原样留着。
+      expect(error).toBeInstanceOf(PermissionError);
+      expect(error).toHaveProperty('status', 200);
+      expect(error).toHaveProperty('message', message);
+      expect(isPermissionError(error)).toBe(true);
+      expect(error).not.toBeInstanceOf(SessionExpiredError);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      await expect(loadSession()).resolves.toMatchObject({
+        access_token: ACCESS_TOKEN,
+        refresh_token: 'refresh-token',
+      });
+    },
+  );
 
   test('leaves an ordinary business failure as a plain error', async () => {
     jest.mocked(global.fetch).mockResolvedValue({
@@ -654,7 +761,12 @@ describe('isPermissionError', () => {
     '需要管理权限',
     '仅限管理员',
     '无管理员权限',
+    '没有管理员权限',
+    '您没有管理员权限',
+    '缺少管理员权限',
+    '未授予管理员权限',
     '管理员权限不足',
+    '管理员权限缺失',
     'Unauthorized: 需要管理员权限',
     'permission required',
     'Administrator permission required',
@@ -676,6 +788,7 @@ describe('isPermissionError', () => {
     // 「管理员权限」只是名词：成功回执和裸措辞都不能当成拒绝。
     '管理员权限',
     '管理员权限配置已保存',
+    '管理员权限已更新',
     '已授予管理员权限',
     '需要权限',
   ])('does not treat ordinary business errors as denials: %s', (message) => {

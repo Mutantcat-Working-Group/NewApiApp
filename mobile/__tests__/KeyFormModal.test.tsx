@@ -1,5 +1,5 @@
 import React from 'react';
-import { Text } from 'react-native';
+import { Modal, Text } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import KeyFormModal from '../src/components/KeyFormModal';
 import type { TokenPayload } from '../src/types';
@@ -285,4 +285,76 @@ test('弹窗暴露模态语义、可播报的错误和输入长度限制', async
   const errorText = tree.root.findByProps({ testID: 'key-form-error' });
   expect(errorText.props.accessibilityRole).toBe('alert');
   expect(errorText.props.accessibilityLiveRegion).toBe('polite');
+});
+
+test('提交在飞时关不掉弹窗：关闭按钮和返回键都被拦住', async () => {
+  let resolveSubmit!: () => void;
+  const pending = new Promise<void>(resolve => {
+    resolveSubmit = resolve;
+  });
+  const onClose = jest.fn();
+  let tree: ReactTestRenderer.ReactTestRenderer | undefined;
+  ReactTestRenderer.act(() => {
+    tree = ReactTestRenderer.create(
+      <KeyFormModal
+        defaultGroup="vip"
+        onClose={onClose}
+        onSubmit={() => pending}
+      />,
+    );
+  });
+
+  await type(tree!, 'key-form-name', '进行中的密钥');
+  await submit(tree!);
+
+  const closeButton = tree!.root.findByProps({
+    accessibilityLabel: '关闭创建密钥',
+  });
+  expect(closeButton.props.accessibilityState.disabled).toBe(true);
+  await ReactTestRenderer.act(async () => {
+    closeButton.props.onPress();
+  });
+  await ReactTestRenderer.act(async () => {
+    tree!.root.findByType(Modal).props.onRequestClose();
+  });
+  expect(onClose).not.toHaveBeenCalled();
+
+  await ReactTestRenderer.act(async () => {
+    resolveSubmit();
+  });
+  expect(
+    tree!.root.findByProps({ accessibilityLabel: '关闭创建密钥' }).props
+      .accessibilityState.disabled,
+  ).toBe(false);
+  await ReactTestRenderer.act(async () => {
+    tree!.root.findByType(Modal).props.onRequestClose();
+  });
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+test('提交失败后弹窗仍然可以关闭', async () => {
+  const onClose = jest.fn();
+  let tree: ReactTestRenderer.ReactTestRenderer | undefined;
+  ReactTestRenderer.act(() => {
+    tree = ReactTestRenderer.create(
+      <KeyFormModal
+        defaultGroup="vip"
+        onClose={onClose}
+        onSubmit={async () => {
+          throw new Error('密钥名称已存在');
+        }}
+      />,
+    );
+  });
+
+  await type(tree!, 'key-form-name', '重复密钥');
+  await submit(tree!);
+
+  expect(textsOf(tree!).join('\n')).toContain('密钥名称已存在');
+  await ReactTestRenderer.act(async () => {
+    tree!.root
+      .findByProps({ accessibilityLabel: '关闭创建密钥' })
+      .props.onPress();
+  });
+  expect(onClose).toHaveBeenCalledTimes(1);
 });

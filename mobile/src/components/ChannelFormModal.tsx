@@ -267,9 +267,21 @@ export default function ChannelFormModal({
 
   const editing = mode === 'edit';
   const selectedType = parseChannelType(typeText);
+  /**
+   * 提交在飞时不许关窗：请求落地前卸载弹窗，失败原因就再也没地方显示，
+   * 用户只看见渠道没建出来。同步闩和 state 一起看，同一帧也挡得住。
+   */
+  const closeBlocked = submitting || submittingRef.current;
+
+  function requestClose(): void {
+    if (submittingRef.current || submitting) {
+      return;
+    }
+    onClose();
+  }
 
   return (
-    <Modal transparent animationType="slide" onRequestClose={onClose}>
+    <Modal transparent animationType="slide" onRequestClose={requestClose}>
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -287,8 +299,10 @@ export default function ChannelFormModal({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={editing ? '关闭编辑渠道' : '关闭创建渠道'}
-                onPress={onClose}
-                style={styles.close}
+                accessibilityState={{ disabled: closeBlocked }}
+                disabled={closeBlocked}
+                onPress={requestClose}
+                style={[styles.close, closeBlocked && styles.closeDisabled]}
               >
                 <Text style={styles.closeText}>关闭</Text>
               </Pressable>
@@ -628,6 +642,9 @@ const styles = StyleSheet.create({
     minWidth: 44,
     alignItems: 'flex-end',
     justifyContent: 'center',
+  },
+  closeDisabled: {
+    opacity: 0.4,
   },
   closeText: {
     fontSize: 14,

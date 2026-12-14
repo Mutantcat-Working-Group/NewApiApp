@@ -1026,3 +1026,173 @@ test('打开编辑弹窗前不会渲染任何明文密钥输入框', async () =>
 
   expect(screen.root.findAllByType(TextInput)).toHaveLength(0);
 });
+
+/** 缓存白名单的字段清单，测试按它断言“多一个字段都不行”。 */
+const CACHED_CHANNEL_FIELDS = [
+  'id',
+  'type',
+  'status',
+  'name',
+  'models',
+  'group',
+  'weight',
+  'priority',
+  'balance',
+  'used_quota',
+  'response_time',
+  'test_time',
+  'created_time',
+  'remark',
+  'tag',
+];
+
+test('缓存只保存白名单字段：header_override 里的密钥也不落盘', async () => {
+  const headerSecret = 'Bearer sk-header-secret-98765';
+  mockChannelsPage(
+    page(
+      [
+        channel({
+          id: 12,
+          name: '覆盖配置渠道',
+          key: 'sk-plaintext-secret-123456',
+          header_override: JSON.stringify({ Authorization: headerSecret }),
+          param_override: JSON.stringify({ api_key: 'sk-param-secret-1' }),
+          setting: JSON.stringify({ token: 'sk-setting-secret-1' }),
+          other: 'sk-other-secret-1',
+          base_url: 'https://upstream.example',
+          test_model: 'gpt-4o-mini',
+        }),
+      ],
+      1,
+    ),
+  );
+  const screen = render();
+  await flush();
+
+  const raw = storageMock.__store.get(
+    cacheKey(accountIdOf(session), 'channels:page1'),
+  );
+  expect(raw).toBeTruthy();
+  [
+    headerSecret,
+    'sk-plaintext-secret-123456',
+    'sk-param-secret-1',
+    'sk-setting-secret-1',
+    'sk-other-secret-1',
+    'https://upstream.example',
+  ].forEach(secret => expect(raw).not.toContain(secret));
+
+  const cached = JSON.parse(raw as string) as {
+    savedAt: number;
+    data: ChannelsCachePage;
+  };
+  expect(Object.keys(cached.data.items[0]).sort()).toEqual(
+    [...CACHED_CHANNEL_FIELDS].sort(),
+  );
+  expect(cached.data.items[0]).toEqual({
+    id: 12,
+    type: 1,
+    status: 1,
+    name: '覆盖配置渠道',
+    models: 'gpt-4o',
+    group: 'default',
+    weight: 10,
+    priority: 5,
+    balance: 0,
+    used_quota: 0,
+    response_time: 0,
+    test_time: 0,
+    created_time: 0,
+    remark: null,
+    tag: null,
+  });
+  // 列表里当然也没有这些凭据。
+  expect(joinedText(screen)).not.toContain(headerSecret);
+});
+
+test('429 铺底读缓存时也过白名单，旧缓存里的密钥和覆盖配置进不了 state', async () => {
+  await writeCache<ChannelsCachePage>(
+    cacheKey(accountIdOf(session), 'channels:page1'),
+    {
+      items: [
+        channel({
+          id: 21,
+          name: '缓存渠道',
+          key: 'sk-cached-key-123456',
+          header_override: '{"Authorization":"Bearer sk-cached-header-1"}',
+        }),
+      ],
+      total: 1,
+    },
+  );
+
+  mockChannelsPage(Promise.reject(new RateLimitError(15_000)));
+  const screen = render();
+  await flush();
+
+  expect(joinedText(screen)).toContain('缓存渠道');
+  expect(joinedText(screen)).not.toContain('sk-cached-header-1');
+
+  // 打开编辑弹窗：header_override 若留在 state 里就会回填到输入框。
+  await press(screen, '编辑 缓存渠道');
+  expect(
+    screen.root.findByProps({ testID: 'channel-form-header-override' }).props
+      .value,
+  ).toBe('');
+  expect(
+    screen.root.findAllByType(TextInput).map(input => String(input.props.value ?? '')),
+  ).not.toContain('sk-cached-key-123456');
+});
+
+test('状态 3 显示为「自动禁用」，状态 2 仍是「禁用」', async () => {
+  mockChannelsPage(
+    page(
+      [
+        channel({ id: 1, name: '正常渠道', status: 1 }),
+        channel({ id: 2, name: '手动停用', status: 2 }),
+        channel({ id: 3, name: '自动停用', status: 3 }),
+      ],
+      3,
+    ),
+  );
+  const screen = render();
+  await flush();
+
+  const texts = textsOf(screen);
+  expect(texts).toContain('启用');
+  expect(texts).toContain('禁用');
+  expect(texts).toContain('自动禁用');
+});
+
+test('新建成功后反馈已创建渠道，并仍然只刷新第 1 页', async () => {
+  mockChannelsPage(page([]), page([channel({ id: 11, name: '新渠道' })], 1));
+  const screen = render();
+  await flush();
+
+  await fillCreateForm(screen);
+  await pressTestId(screen, 'channel-form-submit');
+
+  expect(joinedText(screen)).toContain('已创建渠道「新渠道」');
+  expect(client().createChannel).toHaveBeenCalledTimes(1);
+  expect(client().getChannels).toHaveBeenCalledTimes(2);
+  expect(client().getChannels).toHaveBeenLastCalledWith(1, 20);
+});
+
+test('渠道重名的普通报错不会把页面切进无权限态', async () => {
+  mockChannelsPage(page([]));
+  apiMock.__config.createChannel = () =>
+    Promise.reject(new Error('渠道「权限组A」已存在'));
+  const screen = render();
+  await flush();
+
+  await fillCreateForm(screen);
+  await pressTestId(screen, 'channel-form-submit');
+
+  expect(joinedText(screen)).toContain('渠道「权限组A」已存在');
+  expect(
+    screen.root.findAllByProps({ testID: 'channels-forbidden' }),
+  ).toHaveLength(0);
+  // 仍然可以继续填入并重试：写入口没有被禁用。
+  expect(isDisabled(screen, { testID: 'channels-create' })).toBe(false);
+  expect(client().getChannels).toHaveBeenCalledTimes(1);
+});

@@ -366,10 +366,37 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
+/**
+ * 权限拒绝只认明确的措辞。刻意不收裸的「permission」/「权限」：像
+ * 「渠道「权限组A」已存在」这种普通业务报错也会命中，界面就会误进无权限态。
+ */
+const PERMISSION_DENIAL_PHRASES =
+  'insufficient privileges|forbidden|permission denied|access denied|无权限|没有权限|权限不足|无权|拒绝访问|禁止访问|访问被拒绝';
+
+export const PERMISSION_DENIAL_PATTERN = new RegExp(
+  `unauthorized|${PERMISSION_DENIAL_PHRASES}`,
+  'i',
+);
+
+/**
+ * 鉴权判断用的更窄一份：new-api 会把「Unauthorized」加在权限拒绝和会话失效
+ * 两种消息前面，所以只有自带明确拒绝措辞的消息才算权限问题，光有前缀不算。
+ */
+const EXPLICIT_PERMISSION_DENIAL_PATTERN = new RegExp(
+  PERMISSION_DENIAL_PHRASES,
+  'i',
+);
+
+/** HTTP 403 本身就足够权威，即便服务端没写任何拒绝措辞。 */
+const FORBIDDEN_STATUS_PATTERN = /(?:^|\D)403(?:\D|$)/;
+
 export function isPermissionError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
   return (
-    error instanceof Error &&
-    /(403|forbidden|unauthorized|access denied|permission|无权|权限)/i.test(error.message)
+    PERMISSION_DENIAL_PATTERN.test(error.message) ||
+    FORBIDDEN_STATUS_PATTERN.test(error.message)
   );
 }
 
@@ -452,10 +479,10 @@ const AUTH_FAILURE_PATTERN = new RegExp(
   'i',
 );
 
-/** New API can prefix an ordinary permission denial with "Unauthorized". */
-const PERMISSION_DENIAL_PATTERN =
-  /insufficient privileges|forbidden|permission|access denied|无权|权限|拒绝访问|禁止访问|访问被拒绝/i;
-
+/**
+ * New API can prefix an ordinary permission denial with "Unauthorized", so a
+ * denial that carries its own wording outranks the generic auth prefixes.
+ */
 function isAuthFailure(response: RawResponse): boolean {
   if (response.status === 401) {
     return true;
@@ -464,7 +491,7 @@ function isAuthFailure(response: RawResponse): boolean {
   // Keep explicit missing/expired credentials authoritative: new-api's
   // unauthenticated message itself starts with "无权进行此操作".
   if (
-    PERMISSION_DENIAL_PATTERN.test(message) &&
+    EXPLICIT_PERMISSION_DENIAL_PATTERN.test(message) &&
     !EXPLICIT_AUTH_FAILURE_PATTERN.test(message)
   ) {
     return false;

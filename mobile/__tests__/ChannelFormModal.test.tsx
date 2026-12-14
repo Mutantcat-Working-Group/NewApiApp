@@ -1,5 +1,5 @@
 import React from 'react';
-import { KeyboardAvoidingView, Text, TextInput } from 'react-native';
+import { KeyboardAvoidingView, Modal, Text, TextInput } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import ChannelFormModal from '../src/components/ChannelFormModal';
 import type { ChannelFormValues } from '../src/components/ChannelFormModal';
@@ -46,6 +46,7 @@ type RenderOptions = {
   initial?: Channel;
   defaultGroup?: string;
   onSubmit?: (values: ChannelFormValues) => Promise<void>;
+  onClose?: () => void;
 };
 
 function render({
@@ -53,8 +54,10 @@ function render({
   initial,
   defaultGroup = 'default',
   onSubmit = async () => undefined,
+  onClose = () => undefined,
 }: RenderOptions = {}) {
   const submit = jest.fn(onSubmit);
+  const close = jest.fn(onClose);
   let tree: ReactTestRenderer.ReactTestRenderer | undefined;
   ReactTestRenderer.act(() => {
     tree = ReactTestRenderer.create(
@@ -62,12 +65,12 @@ function render({
         mode={mode}
         channel={initial}
         defaultGroup={defaultGroup}
-        onClose={jest.fn()}
+        onClose={close}
         onSubmit={submit}
       />,
     );
   });
-  return { tree: tree!, submit };
+  return { tree: tree!, submit, close };
 }
 
 function type(
@@ -374,4 +377,56 @@ test('弹窗里没有任何明文密钥的展示', async () => {
     );
   });
   expect(textsOf(tree).join('\n')).not.toContain('sk-channel-secret-abcdef');
+});
+
+test('提交在飞时关不掉弹窗：关闭按钮和返回键都被拦住', async () => {
+  const pending = deferred<void>();
+  const { tree, close: onClose } = render({
+    onSubmit: () => pending.promise,
+  });
+  await fillRequired(tree);
+  await submitForm(tree);
+
+  const closeButton = tree.root.findByProps({
+    accessibilityLabel: '关闭创建渠道',
+  });
+  expect(closeButton.props.accessibilityState.disabled).toBe(true);
+  await ReactTestRenderer.act(async () => {
+    closeButton.props.onPress();
+  });
+  await ReactTestRenderer.act(async () => {
+    tree.root.findByType(Modal).props.onRequestClose();
+  });
+  expect(onClose).not.toHaveBeenCalled();
+
+  // 提交落地之后恢复可关闭，返回键也重新生效。
+  await ReactTestRenderer.act(async () => {
+    pending.resolve();
+  });
+  expect(
+    tree.root.findByProps({ accessibilityLabel: '关闭创建渠道' }).props
+      .accessibilityState.disabled,
+  ).toBe(false);
+  await ReactTestRenderer.act(async () => {
+    tree.root.findByType(Modal).props.onRequestClose();
+  });
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+test('提交失败后弹窗仍然可以关闭', async () => {
+  const { tree, close: onClose } = render({
+    onSubmit: async () => {
+      throw new Error('渠道名称已存在');
+    },
+  });
+  await fillRequired(tree);
+  await submitForm(tree);
+
+  expect(textsOf(tree).join('\n')).toContain('渠道名称已存在');
+  await ReactTestRenderer.act(async () => {
+    tree.root
+      .findByProps({ accessibilityLabel: '关闭创建渠道' })
+      .props.onPress();
+  });
+  expect(onClose).toHaveBeenCalledTimes(1);
 });

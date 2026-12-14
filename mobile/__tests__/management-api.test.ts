@@ -379,18 +379,29 @@ describe('isPermissionError', () => {
     '请求失败 (403)',
     'Forbidden',
     'permission denied',
-    '无权进行此操作',
+    'insufficient privileges',
+    'ACCESS DENIED',
+    'Unauthorized, insufficient privileges',
+    '无权限管理渠道',
+    '没有权限执行该操作',
     '权限不足',
+    '当前账号无权进行此操作',
+    '拒绝访问',
+    '禁止访问',
+    '访问被拒绝',
   ])('recognizes permission errors: %s', (message) => {
     expect(isPermissionError(new Error(message))).toBe(true);
   });
 
-  test.each(['Unauthorized, insufficient privileges', 'ACCESS DENIED'])(
-    'recognizes New API admin denial messages: %s',
-    (message) => {
-      expect(isPermissionError(new Error(message))).toBe(true);
-    },
-  );
+  test.each([
+    // 普通的业务报错里也会出现「权限」，不能因此进入无权限态。
+    '渠道「权限组A」已存在',
+    '渠道「权限组A」保存成功',
+    '权限组已更新',
+    'permission group updated',
+  ])('does not treat ordinary business errors as denials: %s', (message) => {
+    expect(isPermissionError(new Error(message))).toBe(false);
+  });
 
   test.each([new Error('server error'), '403', { message: 'Forbidden' }, null])(
     'rejects non-Error and unrelated failures: %p',

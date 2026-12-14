@@ -29,11 +29,59 @@ import LoadMoreFooter from './LoadMoreFooter';
 const PAGE_SIZE = 20;
 const CACHE_NAME = 'channels:page1';
 
-/** 缓存里只存第 1 页成功的响应，限流时用来铺底。 */
+/**
+ * 缓存里只存第 1 页成功的响应，限流时用来铺底。
+ * 条目是白名单投影（见 toCachedChannel），不带密钥与覆盖配置。
+ */
 export type ChannelsCachePage = {
-  items: Channel[];
+  items: CachedChannel[];
   total: number;
 };
+
+/**
+ * 渠道缓存的白名单：只留可公开展示的元数据。除了 key，
+ * header_override / param_override / setting / other 里也可能塞着凭据，
+ * 所以这里按白名单投影，而不是“删掉 key”这种黑名单做法。
+ */
+export type CachedChannel = Pick<
+  Channel,
+  | 'id'
+  | 'type'
+  | 'status'
+  | 'name'
+  | 'models'
+  | 'group'
+  | 'weight'
+  | 'priority'
+  | 'balance'
+  | 'used_quota'
+  | 'response_time'
+  | 'test_time'
+  | 'created_time'
+  | 'remark'
+  | 'tag'
+>;
+
+/** 投影只挑白名单字段：白名单之外的东西不会被复制过来。 */
+export function toCachedChannel(channel: Channel): CachedChannel {
+  return {
+    id: channel.id,
+    type: channel.type,
+    status: channel.status,
+    name: channel.name,
+    models: channel.models,
+    group: channel.group,
+    weight: channel.weight ?? null,
+    priority: channel.priority ?? null,
+    balance: channel.balance,
+    used_quota: channel.used_quota,
+    response_time: channel.response_time,
+    test_time: channel.test_time,
+    created_time: channel.created_time,
+    remark: channel.remark ?? null,
+    tag: channel.tag ?? null,
+  };
+}
 
 type LoadMode = 'initial' | 'more' | 'refresh';
 
@@ -82,13 +130,27 @@ function appendItems(current: Channel[], incoming: Channel[]): Channel[] {
 }
 
 /**
- * 缓存白名单：剥掉渠道密钥。密钥是写操作才用得上的凭据，
- * 既不显示、也不落盘；服务端回传的 key 一律不留在本地副本里。
+ * 状态边界：明文密钥不进 React state。列表从不显示它，编辑表单也用
+ * “留空 = 保持原 key”，所以让它在 state 里多待一刻都没有意义。
  */
-function withoutChannelKey(channel: Channel): Channel {
+function stripChannelKey(channel: Channel): Channel {
+  if (!('key' in channel)) {
+    return channel;
+  }
   const clone = { ...channel };
   delete clone.key;
   return clone;
+}
+
+/** 渠道状态：1 启用、2 手动禁用、3 因测试失败被自动禁用。 */
+export function channelStatusLabel(status: number): string {
+  if (status === 1) {
+    return '启用';
+  }
+  if (status === 3) {
+    return '自动禁用';
+  }
+  return '禁用';
 }
 
 /** 余额只有站点真的算过才有意义：0 或缺失一律显示为 “-”。 */
@@ -201,10 +263,14 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
 
   const itemsRef = useRef<Channel[]>([]);
 
-  /** 替换列表时必须同步刷新 ref：429 的空列表判断不能落后一次提交。 */
+  /**
+   * 替换列表时必须同步刷新 ref：429 的空列表判断不能落后一次提交。
+   * 顺带在状态边界剥掉明文密钥：服务端回传的 key 不该在 state 里滞留。
+   */
   const applyItems = useCallback((next: Channel[]) => {
-    itemsRef.current = next;
-    setItems(next);
+    const sanitized = next.map(stripChannelKey);
+    itemsRef.current = sanitized;
+    setItems(sanitized);
   }, []);
 
   /** 推进 generation：之前所有在飞请求从此刻起都作废。 */
@@ -281,11 +347,11 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
         setForbidden(false);
         setNotice('');
         if (nextPage === 1) {
-          // 只缓存成功的第一页，且缓存副本里没有渠道密钥。
+          // 只缓存成功的第一页，且按白名单投影：密钥与覆盖配置都不落盘。
           void writeCache<ChannelsCachePage>(
             cacheKey(target.accountId, CACHE_NAME),
             {
-              items: merged.map(withoutChannelKey),
+              items: merged.map(toCachedChannel),
               total: nextTotal,
             },
           );
@@ -304,9 +370,9 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
             if (isStale()) {
               return;
             }
-            const cachedItems = (cached?.data?.items ?? []).map(
-              withoutChannelKey,
-            );
+            // 读也要过一遍投影：更早版本写下的缓存里可能还有 key 或覆盖配置，
+            // 它们不能借“降级铺底”这条路回到 state 里。
+            const cachedItems = (cached?.data?.items ?? []).map(toCachedChannel);
             if (cachedItems.length > 0 && itemsRef.current.length === 0) {
               savedAt = cached?.savedAt ?? null;
               applyItems(cachedItems);
@@ -594,6 +660,8 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
       }
       invalidate();
       setForm(null);
+      // 弹窗一关，失败原因就没了着落；成功也要给一句回执，别让用户猜。
+      setFeedback(`已创建渠道「${values.name}」`);
       await loadPage(target, 1, 'refresh');
       return;
     }
@@ -613,8 +681,8 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
     }
     invalidate();
     setForm(null);
+    // 本地副本不带明文 key（applyItems 在状态边界会再剥一次）。
     const local = { ...values };
-    // 本地副本不保留明文 key：列表从不显示它，缓存也必须剥掉。
     delete local.key;
     applyItems(
       itemsRef.current.map(current =>
@@ -821,7 +889,11 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
               <View
                 style={[
                   styles.badge,
-                  item.status === 1 ? styles.badgeOn : styles.badgeOff,
+                  item.status === 1
+                    ? styles.badgeOn
+                    : item.status === 3
+                    ? styles.badgeWarn
+                    : styles.badgeOff,
                 ]}
               >
                 <Text
@@ -829,10 +901,12 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
                     styles.badgeText,
                     item.status === 1
                       ? styles.badgeTextOn
+                      : item.status === 3
+                      ? styles.badgeTextWarn
                       : styles.badgeTextOff,
                   ]}
                 >
-                  {item.status === 1 ? '启用' : '禁用'}
+                  {channelStatusLabel(item.status)}
                 </Text>
               </View>
             </View>
@@ -1116,6 +1190,9 @@ const styles = StyleSheet.create({
   badgeOff: {
     backgroundColor: colors.dangerSoft,
   },
+  badgeWarn: {
+    backgroundColor: colors.warningSoft,
+  },
   badgeText: {
     fontSize: 11,
     fontWeight: '500',
@@ -1125,6 +1202,9 @@ const styles = StyleSheet.create({
   },
   badgeTextOff: {
     color: colors.danger,
+  },
+  badgeTextWarn: {
+    color: colors.warning,
   },
   cardMeta: {
     fontSize: 12,

@@ -255,7 +255,7 @@ describe('NewApiClient management API', () => {
   });
 
   test('classifies HTTP 403 by status even without a denial phrase', async () => {
-    const message = '需要管理员权限';
+    const message = '管理员操作被拒绝';
     const client = new NewApiClient(SITE);
     const refresh = jest.spyOn(client, 'refresh');
     jest.mocked(global.fetch).mockResolvedValue({
@@ -311,6 +311,105 @@ describe('NewApiClient management API', () => {
 
     const error = await client.getChannels().catch((caught: unknown) => caught);
 
+    expect(error).toBeInstanceOf(SessionExpiredError);
+    await expect(loadSession()).resolves.toBeNull();
+  });
+
+  test.each(['无效的令牌', '令牌已过期', 'token expired', 'invalid token'])(
+    'expires the session for a 403 that reports an expired token: %s',
+    async (message) => {
+      const client = new NewApiClient(SITE);
+      const refresh = jest.spyOn(client, 'refresh');
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: false,
+        status: 403,
+        headers: {},
+        json: async () => ({ success: false, message }),
+      } as Response);
+
+      const error = await client.getChannels().catch((caught: unknown) => caught);
+
+      // 令牌过期是凭据问题，不是「没有这项权限」：必须走掉线，而不是 403 横幅。
+      expect(error).toBeInstanceOf(SessionExpiredError);
+      expect(error).not.toBeInstanceOf(PermissionError);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      await expect(loadSession()).resolves.toBeNull();
+    },
+  );
+
+  test.each(['需要管理员权限', '仅限管理员', 'permission required'])(
+    'keeps a 403 with admin-only wording a permission error: %s',
+    async (message) => {
+      const client = new NewApiClient(SITE);
+      const refresh = jest.spyOn(client, 'refresh');
+      jest.mocked(global.fetch).mockResolvedValue({
+        ok: false,
+        status: 403,
+        headers: {},
+        json: async () => ({ success: false, message }),
+      } as Response);
+
+      const error = await client.getChannels().catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(PermissionError);
+      expect(error).toHaveProperty('status', 403);
+      expect(isPermissionError(error)).toBe(true);
+      expect(error).not.toBeInstanceOf(SessionExpiredError);
+      expect(refresh).not.toHaveBeenCalled();
+      // 权限不足不等于掉线：会话原样留着。
+      await expect(loadSession()).resolves.toMatchObject({
+        access_token: ACCESS_TOKEN,
+      });
+    },
+  );
+
+  test('keeps the session for a 200 denial hiding behind an Unauthorized prefix', async () => {
+    const message = 'Unauthorized: 需要管理员权限';
+    const client = new NewApiClient(SITE);
+    const refresh = jest.spyOn(client, 'refresh');
+    jest.mocked(readSecret).mockResolvedValue(
+      JSON.stringify({
+        access_token: ACCESS_TOKEN,
+        refresh_token: 'refresh-token',
+        session_id: '',
+      }),
+    );
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({ success: false, message }),
+    } as Response);
+
+    const error = await client.getChannels().catch((caught: unknown) => caught);
+
+    // 「Unauthorized」只是前缀，真正的结论写在后面的管理员权限措辞里。
+    expect(error).toBeInstanceOf(PermissionError);
+    expect(error).toHaveProperty('status', 200);
+    expect(error).toHaveProperty('message', message);
+    expect(isPermissionError(error)).toBe(true);
+    expect(error).not.toBeInstanceOf(SessionExpiredError);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    await expect(loadSession()).resolves.toMatchObject({
+      access_token: ACCESS_TOKEN,
+      refresh_token: 'refresh-token',
+    });
+  });
+
+  test('still expires a 200 that only says Unauthorized', async () => {
+    const client = new NewApiClient(SITE);
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: {},
+      json: async () => ({ success: false, message: 'unauthorized' }),
+    } as Response);
+
+    const error = await client.getChannels().catch((caught: unknown) => caught);
+
+    // 没有任何拒绝措辞：裸的 unauthorized 仍然是会话失效。
     expect(error).toBeInstanceOf(SessionExpiredError);
     await expect(loadSession()).resolves.toBeNull();
   });
@@ -487,6 +586,13 @@ describe('isPermissionError', () => {
     '无权限管理渠道',
     '没有权限执行该操作',
     '权限不足',
+    '需要管理员权限',
+    '需要权限',
+    '仅限管理员',
+    '管理员权限',
+    'Unauthorized: 需要管理员权限',
+    'permission required',
+    'Administrator permission required',
     '当前账号无权进行此操作',
     '拒绝访问',
     '禁止访问',
@@ -501,6 +607,7 @@ describe('isPermissionError', () => {
     '渠道「权限组A」保存成功',
     '权限组已更新',
     'permission group updated',
+    '管理权限配置已保存',
   ])('does not treat ordinary business errors as denials: %s', (message) => {
     expect(isPermissionError(new Error(message))).toBe(false);
   });

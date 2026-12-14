@@ -369,9 +369,12 @@ function isAbortError(error: unknown): boolean {
 /**
  * 权限拒绝只认明确的措辞。刻意不收裸的「permission」/「权限」：像
  * 「渠道「权限组A」已存在」这种普通业务报错也会命中，界面就会误进无权限态。
+ * 这里只收「管理员/管理权限」这类完整的拒绝短语：new-api 的管理端接口常用
+ * 「需要管理员权限」「仅限管理员」「permission required」表达拒绝，而且常常
+ * 还带着「Unauthorized」前缀，不写进这张表就会被当成会话失效而登出。
  */
 const PERMISSION_DENIAL_PHRASES =
-  'insufficient privileges|forbidden|permission denied|access denied|无权限|没有权限|权限不足|无权|拒绝访问|禁止访问|访问被拒绝';
+  'insufficient privileges|forbidden|permission denied|access denied|permission required|admin(?:istrator)? permission required|无权限|没有权限|权限不足|管理员权限|需要(?:管理员|管理)?权限|仅限管理员|无权|拒绝访问|禁止访问|访问被拒绝';
 
 export const PERMISSION_DENIAL_PATTERN = new RegExp(
   `unauthorized|${PERMISSION_DENIAL_PHRASES}`,
@@ -493,10 +496,12 @@ const PROACTIVE_REFRESH_COOLDOWN_MS = 60_000;
 /**
  * new-api reports a missing credential with HTTP 200 and a message such as
  * "无权进行此操作，未登录且未提供 access token", so the status code alone cannot
- * tell a dead session from an ordinary failure.
+ * tell a dead session from an ordinary failure. Token-level wording counts too:
+ * a 403 that says 「无效的令牌」/「token expired」 is an expired credential, not a
+ * missing permission, and must be refreshed instead of becoming a 403 banner.
  */
 const EXPLICIT_AUTH_FAILURE_PATTERN =
-  /未登录|未提供\s*access\s*token|access\s*token\s*(?:无效|缺失|错误|过期)|invalid\s+access\s+token|access\s+token\s+(?:expired|invalid)|not\s+logged\s+in|login\s+(?:has\s+)?expired/i;
+  /未登录|未提供\s*access\s*token|access\s*token\s*(?:无效|缺失|错误|过期)|invalid\s+access\s+token|access\s+token\s+(?:expired|invalid)|无效的?令牌|令牌\s*(?:无效|已过期|失效)|invalid\s+token|token\s+(?:expired|invalid)|not\s+logged\s+in|login\s+(?:has\s+)?expired/i;
 const AUTH_FAILURE_PATTERN = new RegExp(
   `${EXPLICIT_AUTH_FAILURE_PATTERN.source}|unauthorized`,
   'i',
@@ -504,7 +509,10 @@ const AUTH_FAILURE_PATTERN = new RegExp(
 
 /**
  * New API can prefix an ordinary permission denial with "Unauthorized", so a
- * denial that carries its own wording outranks the generic auth prefixes.
+ * denial that carries its own wording outranks the generic auth prefixes for
+ * every status. Only two things outrank the denial: HTTP 401 (the site said
+ * the session itself is gone) and a message that explicitly reports a missing
+ * or expired credential.
  */
 function isAuthFailure(response: RawResponse): boolean {
   if (response.status === 401) {
@@ -512,14 +520,17 @@ function isAuthFailure(response: RawResponse): boolean {
   }
   const message = response.data?.message ?? '';
   // Keep explicit missing/expired credentials authoritative: new-api's
-  // unauthenticated message itself starts with "无权进行此操作".
-  const credentialFailure = EXPLICIT_AUTH_FAILURE_PATTERN.test(message);
-  if (response.status === 403) {
-    // 403 说的是“这个账号有会话但没有这项权限”，重试刷新只会白白丢掉会话；
-    // 只有提示本身写明凭据缺失/过期时才当掉线处理。
-    return credentialFailure;
+  // unauthenticated message itself starts with "无权进行此操作", and a 403 can
+  // carry 「无效的令牌」/「token expired」 for an expired token.
+  if (EXPLICIT_AUTH_FAILURE_PATTERN.test(message)) {
+    return true;
   }
-  if (EXPLICIT_PERMISSION_DENIAL_PATTERN.test(message) && !credentialFailure) {
+  if (EXPLICIT_PERMISSION_DENIAL_PATTERN.test(message)) {
+    // 「Unauthorized: 需要管理员权限」这类文案说的是这项操作要管理员，不是会话没了。
+    return false;
+  }
+  if (response.status === 403) {
+    // 403 说的是“这个账号有会话但没有这项权限”，重试刷新只会白白丢掉会话。
     return false;
   }
   if (response.data?.success) {

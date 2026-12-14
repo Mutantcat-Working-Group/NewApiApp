@@ -535,6 +535,91 @@ test('429 用第 1 页缓存铺底并提示降级，不做自动重试', async (
   expect(client().getChannels).toHaveBeenCalledTimes(1);
 });
 
+test('429 缓存铺底后锁住所有写入口，并提示先刷新再管理', async () => {
+  await writeCache<ChannelsCachePage>(
+    cacheKey(accountIdOf(session), 'channels:page1'),
+    { items: [channel({ id: 21, name: '缓存渠道', status: 1 })], total: 1 },
+  );
+
+  mockChannelsPage(Promise.reject(new RateLimitError(15_000)));
+  const screen = render();
+  await flush();
+
+  // 提示说清楚：这批行是缓存，刷新成功之前不能管理。
+  const banner = screen.root.findByProps({ testID: 'channels-cache-hint-live' });
+  expect(banner.props.accessibilityRole).toBe('alert');
+  const hint = joinedText(screen);
+  expect(hint).toContain('当前是缓存数据');
+  expect(hint).toContain('刷新成功之前');
+
+  // 新建 + 每张卡片上的测试/启停/编辑/删除全部禁用。
+  expect(isDisabled(screen, { testID: 'channels-create' })).toBe(true);
+  ['测试 缓存渠道', '停用 缓存渠道', '编辑 缓存渠道', '删除 缓存渠道'].forEach(
+    label => expect(isDisabled(screen, { accessibilityLabel: label })).toBe(true),
+  );
+
+  // 就算有办法触发，也一个写请求都不发、编辑弹窗也不打开。
+  await pressTestId(screen, 'channels-create');
+  await press(screen, '停用 缓存渠道');
+  await press(screen, '测试 缓存渠道');
+  await press(screen, '编辑 缓存渠道');
+  await press(screen, '删除 缓存渠道');
+  expect(client().createChannel).not.toHaveBeenCalled();
+  expect(client().updateChannelStatus).not.toHaveBeenCalled();
+  expect(client().testChannel).not.toHaveBeenCalled();
+  expect(client().updateChannel).not.toHaveBeenCalled();
+  expect(client().deleteChannel).not.toHaveBeenCalled();
+  expect(
+    screen.root.findAllByProps({ testID: 'channel-form-name' }),
+  ).toHaveLength(0);
+
+  // 读还留着：重试/刷新照常可用。
+  expect(
+    screen.root.findAllByProps({ accessibilityLabel: '重试加载渠道列表' }).length,
+  ).toBeGreaterThan(0);
+  expect(
+    screen.root.findAllByProps({ accessibilityLabel: '刷新缓存数据后再管理渠道' })
+      .length,
+  ).toBeGreaterThan(0);
+});
+
+test('刷新成功后解除缓存锁：提示消失、写入口重新放行', async () => {
+  await writeCache<ChannelsCachePage>(
+    cacheKey(accountIdOf(session), 'channels:page1'),
+    { items: [channel({ id: 21, name: '缓存渠道', status: 1 })], total: 1 },
+  );
+
+  mockChannelsPage(Promise.reject(new RateLimitError(15_000)));
+  const screen = render();
+  await flush();
+
+  expect(
+    screen.root.findAllByProps({ testID: 'channels-cache-hint' }).length,
+  ).toBeGreaterThan(0);
+  expect(isDisabled(screen, { testID: 'channels-create' })).toBe(true);
+
+  // 用户下拉刷新，这一轮真的拿到了第 1 页。
+  apiMock.__config.getChannels = () =>
+    Promise.resolve(page([channel({ id: 22, name: '实时渠道', status: 1 })], 1));
+  await ReactTestRenderer.act(async () => {
+    screen.root.findByType(RefreshControl).props.onRefresh();
+  });
+
+  expect(
+    screen.root.findAllByProps({ testID: 'channels-cache-hint' }),
+  ).toHaveLength(0);
+  expect(joinedText(screen)).not.toContain('缓存渠道');
+  expect(joinedText(screen)).toContain('实时渠道');
+  expect(isDisabled(screen, { testID: 'channels-create' })).toBe(false);
+  ['测试 实时渠道', '停用 实时渠道', '编辑 实时渠道', '删除 实时渠道'].forEach(
+    label => expect(isDisabled(screen, { accessibilityLabel: label })).toBe(false),
+  );
+
+  // 放行是真的：启停立刻发一次请求。
+  await press(screen, '停用 实时渠道');
+  expect(client().updateChannelStatus).toHaveBeenCalledWith(22, 2);
+});
+
 test('429 且既无数据也无缓存时不声称“已保留当前数据”', async () => {
   mockChannelsPage(Promise.reject(new RateLimitError(15_000)));
   const screen = render();
@@ -1110,7 +1195,7 @@ test('缓存只保存白名单字段：header_override 里的密钥也不落盘'
   expect(joinedText(screen)).not.toContain(headerSecret);
 });
 
-test('429 铺底读缓存时也过白名单，旧缓存里的密钥和覆盖配置进不了 state', async () => {
+test('429 铺底读缓存时也过白名单：旧缓存里的密钥和覆盖配置上不了屏', async () => {
   await writeCache<ChannelsCachePage>(
     cacheKey(accountIdOf(session), 'channels:page1'),
     {
@@ -1130,18 +1215,18 @@ test('429 铺底读缓存时也过白名单，旧缓存里的密钥和覆盖配�
   const screen = render();
   await flush();
 
-  expect(joinedText(screen)).toContain('缓存渠道');
-  expect(joinedText(screen)).not.toContain('sk-cached-header-1');
-
-  // 打开编辑弹窗：header_override 若留在 state 里就会回填到输入框。
-  await press(screen, '编辑 缓存渠道');
-  expect(
-    screen.root.findByProps({ testID: 'channel-form-header-override' }).props
-      .value,
-  ).toBe('');
+  const joined = joinedText(screen);
+  expect(joined).toContain('缓存渠道');
+  expect(joined).not.toContain('sk-cached-header-1');
+  // 凭据连输入框都进不去：缓存铺底时编辑入口整体锁上，不会回填任何字段。
   expect(
     screen.root.findAllByType(TextInput).map(input => String(input.props.value ?? '')),
   ).not.toContain('sk-cached-key-123456');
+  expect(isDisabled(screen, { accessibilityLabel: '编辑 缓存渠道' })).toBe(true);
+  await press(screen, '编辑 缓存渠道');
+  expect(
+    screen.root.findAllByProps({ testID: 'channel-form-header-override' }),
+  ).toHaveLength(0);
 });
 
 test('状态 3 显示为「自动禁用」，状态 2 仍是「禁用」', async () => {

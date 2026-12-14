@@ -260,8 +260,25 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
   const [forbidden, setForbidden] = useState(false);
   const [form, setForm] = useState<FormState>(null);
   const [testingId, setTestingId] = useState<number | null>(null);
+  /**
+   * 当前列表是不是 429 时从缓存铺底来的。为真时所有写操作（新建/编辑/启停/
+   * 删除/测试）一律禁用，只有刷新/重试/“加载更多”还能用。
+   */
+  const [cacheHydrated, setCacheHydrated] = useState(false);
 
   const itemsRef = useRef<Channel[]>([]);
+  /**
+   * 缓存铺底的同步标记。缓存里只有展示用的白名单字段（没有 key、覆盖配置，
+   * 状态也可能是旧的），所以这一批列表只能读不能写：编辑会把缺失字段当 null
+   * 提交上去，启停会基于过期状态算反。state 要等下一次提交才生效，
+   * 同一帧里的按压看不见它，所以另记一份 ref。
+   */
+  const cacheHydratedRef = useRef(false);
+
+  const markCacheHydrated = useCallback((value: boolean) => {
+    cacheHydratedRef.current = value;
+    setCacheHydrated(value);
+  }, []);
 
   /**
    * 替换列表时必须同步刷新 ref：429 的空列表判断不能落后一次提交。
@@ -347,6 +364,8 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
         setForbidden(false);
         setNotice('');
         if (nextPage === 1) {
+          // 真的从服务端拿到了第 1 页：缓存铺底的列表已被替换，写操作重新放行。
+          markCacheHydrated(false);
           // 只缓存成功的第一页，且按白名单投影：密钥与覆盖配置都不落盘。
           void writeCache<ChannelsCachePage>(
             cacheKey(target.accountId, CACHE_NAME),
@@ -382,6 +401,8 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
                   ? cached.data.total
                   : cachedItems.length,
               );
+              // 这批行只够展示：缺字段、状态也可能过期，写操作必须锁上。
+              markCacheHydrated(true);
             }
           }
           setNotice(
@@ -414,7 +435,7 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
         }
       }
     },
-    [applyItems],
+    [applyItems, markCacheHydrated],
   );
 
   // 新 scope（首次挂载或换账号）清空旧界面重新拉第 1 页；离开时中断在途请求。
@@ -427,6 +448,8 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
     // 必须在这里复位，否则新账号的按钮会一直停在禁用态。
     mutatingRef.current = null;
     testingRef.current = null;
+    // 新账号还没读到任何缓存：写入口先按“正常数据”对待。
+    markCacheHydrated(false);
     applyItems([]);
     setPage(0);
     setTotal(0);
@@ -450,7 +473,7 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
         flightRef.current = null;
       }
     };
-  }, [scope, loadPage, applyItems, invalidate]);
+  }, [scope, loadPage, applyItems, invalidate, markCacheHydrated]);
 
   const currentScope = () => scopeRef.current;
 
@@ -515,7 +538,12 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
   async function toggleStatus(channel: Channel) {
     const target = currentScope();
     // 闩在 await 之前同步落位：同一帧里的第二下按压走不到发请求那一步。
-    if (!target || forbidden || mutatingRef.current !== null) {
+    if (
+      !target ||
+      forbidden ||
+      cacheHydratedRef.current ||
+      mutatingRef.current !== null
+    ) {
       return;
     }
     mutatingRef.current = target;
@@ -550,7 +578,12 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
 
   async function runTest(channel: Channel) {
     const target = currentScope();
-    if (!target || forbidden || testingRef.current !== null) {
+    if (
+      !target ||
+      forbidden ||
+      cacheHydratedRef.current ||
+      testingRef.current !== null
+    ) {
       return;
     }
     testingRef.current = target;
@@ -582,7 +615,12 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
 
   async function removeChannel(channel: Channel) {
     const target = currentScope();
-    if (!target || forbidden || mutatingRef.current !== null) {
+    if (
+      !target ||
+      forbidden ||
+      cacheHydratedRef.current ||
+      mutatingRef.current !== null
+    ) {
       return;
     }
     mutatingRef.current = target;
@@ -613,7 +651,12 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
 
   function confirmDelete(channel: Channel) {
     // 同一帧里刚发起的动作还没提交 state：同步闩一起看，别再弹一个确认框。
-    if (forbidden || mutating || mutatingRef.current !== null) {
+    if (
+      forbidden ||
+      cacheHydratedRef.current ||
+      mutating ||
+      mutatingRef.current !== null
+    ) {
       return;
     }
     Alert.alert(
@@ -641,6 +684,10 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
     }
     if (!form) {
       throw new Error('表单状态已失效，请重新打开');
+    }
+    if (cacheHydratedRef.current) {
+      // 兜底：弹窗打开后才被 429 铺底换代的情况也不许把缓存行写回服务端。
+      throw new Error('当前是缓存数据，请先刷新成功后再提交');
     }
     if (form.mode === 'create') {
       try {
@@ -694,11 +741,16 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
 
   const hasMore = items.length > 0 && items.length < total;
   const showEmptyState = !initialLoading && items.length === 0;
-  /** 403 之后所有写入口一起禁用：读还可以，写一律不发。 */
-  const actionDisabled = forbidden || mutating || testingId !== null;
+  /**
+   * 403 之后所有写入口一起禁用：读还可以，写一律不发。
+   * 缓存铺底（429）同理：缓存里没有完整字段，状态也可能过期，
+   * 刷新成功之前只允许读。
+   */
+  const actionDisabled =
+    forbidden || cacheHydrated || mutating || testingId !== null;
 
   function openCreate() {
-    if (actionDisabled) {
+    if (actionDisabled || cacheHydratedRef.current) {
       return;
     }
     setFeedback('');
@@ -706,7 +758,7 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
   }
 
   function openEdit(channel: Channel) {
-    if (actionDisabled) {
+    if (actionDisabled || cacheHydratedRef.current) {
       return;
     }
     setFeedback('');
@@ -798,6 +850,37 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
               style={styles.bannerAction}
             >
               <Text style={styles.bannerActionText}>重试</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {cacheHydrated ? (
+          <View
+            style={[styles.banner, styles.bannerWarning]}
+            testID="channels-cache-hint"
+          >
+            {/* 缓存行只够展示：把“先刷新再管理”说清楚，别让用户以为按钮坏了。 */}
+            <View
+              style={styles.bannerBody}
+              testID="channels-cache-hint-live"
+              accessibilityRole="alert"
+              accessibilityLiveRegion="polite"
+            >
+              <Text style={styles.bannerWarningTitle}>当前是缓存数据</Text>
+              <Text style={styles.bannerText}>
+                列表来自本机缓存：字段不完整，状态也可能已过期。
+              </Text>
+              <Text style={styles.bannerText}>
+                刷新成功之前，新建、编辑、启停、测试和删除都已禁用；请先下拉刷新或点重试。
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="刷新缓存数据后再管理渠道"
+              onPress={handleRefresh}
+              style={styles.bannerAction}
+            >
+              <Text style={styles.bannerActionText}>刷新</Text>
             </Pressable>
           </View>
         ) : null}

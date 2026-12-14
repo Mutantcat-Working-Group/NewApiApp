@@ -26,6 +26,7 @@ import {
 import type {
   ApiEnvelope,
   Channel,
+  ChannelUpdatePayload,
   EncryptionKeyInfo,
   LogItem,
   LogStat,
@@ -2279,6 +2280,41 @@ export function formatQuota(quota: number, status: NewApiStatus | null): string 
   return `$${usd}`;
 }
 
+const CHANNEL_UPDATE_WRITABLE_FIELDS = [
+  'id',
+  'type',
+  'name',
+  'key',
+  'base_url',
+  'models',
+  'group',
+  'weight',
+  'priority',
+  'model_mapping',
+  'test_model',
+  'auto_ban',
+  'status_code_mapping',
+  'tag',
+  'remark',
+  'setting',
+  'param_override',
+  'header_override',
+  'settings',
+  'other',
+] as const satisfies readonly (keyof ChannelUpdatePayload)[];
+
+function sanitizeChannelUpdatePayload(
+  channel: ChannelUpdatePayload,
+): ChannelUpdatePayload {
+  const sanitized: Record<string, unknown> = {};
+  for (const field of CHANNEL_UPDATE_WRITABLE_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(channel, field)) {
+      sanitized[field] = channel[field];
+    }
+  }
+  return sanitized as ChannelUpdatePayload;
+}
+
 export class NewApiClient {
   /** When the token was last refreshed ahead of time, to keep a skewed clock in check. */
   private lastProactiveRefreshAt = 0;
@@ -2840,11 +2876,11 @@ export class NewApiClient {
     });
   }
 
-  updateChannel(channel: Partial<Channel> & { id: number }): Promise<void> {
+  updateChannel(channel: ChannelUpdatePayload): Promise<void> {
     return this.request<void>('/api/channel/', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(channel),
+      body: JSON.stringify(sanitizeChannelUpdatePayload(channel)),
     });
   }
 
@@ -2857,7 +2893,7 @@ export class NewApiClient {
   }
 
   testChannel(id: number, testModel?: string): Promise<unknown> {
-    const query = testModel ? `?test_model=${encodeURIComponent(testModel)}` : '';
+    const query = testModel ? `?model=${encodeURIComponent(testModel)}` : '';
     return this.request<unknown>(`/api/channel/test/${id}${query}`);
   }
 

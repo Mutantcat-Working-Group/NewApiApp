@@ -153,6 +153,29 @@ export type Channel = {
   };
 };
 
+export type ChannelUpdatePayload = {
+  id: number;
+  type?: number;
+  name?: string;
+  key?: string;
+  base_url?: string | null;
+  models?: string;
+  group?: string;
+  weight?: number | null;
+  priority?: number | null;
+  model_mapping?: string | null;
+  test_model?: string | null;
+  auto_ban?: number | null;
+  status_code_mapping?: string | null;
+  tag?: string | null;
+  remark?: string | null;
+  setting?: string | null;
+  param_override?: string | null;
+  header_override?: string | null;
+  settings?: string | null;
+  other?: string;
+};
+
 export type LogStat = {
   quota: number;
   rpm: number;

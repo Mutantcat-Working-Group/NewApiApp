@@ -5,7 +5,13 @@ import {
   isPermissionError,
 } from '../src/api';
 import { readSecret } from '../src/secure-store';
-import type { Channel, LogItem, PageResult, TokenPayload } from '../src/types';
+import type {
+  Channel,
+  ChannelUpdatePayload,
+  LogItem,
+  PageResult,
+  TokenPayload,
+} from '../src/types';
 
 jest.mock('@react-native-async-storage/async-storage', () => ({
   __esModule: true,
@@ -211,13 +217,73 @@ describe('NewApiClient management API', () => {
   });
 
   test('updates a channel with its id in the JSON body', async () => {
-    const channel: Partial<Channel> & { id: number } = { id: 8, name: 'renamed-channel' };
+    const channel: ChannelUpdatePayload = { id: 8, name: 'renamed-channel' };
     jest.mocked(global.fetch).mockResolvedValue(successResponse(undefined));
 
     await expect(new NewApiClient(SITE).updateChannel(channel)).resolves.toBeUndefined();
     expectRequest('/api/channel/', 'PUT', channel);
     expect(jest.mocked(global.fetch).mock.calls[0][1]?.headers).toMatchObject({
       'Content-Type': 'application/json',
+    });
+  });
+
+  test('omits read-only fields when updating a complete fetched channel', async () => {
+    const channel: Channel = {
+      id: 8,
+      type: 1,
+      status: 1,
+      name: 'fetched-channel',
+      key: 'sk-test',
+      base_url: 'https://channel.example/v1',
+      models: 'gpt-4o',
+      group: 'default',
+      weight: 10,
+      priority: 5,
+      balance: 12.5,
+      used_quota: 100,
+      response_time: 200,
+      test_time: 300,
+      created_time: 400,
+      model_mapping: '{"gpt-4o":"gpt-4o-mini"}',
+      test_model: 'gpt-4o-mini',
+      auto_ban: 1,
+      status_code_mapping: '{"429":1}',
+      tag: 'mobile',
+      remark: 'fetched',
+      setting: '{"timeout":30}',
+      param_override: '{}',
+      header_override: '{}',
+      settings: '{}',
+      other: 'https://channel.example',
+      channel_info: { is_multi_key: true, multi_key_size: 2 },
+    };
+    const update = channel as unknown as ChannelUpdatePayload;
+    jest.mocked(global.fetch).mockResolvedValue(successResponse(undefined));
+
+    await expect(
+      new NewApiClient(SITE).updateChannel(update),
+    ).resolves.toBeUndefined();
+    expectRequest('/api/channel/', 'PUT', {
+      id: 8,
+      type: 1,
+      name: 'fetched-channel',
+      key: 'sk-test',
+      base_url: 'https://channel.example/v1',
+      models: 'gpt-4o',
+      group: 'default',
+      weight: 10,
+      priority: 5,
+      model_mapping: '{"gpt-4o":"gpt-4o-mini"}',
+      test_model: 'gpt-4o-mini',
+      auto_ban: 1,
+      status_code_mapping: '{"429":1}',
+      tag: 'mobile',
+      remark: 'fetched',
+      setting: '{"timeout":30}',
+      param_override: '{}',
+      header_override: '{}',
+      settings: '{}',
+      other: 'https://channel.example',
     });
   });
 
@@ -236,7 +302,7 @@ describe('NewApiClient management API', () => {
     jest.mocked(global.fetch).mockResolvedValue(successResponse(result));
 
     await expect(new NewApiClient(SITE).testChannel(8, 'gpt-4o / mini')).resolves.toEqual(result);
-    expectRequest('/api/channel/test/8?test_model=gpt-4o%20%2F%20mini');
+    expectRequest('/api/channel/test/8?model=gpt-4o%20%2F%20mini');
   });
 
   test('tests a channel without adding an empty query string', async () => {

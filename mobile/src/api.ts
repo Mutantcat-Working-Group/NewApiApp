@@ -824,10 +824,14 @@ function cacheMemorySession(session: StoredSession, makeActive: boolean, error: 
   blockPlaintextPersistence = true;
   publishSecureStorageStatus({
     secureWriteFailed: true,
-    cleanupPending: legacyCleanupPending,
+    cleanupPending: hasPendingCleanup(),
     memorySessionActive: true,
   });
   console.warn('Unable to persist the newest session securely; keeping it in memory', error);
+}
+
+function hasPendingCleanup(): boolean {
+  return legacyCleanupPending || secretCleanupPending;
 }
 
 function publishCurrentSecureStorageStatus(): void {
@@ -1569,8 +1573,8 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
       }
       await reconcileKnownSecretKeys(await readReferencedSecretKeys());
       await flushSecretDeletions();
-      const cleaned = await cleanupLegacyAccountKeys();
-      return { secureWriteFailed: false, cleanupPending: !cleaned };
+      await cleanupLegacyAccountKeys();
+      return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
     }
 
     const legacyAccountRaw = await AsyncStorage.getItem(ACCOUNTS_V2_KEY);
@@ -1579,7 +1583,7 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
       await reconcileKnownSecretKeys([]);
       await flushSecretDeletions();
       legacyCleanupPending = false;
-      return { secureWriteFailed: false, cleanupPending: false };
+      return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
     }
     const legacyStore = await readAccountStoreUnlocked({ scheduleMigrations: false });
     if (legacyStore.version !== 2) {
@@ -1589,7 +1593,7 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
     await flushSecretDeletions();
     await secureAccountStore(legacyStore);
     await reconcileKnownSecretKeys(await readReferencedSecretKeys());
-    return { secureWriteFailed: false, cleanupPending: legacyCleanupPending };
+    return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
   }).catch((error: unknown) => {
     blockPlaintextPersistence = true;
     console.warn('Session secure-storage migration was skipped; legacy data was preserved', error);

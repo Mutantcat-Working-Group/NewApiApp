@@ -1072,6 +1072,53 @@ describe('mobile secure session storage', () => {
     expect(values.has(LEGACY_SESSION_KEY)).toBe(false);
   });
 
+  test('keeps legacy cleanup pending after a later secret flush succeeds', async () => {
+    const active = makeSession();
+    seedV3(active);
+    values.set(V2_KEY, JSON.stringify({ version: 2, activeAccountId: null, accounts: {} }));
+    values.set(LEGACY_SESSION_KEY, JSON.stringify(active));
+    storage.removeItem.mockRejectedValueOnce(new Error('legacy cleanup failed'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: true,
+    });
+    expect(values.has(V2_KEY)).toBe(true);
+
+    keychain.set(serviceFor('orphan-generation'), 'orphan-secret');
+    values.set(OUTBOX_KEY, JSON.stringify(['orphan-generation']));
+    const other = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'other-access',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+
+    await expect(api.saveSession(other)).resolves.toEqual(other);
+
+    expect(keychain.has(serviceFor('orphan-generation'))).toBe(false);
+    expect(values.has(OUTBOX_KEY)).toBe(false);
+    expect(values.has(V2_KEY)).toBe(true);
+    expect(api.getSecureStorageStatus().cleanupPending).toBe(true);
+    expect(api.secureStorageWarningText(api.getSecureStorageStatus())).not.toBeNull();
+  });
+
+  test('reports secret cleanup still pending after legacy keys are removed', async () => {
+    seedV3(makeSession());
+    keychain.set(serviceFor('orphan-generation'), 'orphan-secret');
+    values.set(OUTBOX_KEY, JSON.stringify(['orphan-generation']));
+    jest.mocked(Keychain.resetGenericPassword).mockRejectedValue(new Error('delete failed'));
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: true,
+    });
+
+    expect(values.get(OUTBOX_KEY)).toBe(JSON.stringify(['orphan-generation']));
+    expect(keychain.has(serviceFor('orphan-generation'))).toBe(true);
+  });
+
   test('removes both plaintext keys after a successful v2 migration', async () => {
     const session = makeSession();
     seedV2(session);

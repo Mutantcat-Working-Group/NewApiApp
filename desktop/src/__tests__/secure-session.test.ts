@@ -1200,6 +1200,55 @@ describe('desktop secure session storage', () => {
     expect(storage.values.has(LEGACY_SESSION_KEY)).toBe(false);
   });
 
+  it('keeps legacy cleanup pending after a later secret flush succeeds', async () => {
+    const active = makeSession();
+    seedV3(active);
+    storage.values.set(V2_KEY, JSON.stringify({ version: 2, activeAccountId: null, accounts: {} }));
+    storage.values.set(LEGACY_SESSION_KEY, JSON.stringify(active));
+    storage.removeItem.mockImplementationOnce(() => {
+      throw new Error('legacy cleanup failed');
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: true,
+    });
+    expect(storage.values.has(V2_KEY)).toBe(true);
+
+    secure.secrets.set('orphan-generation', 'orphan-secret');
+    storage.values.set(OUTBOX_KEY, JSON.stringify(['orphan-generation']));
+    const other = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'other-access',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+
+    await expect(api.saveSession(other)).resolves.toEqual(other);
+
+    expect(secure.secrets.has('orphan-generation')).toBe(false);
+    expect(storage.values.has(OUTBOX_KEY)).toBe(false);
+    expect(storage.values.has(V2_KEY)).toBe(true);
+    expect(api.getSecureStorageStatus().cleanupPending).toBe(true);
+    expect(api.secureStorageWarningText(api.getSecureStorageStatus())).not.toBeNull();
+  });
+
+  it('reports secret cleanup still pending after legacy keys are removed', async () => {
+    seedV3(makeSession());
+    secure.secrets.set('orphan-generation', 'orphan-secret');
+    storage.values.set(OUTBOX_KEY, JSON.stringify(['orphan-generation']));
+    secure.deleteSecret.mockRejectedValue(new Error('delete failed'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(api.migrateLegacyAccountStore()).resolves.toEqual({
+      secureWriteFailed: false,
+      cleanupPending: true,
+    });
+
+    expect(storage.values.get(OUTBOX_KEY)).toBe(JSON.stringify(['orphan-generation']));
+    expect(secure.secrets.has('orphan-generation')).toBe(true);
+  });
+
   it('removes both plaintext keys after a successful v2 migration', async () => {
     const session = makeSession();
     seedV2(session);
@@ -1384,6 +1433,67 @@ describe('desktop secure session storage', () => {
     expect(api.loadSession()).toBeNull();
     expect(api.loadSessionById(ACCOUNT_ID)).toBeNull();
     expect(api.listAccounts()).toEqual([]);
+  });
+
+  it('does not delete a newer memory marker installed during an unlocked read', async () => {
+    const persisted = makeSession({
+      access_token: 'persisted-access',
+      secret_key: 'persisted-generation',
+    });
+    storage.values.set(
+      V3_KEY,
+      JSON.stringify({
+        version: 3,
+        activeAccountId: ACCOUNT_ID,
+        accounts: { [ACCOUNT_ID]: metadataOf(persisted) },
+      }),
+    );
+    secure.secrets.set('persisted-generation', secretOf(persisted));
+    const memory = makeSession({
+      access_token: 'memory-access',
+      refresh_token: 'memory-refresh',
+      session_id: 'memory-session',
+    });
+    const windowMock = createWindow();
+    vi.stubGlobal('window', windowMock);
+    vi.resetModules();
+    const holderRealm = await import('../api');
+    secure.writeSecret.mockRejectedValueOnce(new Error('keychain unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(holderRealm.saveSession(memory)).resolves.toEqual(memory);
+    const newerGeneration = JSON.parse(
+      storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)!,
+    )[ACCOUNT_ID] as string;
+    expect(newerGeneration).not.toBe('persisted-generation');
+
+    vi.resetModules();
+    const readerRealm = await import('../api');
+    const getItem = storage.getItem.getMockImplementation()!;
+    let markerReads = 0;
+    storage.getItem.mockImplementation((key: string) => {
+      const value = getItem(key);
+      if (key !== MEMORY_SESSION_ACCOUNTS_KEY) {
+        return value;
+      }
+      markerReads += 1;
+      // Model another realm installing its newer marker after the reader's
+      // generation check but before the reader deletes the marker.
+      if (markerReads === 1) {
+        return JSON.stringify({ [ACCOUNT_ID]: 'persisted-generation' });
+      }
+      return value;
+    });
+
+    readerRealm.loadSession();
+    storage.getItem.mockImplementation(getItem);
+
+    expect(storage.values.get(MEMORY_SESSION_ACCOUNTS_KEY)).toBe(
+      JSON.stringify({ [ACCOUNT_ID]: newerGeneration }),
+    );
+    expect(holderRealm.loadSession()).toEqual(memory);
+    expect(holderRealm.loadSessionById(ACCOUNT_ID)).toEqual(memory);
+    expect(holderRealm.listAccounts()).toEqual([memory]);
   });
 
   it('preserves other realm markers while retrying memory held in the current realm', async () => {

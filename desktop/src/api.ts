@@ -990,7 +990,7 @@ function cleanupLegacyAccountKeys(): boolean {
     }
   }
   legacyCleanupPending = !cleaned;
-  setSecureStorageCleanupPending(!cleaned);
+  setSecureStorageCleanupPending(hasPendingCleanup());
   return cleaned;
 }
 
@@ -1295,7 +1295,7 @@ async function flushSecretDeletions(): Promise<void> {
   try {
     await secretDeletionOutbox.flush();
   } finally {
-    setSecureStorageCleanupPending(hasPendingSecretDeletions());
+    setSecureStorageCleanupPending(hasPendingCleanup());
   }
 }
 
@@ -1308,6 +1308,10 @@ function hasPendingSecretDeletions(): boolean {
   } catch {
     return true;
   }
+}
+
+function hasPendingCleanup(): boolean {
+  return legacyCleanupPending || hasPendingSecretDeletions();
 }
 
 function cleanupErrorDetail(error: unknown): string {
@@ -1370,7 +1374,7 @@ async function scrubBlockedPlaintextAccount(accountId: string): Promise<void> {
   }
 
   legacyCleanupPending = failures.length > 0;
-  setSecureStorageCleanupPending(legacyCleanupPending);
+  setSecureStorageCleanupPending(hasPendingCleanup());
   if (failures.length > 0) {
     throw new SessionNetworkError(`Account removal cleanup is incomplete: ${failures.join('; ')}`);
   }
@@ -1414,7 +1418,7 @@ function findAccountKey(store: AccountStore, accountId: string): string | null {
   return matches.includes(accountId) ? accountId : (matches[0] ?? null);
 }
 
-/** A committed generation proves that its memory marker is stale. */
+/** A committed generation proves that its memory marker is stale. Call only under the account-store lock. */
 function reconcileMemorySessionMarkers(store: AccountStore): void {
   let markers: ReturnType<typeof readMemorySessionAccountGenerations>;
   try {
@@ -1444,7 +1448,6 @@ function readAccountStore(options: { scheduleMigrations?: boolean } = {}): Accou
     const secureStore = parseAccountStore(secureRaw);
     if (secureStore?.version === 3) {
       const migration = migrateAccountKeys(filterTombstonedAccounts(secureStore, tombstones));
-      reconcileMemorySessionMarkers(migration.store);
       if (migration.changed && scheduleMigrations) {
         scheduleAccountStoreMigration({
           kind: 'accounts',
@@ -1723,8 +1726,8 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
         }
         await flushSecretDeletions();
         await reconcileKnownSecretKeys(await readReferencedSecretKeys());
-        const cleaned = cleanupLegacyAccountKeys();
-        return { secureWriteFailed: false, cleanupPending: !cleaned };
+        cleanupLegacyAccountKeys();
+        return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
       }
 
       const legacyAccountRaw = localStorage.getItem(ACCOUNTS_V2_KEY);
@@ -1733,7 +1736,7 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
         await flushSecretDeletions();
         await reconcileKnownSecretKeys([]);
         legacyCleanupPending = false;
-        return { secureWriteFailed: false, cleanupPending: false };
+        return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
       }
       const legacyStore = readAccountStore({ scheduleMigrations: false });
       if (legacyStore.version !== 2) {
@@ -1744,7 +1747,7 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
       await secureAccountStore(legacyStore);
       notifyAccountsChanged();
       await reconcileKnownSecretKeys(await readReferencedSecretKeys());
-      return { secureWriteFailed: false, cleanupPending: legacyCleanupPending };
+      return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
     });
   } catch (error) {
     blockPlaintextPersistenceAfterSecureFailure();

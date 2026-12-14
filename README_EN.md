@@ -27,6 +27,12 @@
 - Dashboard-style interface for checking balance, request statistics and token status at any time.
 - Check-in, top-up history and subscription details are always available.
 - A bottom sheet on the dashboard switches accounts, adds a new account or removes a saved account.
+- Login address history: the last 10 relay addresses that signed in successfully are remembered automatically, and each entry can be removed individually or cleared entirely.
+- Usage logs: recent records are paged, with search by model name and token name.
+- Key management: copy the full key, create frequently used keys, enable/disable and delete.
+- Channel management: administrators can list, create, edit, enable/disable, test and delete channels.
+- Every new screen loads on demand with no background prefetching, and the site's request frequency limits are still respected.
+- Tokens and refresh tokens live in the system secure store (Keychain/Keystore on mobile, the system keychain on desktop).
 
 #### Sign-in and session
 
@@ -74,6 +80,12 @@ The app talks to the new-api panel REST API (panel endpoints under `/api`, relay
 - `PUT /api/token/?status_only=1`: enable or disable a token
 - `POST /api/token/{id}/key`: fetch the full token key
 - `DELETE /api/token/{id}`: delete a token
+- `GET /api/channel/`: paged channel list
+- `POST /api/channel/`: create a channel
+- `PUT /api/channel/`: update a channel
+- `POST /api/channel/{id}/status`: enable or disable a channel
+- `GET /api/channel/test/{id}`: test channel connectivity
+- `DELETE /api/channel/{id}`: delete a channel
 - `GET /api/log/self/stat`: daily quota, RPM and TPM statistics
 - `GET /api/log/self`: recent usage logs
 - `GET /api/data/self`: daily usage trend
@@ -92,6 +104,7 @@ The app talks to the new-api panel REST API (panel endpoints under `/api`, relay
 ### 6. Tech Stack & Project Structure
 
 - Mobile: React Native + TypeScript + AsyncStorage
+- Secure storage: Keychain/Keystore on mobile, the system keychain on desktop
 - Desktop: Tauri 2 + React + TypeScript + antd
 - API: new-api panel REST API
 
@@ -112,6 +125,9 @@ Application IDs:
 - Accounts using other login verification methods (passkeys and similar) must complete one verification pass on the website first; 2FA codes can be entered in-app.
 - Sites with Cloudflare Turnstile login checks cannot be used, since a third-party client cannot obtain a Turnstile token.
 - Only username/password login is supported; OAuth, GitHub, OIDC and other third-party sign-in methods are out of scope.
+- Channel management is visible to administrators only; regular users never see the channels tab.
+- The Android release APK is still signed with the existing debug certificate.
+- Native iOS builds require `pod install` first (new clipboard module).
 
 ### 8. Build from Source
 
@@ -149,6 +165,9 @@ npm run tauri dev
 - [x] Automatic refresh after host sleep, lock or screen-off recovery
 - [x] Multi-account local storage and switching (login page / dashboard / floating window)
 - [x] Adapted to new-api's built-in request frequency limits: requests queue within the local budget, and a 429 falls back to cached data with an explicit degraded-state banner
+- [x] Mobile bottom tabs, key/log/channel management and login address history
+- [x] Both clients moved tokens to the system secure store
+- [x] Desktop Vitest and GitHub Actions CI
 
 ---
 

@@ -28,6 +28,12 @@
 - 看板式界面，随时查看余额、请求统计和令牌状态。
 - 签到、充值记录与订阅信息随时可查。
 - 看板底部弹层可随时切换账号、添加新账号或移除已保存账号。
+- 登录地址历史：自动记住最近成功登录的 10 个中转站地址，可单条删除或清空。
+- 使用日志：分页查看最近记录，支持按模型名和令牌名搜索。
+- 密钥管理：复制完整密钥、创建常用密钥、启停和删除。
+- 渠道管理：管理员可查看、创建、编辑、启停、测试和删除渠道。
+- 所有新页面按需加载，不预取后台页面，继续遵守站点请求频率限制。
+- 令牌与刷新令牌保存在系统安全存储（移动端 Keychain/Keystore，桌面端系统钥匙串）。
 
 #### 登录与会话
 
@@ -75,6 +81,12 @@
 - `PUT /api/token/?status_only=1`：启用或停用令牌
 - `POST /api/token/{id}/key`：获取令牌完整密钥
 - `DELETE /api/token/{id}`：删除令牌
+- `GET /api/channel/`：分页获取渠道列表
+- `POST /api/channel/`：创建渠道
+- `PUT /api/channel/`：更新渠道
+- `POST /api/channel/{id}/status`：启用或停用渠道
+- `GET /api/channel/test/{id}`：测试渠道连通性
+- `DELETE /api/channel/{id}`：删除渠道
 - `GET /api/log/self/stat`：今日额度、RPM、TPM 统计
 - `GET /api/log/self`：最近用量日志
 - `GET /api/data/self`：每日用量趋势
@@ -93,6 +105,7 @@
 ### 六、技术栈与工程结构
 
 - 移动端：React Native + TypeScript + AsyncStorage
+- 安全存储：移动端 Keychain/Keystore，桌面端系统钥匙串
 - 桌面端：Tauri 2 + React + TypeScript + antd
 - 接口协议：new-api 面板 REST API
 
@@ -113,6 +126,9 @@ NewApiApp/
 - 账号若开启了通行密钥（passkey）等其它登录验证方式，需先在网页端完成一次验证流程；2FA 动态验证码可直接在应用内完成。
 - 站点若开启了 Cloudflare Turnstile 登录校验，第三方客户端无法取得校验令牌，因而无法登录。
 - 仅支持账号密码登录，OAuth / GitHub / OIDC 等第三方登录方式不在范围内。
+- 渠道管理仅管理员可见；普通用户不会看到渠道 Tab。
+- Android release APK 仍使用现有 debug 证书签名。
+- iOS 原生构建需先执行 `pod install`（新增剪贴板模块）。
 
 ### 八、从源码构建
 
@@ -150,6 +166,9 @@ npm run tauri dev
 - [x] 宿主机休眠、锁屏或屏幕关闭恢复后自动刷新
 - [x] 多账号本地保存与随时切换（登录页 / 看板 / 悬浮余额窗）
 - [x] 适配 new-api 默认请求频率限制：预算内排队等待，429 时显示缓存数据并提示降级
+- [x] 移动端底部 Tab、密钥/日志/渠道管理与登录地址历史
+- [x] 双端令牌迁移到系统安全存储
+- [x] 桌面端 Vitest 与 GitHub Actions CI
 
 ---
 

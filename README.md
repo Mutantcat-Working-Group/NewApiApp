@@ -23,7 +23,7 @@
 - 常驻悬浮余额窗，宿主机休眠、锁屏或屏幕关闭恢复后自动刷新数据。
 - 看板头部可随时切换账号、添加新账号或移除已保存账号。
 
-#### 移动端看板
+#### 移动端
 
 - 看板式界面，随时查看余额、请求统计和令牌状态。
 - 签到、充值记录与订阅信息随时可查。
@@ -104,7 +104,7 @@
 
 ### 六、技术栈与工程结构
 
-- 移动端：React Native + TypeScript + AsyncStorage
+- 移动端：React Native + TypeScript；AsyncStorage 仅用于缓存与登录地址历史
 - 安全存储：移动端 Keychain/Keystore，桌面端系统钥匙串
 - 桌面端：Tauri 2 + React + TypeScript + antd
 - 接口协议：new-api 面板 REST API

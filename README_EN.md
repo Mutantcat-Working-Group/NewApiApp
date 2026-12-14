@@ -22,7 +22,7 @@
 - An always-on-top floating balance window that refreshes automatically after sleep, lock or screen-off.
 - Switch accounts, add a new account or remove a saved account any time from the dashboard header.
 
-#### Mobile dashboard
+#### Mobile
 
 - Dashboard-style interface for checking balance, request statistics and token status at any time.
 - Check-in, top-up history and subscription details are always available.
@@ -103,7 +103,7 @@ The app talks to the new-api panel REST API (panel endpoints under `/api`, relay
 
 ### 6. Tech Stack & Project Structure
 
-- Mobile: React Native + TypeScript + AsyncStorage
+- Mobile: React Native + TypeScript; AsyncStorage is used only for cache and login-address history
 - Secure storage: Keychain/Keystore on mobile, the system keychain on desktop
 - Desktop: Tauri 2 + React + TypeScript + antd
 - API: new-api panel REST API

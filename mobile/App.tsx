@@ -47,10 +47,20 @@ type DashboardSnapshot = {
   logStat: LogStat | null;
   /** 近 24 小时的按小时用量原始行；图表和合计数都由它派生。 */
   quotaDates: QuotaDateItem[] | null;
+  /** 只缓存第 1 页的令牌；列表本来也只显示这一页。 */
   tokens: TokenItem[];
+  /** 服务端报的令牌总数（不是已加载数量）；旧缓存没有这个字段。 */
+  tokensTotal?: number;
 };
 
 const SNAPSHOT_NAME = 'dashboard';
+
+/**
+ * 看板只拉第 1 页令牌。服务端每页最多 100 条，一次刷新就一个请求；
+ * 不做全量翻页聚合（设计 §11：不自动加载全部密钥分页），
+ * 总数用响应的 total，列表只列这一页。
+ */
+const DASHBOARD_TOKEN_PAGE_SIZE = 100;
 
 /**
  * 落盘前去掉令牌的明文 key。看板缓存是 AsyncStorage 里的明文 JSON，
@@ -152,6 +162,8 @@ function AppContent() {
   const [logStat, setLogStat] = useState<LogStat | null>(null);
   const [quotaDates, setQuotaDates] = useState<QuotaDateItem[] | null>(null);
   const [tokens, setTokens] = useState<TokenItem[]>([]);
+  /** 服务端报的令牌总数；列表只显示第 1 页，卡片和标题用这个数。 */
+  const [tokensTotal, setTokensTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   /** 界面上的数据取自缓存时的时间戳；null 表示当前显示的是实时数据。 */
@@ -189,6 +201,7 @@ function AppContent() {
     setLogStat(null);
     setQuotaDates(null);
     setTokens([]);
+    setTokensTotal(0);
     setDataSavedAt(null);
     setError('');
   }, []);
@@ -245,6 +258,8 @@ function AppContent() {
           setQuotaDates(cached.data.quotaDates ?? null);
           // 旧版本缓存里可能还留着明文 key：读回来也先剥掉，卡片显示 “-”。
           setTokens(withoutTokenKeys(cached.data.tokens));
+          // 旧快照没存 tokensTotal：按已缓存的这一页条数退回去，别显示 0。
+          setTokensTotal(cached.data.tokensTotal ?? cached.data.tokens?.length ?? 0);
           setDataSavedAt(cached.savedAt);
         }
       }
@@ -255,10 +270,11 @@ function AppContent() {
         const client = new NewApiClient(activeSession.baseUrl, activeAccountId, controller.signal);
         const now = Math.floor(Date.now() / 1000);
         const dayAgo = now - 24 * 60 * 60;
-        const [nextStatus, nextUser, nextTokens, nextStat, nextQuotaDates] = await Promise.all([
+        const [nextStatus, nextUser, nextTokensPage, nextStat, nextQuotaDates] = await Promise.all([
           client.getStatus(),
           client.getSelf(),
-          client.getTokens(),
+          // 只请求第 1 页：刷新一次就一个令牌请求，总数从响应的 total 里取。
+          client.getTokensPage(1, DASHBOARD_TOKEN_PAGE_SIZE),
           client.getSelfLogStat(),
           // 服务端只提供按小时聚合的原始用量行：近一小时/近 24 小时合计、
           // 模型分布和逐小时走势都由 src/usage.ts 在客户端算。
@@ -280,9 +296,14 @@ function AppContent() {
           // 期间切了账号：这一批结果已经不属于当前界面。
           return;
         }
+        // 列表只有这一页；总数优先用服务端给的 total，缺字段时退回页内条数。
+        const nextTokens = nextTokensPage.items ?? [];
+        const nextTokensTotal =
+          typeof nextTokensPage.total === 'number' ? nextTokensPage.total : nextTokens.length;
         setStatus(nextStatus);
         setUser(nextUser);
         setTokens(nextTokens);
+        setTokensTotal(nextTokensTotal);
         setLogStat(nextStat);
         setQuotaDates(nextQuotaDates);
         setDataSavedAt(null);
@@ -294,6 +315,7 @@ function AppContent() {
           quotaDates: nextQuotaDates,
           // 缓存副本剥掉明文 key：界面用的是内存里的 nextTokens，不受影响。
           tokens: withoutTokenKeys(nextTokens),
+          tokensTotal: nextTokensTotal,
         });
         // Merge into whatever is stored now: a refresh triggered by one of the
         // requests above may have rotated the tokens, and this snapshot is stale.
@@ -612,6 +634,7 @@ function AppContent() {
       logStat={logStat}
       quotaDates={quotaDates}
       tokens={tokens}
+      tokensTotal={tokensTotal}
       accounts={accounts}
       activeAccountId={accountIdOf(session)}
       loading={loading}

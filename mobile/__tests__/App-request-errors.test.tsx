@@ -82,6 +82,11 @@ const session: StoredSession = {
   user: { id: 1, username: 'tester', display_name: 'Tester' } as StoredSession['user'],
 };
 
+/** 第 1 页空令牌：看板只发这一个请求。 */
+function emptyTokenPage() {
+  return { items: [], total: 0, page: 1, page_size: 100 };
+}
+
 function abortError(): Error {
   const error = new Error('The operation was aborted');
   error.name = 'AbortError';
@@ -122,7 +127,7 @@ describe('App current request errors', () => {
     mockClient(() => ({
       getStatus: jest.fn().mockResolvedValue({}),
       getSelf: jest.fn().mockResolvedValue(session.user),
-      getTokens: jest.fn().mockResolvedValue([]),
+      getTokensPage: jest.fn().mockResolvedValue(emptyTokenPage()),
       getSelfLogStat: jest.fn().mockResolvedValue({}),
       getQuotaDates: jest.fn().mockResolvedValue(null),
       logout: logoutMock,
@@ -133,7 +138,7 @@ describe('App current request errors', () => {
     mockClient(() => ({
       getStatus: jest.fn().mockRejectedValue(error),
       getSelf: jest.fn().mockResolvedValue(session.user),
-      getTokens: jest.fn().mockResolvedValue([]),
+      getTokensPage: jest.fn().mockResolvedValue(emptyTokenPage()),
       getSelfLogStat: jest.fn().mockResolvedValue({}),
       getQuotaDates: jest.fn().mockResolvedValue(null),
       logout: logoutMock,
@@ -313,7 +318,7 @@ describe('App current request errors', () => {
       return {
         getStatus: jest.fn().mockRejectedValue(failure),
         getSelf: stalledSibling,
-        getTokens: stalledSibling,
+        getTokensPage: stalledSibling,
         getSelfLogStat: stalledSibling,
         getQuotaDates: stalledSibling,
         logout: logoutMock,
@@ -447,11 +452,37 @@ describe('App current request errors', () => {
     expect(currentDashboard().props.loading).toBe(false);
   });
 
+  test('clears the token total when the reset keeps the previous session on screen', async () => {
+    mockClient(() => ({
+      getStatus: jest.fn().mockResolvedValue({}),
+      getSelf: jest.fn().mockResolvedValue(session.user),
+      // 服务端说还有更多令牌：总数 250，页内 0 条。
+      getTokensPage: jest
+        .fn()
+        .mockResolvedValue({ items: [], total: 250, page: 1, page_size: 100 }),
+      getSelfLogStat: jest.fn().mockResolvedValue({}),
+      getQuotaDates: jest.fn().mockResolvedValue(null),
+      logout: logoutMock,
+    }));
+    const dashboard = await renderDashboard();
+    expect(dashboard.props.tokensTotal).toBe(250);
+
+    // 切账号失败：界面留在原账号上，但上一轮的总数不能继续挂着。
+    jest.mocked(setActiveAccount).mockRejectedValueOnce(new Error('switch failed'));
+
+    await ReactTestRenderer.act(async () => {
+      await dashboard.props.onSwitchAccount('other-account');
+    });
+
+    expect(currentDashboard().props.tokensTotal).toBe(0);
+    expect(currentDashboard().props.tokens).toEqual([]);
+  });
+
   test('invalidates and resets before awaiting account switch storage', async () => {
     mockClient((signal) => ({
       getStatus: () => abortedPromise(signal),
       getSelf: jest.fn().mockResolvedValue(session.user),
-      getTokens: jest.fn().mockResolvedValue([]),
+      getTokensPage: jest.fn().mockResolvedValue(emptyTokenPage()),
       getSelfLogStat: jest.fn().mockResolvedValue({}),
       getQuotaDates: jest.fn().mockResolvedValue(null),
       logout: logoutMock,
@@ -487,7 +518,7 @@ describe('App current request errors', () => {
     mockClient((signal) => ({
       getStatus: () => abortedPromise(signal),
       getSelf: jest.fn().mockResolvedValue(session.user),
-      getTokens: jest.fn().mockResolvedValue([]),
+      getTokensPage: jest.fn().mockResolvedValue(emptyTokenPage()),
       getSelfLogStat: jest.fn().mockResolvedValue({}),
       getQuotaDates: jest.fn().mockResolvedValue(null),
       logout: logoutMock,

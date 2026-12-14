@@ -270,8 +270,6 @@ function filterTombstonedAccounts(
   return { ...store, accounts, activeAccountId };
 }
 
-const PAGE_SIZE = 100;
-const MAX_TOKEN_PAGES = 20;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 
 function abortErrorFrom(signal?: AbortSignal): Error {
@@ -2913,23 +2911,6 @@ export class NewApiClient {
 
   getSelf(): Promise<SelfUser> {
     return this.request<SelfUser>('/api/user/self');
-  }
-
-  /** 翻页拉全量令牌（服务端每页最多 100 条）。 */
-  async getTokens(): Promise<TokenItem[]> {
-    const items: TokenItem[] = [];
-    for (let page = 1; page <= MAX_TOKEN_PAGES; page += 1) {
-      const result = await this.request<PageResult<TokenItem>>(
-        `/api/token/?p=${page}&page_size=${PAGE_SIZE}`,
-      );
-      const pageItems = result.items ?? [];
-      items.push(...pageItems);
-      const total = typeof result.total === 'number' ? result.total : items.length;
-      if (pageItems.length < PAGE_SIZE || items.length >= total) {
-        break;
-      }
-    }
-    return items;
   }
 
   getTokensPage(page = 1, pageSize = 20): Promise<PageResult<TokenItem>> {

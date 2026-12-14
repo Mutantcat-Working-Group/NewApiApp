@@ -171,6 +171,7 @@ function dashboardProps(session: StoredSession): DashboardScreenProps {
     logStat: null,
     quotaDates: null,
     tokens: [],
+    tokensTotal: 0,
     accounts: [session],
     activeAccountId: accountIdOf(session),
     loading: false,
@@ -475,7 +476,6 @@ describe('App mobile tab integration', () => {
   const clientMethods = [
     'getStatus',
     'getSelf',
-    'getTokens',
     'getSelfLogStat',
     'getQuotaDates',
     'getTokensPage',
@@ -504,16 +504,14 @@ describe('App mobile tab integration', () => {
             ? Promise.resolve(liveUser)
             : Promise.reject(new Error(`no self for ${baseUrl}`));
         }),
-      getTokens: jest
-        .spyOn(NewApiClient.prototype, 'getTokens')
-        .mockResolvedValue([]),
       getSelfLogStat: jest
         .spyOn(NewApiClient.prototype, 'getSelfLogStat')
         .mockResolvedValue({} as LogStat),
       getQuotaDates: jest
         .spyOn(NewApiClient.prototype, 'getQuotaDates')
         .mockResolvedValue([]),
-      // 这三个属于 tabs 还没接的页面：一旦被调就是预取，测试里只记次数。
+      // 看板只拉第 1 页（100 条），密钥页拉它自己的第 1 页（20 条）：
+      // 这里只记次数，用来验证“不预取、不补下一页”。
       getTokensPage: jest
         .spyOn(NewApiClient.prototype, 'getTokensPage')
         .mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20 }),
@@ -562,8 +560,10 @@ describe('App mobile tab integration', () => {
 
     // 看板是真的通过这批原型方法加载过，后面的对比才有意义。
     expect(clientSpies.getStatus.mock.calls.length).toBeGreaterThan(0);
+    // 看板自己只发一次令牌请求：第 1 页 100 条，绝不翻第 2 页。
+    expect(clientSpies.getTokensPage).toHaveBeenCalledTimes(1);
+    expect(clientSpies.getTokensPage).toHaveBeenCalledWith(1, 100);
     // 没打开过的标签页一律不预取：日志页此刻一次都不该被调用。
-    expect(clientSpies.getTokensPage).not.toHaveBeenCalled();
     expect(clientSpies.getUsageLogs).not.toHaveBeenCalled();
     const before = clientCallCounts();
     const fetchBefore = fetchSpy.mock.calls.length;
@@ -572,9 +572,9 @@ describe('App mobile tab integration', () => {
     await ReactTestRenderer.act(async () => {
       await drainMicrotasks();
     });
-    // 第一次打开密钥页只拉第 1 页（20 条），不自动补齐后续页。
-    expect(clientSpies.getTokensPage).toHaveBeenCalledTimes(1);
-    expect(clientSpies.getTokensPage).toHaveBeenCalledWith(1, 20);
+    // 第一次打开密钥页只拉自己的第 1 页（20 条），不自动补齐后续页。
+    expect(clientSpies.getTokensPage).toHaveBeenCalledTimes(2);
+    expect(clientSpies.getTokensPage).toHaveBeenLastCalledWith(1, 20);
 
     pressTab(tree!, '日志');
     await ReactTestRenderer.act(async () => {
@@ -614,16 +614,61 @@ describe('App mobile tab integration', () => {
     });
     expect(clientSpies.getUsageLogs).toHaveBeenCalledTimes(1);
 
-    // 除了密钥/日志/渠道页各自的第 1 页，其余客户端调用次数一点没涨。
+    // 除了密钥页多出来的那次分页请求，以及日志/渠道页各自的第 1 页，
+    // 其余客户端调用次数一点没涨（看板自己那次已在 before 里）。
     const expected = clientMethods.map((method, index) =>
-      method === 'getTokensPage' ||
-      method === 'getUsageLogs' ||
-      method === 'getChannels'
-        ? 1
-        : before[index],
+      method === 'getTokensPage'
+        ? before[index] + 1
+        : method === 'getUsageLogs' || method === 'getChannels'
+          ? 1
+          : before[index],
     );
     expect(clientCallCounts()).toEqual(expected);
     expect(fetchSpy).toHaveBeenCalledTimes(fetchBefore);
+  });
+
+  test('refreshes the dashboard with exactly one token page and never page 2', async () => {
+    const pageItems = Array.from({ length: 100 }, (_, index) => ({
+      id: index + 1,
+      name: `token-${index + 1}`,
+    }));
+    clientSpies.getTokensPage.mockResolvedValue({
+      items: pageItems,
+      total: 250,
+      page: 1,
+      page_size: 100,
+    });
+
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+
+    // 首屏：总数取响应里的 total，列表只放这一页。
+    const dashboard = tree!.root.findByType(MockedDashboardScreen);
+    expect(dashboard.props.tokens).toHaveLength(100);
+    expect(dashboard.props.tokensTotal).toBe(250);
+    expect(clientSpies.getTokensPage.mock.calls).toEqual([[1, 100]]);
+
+    await ReactTestRenderer.act(async () => {
+      dashboard.props.onRefresh();
+      await drainMicrotasks();
+    });
+
+    // 刷新再来一次，仍然只有第 1 页：一次刷新一个令牌请求，不翻第 2 页。
+    expect(clientSpies.getTokensPage.mock.calls).toEqual([
+      [1, 100],
+      [1, 100],
+    ]);
+    expect(
+      clientSpies.getTokensPage.mock.calls.filter(([page]) => page !== 1),
+    ).toHaveLength(0);
+    expect(
+      clientSpies.getTokensPage.mock.calls.filter(([, size]) => size !== 100),
+    ).toHaveLength(0);
+    expect(tree!.root.findByType(MockedDashboardScreen).props.tokensTotal).toBe(
+      250,
+    );
   });
 
   test('remounts the shell and resets to dashboard when the account changes', async () => {

@@ -29,6 +29,8 @@ export type DashboardScreenProps = {
   /** 近 24 小时的按小时用量原始行；null 表示站点没返回这一项。 */
   quotaDates: QuotaDateItem[] | null;
   tokens: TokenItem[];
+  /** 服务端报的令牌总数；列表只显示第 1 页，两者可能不相等。 */
+  tokensTotal: number;
   accounts: StoredSession[];
   activeAccountId: string | null;
   loading: boolean;
@@ -90,6 +92,7 @@ export default function DashboardScreen({
   logStat,
   quotaDates,
   tokens,
+  tokensTotal,
   accounts,
   activeAccountId,
   loading,
@@ -113,6 +116,10 @@ export default function DashboardScreen({
   // 时间戳随之推进，和卡片上“近一小时”的说法对得上。
   const derived = useMemo(() => deriveUsage(quotaDates ?? []), [quotaDates]);
   const hasUsage = quotaDates !== null;
+  // 看板只拉第 1 页（服务端每页最多 100 条），总数用服务端报的 total。
+  // 两者不一致时只提示“没显示全”，不为剩余部分再发请求（设计 §11）。
+  const totalTokens = Math.max(tokensTotal, tokens.length);
+  const hiddenTokens = totalTokens - tokens.length;
 
   function confirmRemove(accountId: string) {
     Alert.alert(
@@ -203,7 +210,7 @@ export default function DashboardScreen({
       </View>
       <View style={styles.grid}>
         <StatCard label="近 24 小时消耗" value={consumed} />
-        <StatCard label="令牌数量" value={String(tokens.length)} />
+        <StatCard label="令牌数量" value={String(totalTokens)} />
       </View>
       <View style={styles.grid}>
         <StatCard
@@ -242,8 +249,13 @@ export default function DashboardScreen({
 
       <View style={styles.sectionHeader}>
         <Text style={styles.sectionTitle}>API 令牌</Text>
-        <Text style={styles.sectionCount}>{tokens.length}</Text>
+        <Text style={styles.sectionCount}>{totalTokens}</Text>
       </View>
+      {hiddenTokens > 0 ? (
+        <Text style={styles.tokenHint}>
+          仅显示前 {tokens.length} 个令牌，共 {totalTokens} 个
+        </Text>
+      ) : null}
 
       {tokens.length === 0 ? (
         <View style={styles.empty}>
@@ -464,6 +476,11 @@ const styles = StyleSheet.create({
   sectionCount: {
     fontSize: 12,
     color: colors.textSecondary,
+  },
+  tokenHint: {
+    fontSize: 12,
+    color: colors.textSecondary,
+    marginTop: -spacing.xs,
   },
   empty: {
     backgroundColor: colors.surface,

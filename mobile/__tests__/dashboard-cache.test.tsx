@@ -84,13 +84,14 @@ function token(overrides: Partial<TokenItem> = {}): TokenItem {
   };
 }
 
-/** 缓存的看板快照形状；测试只关心 tokens 这一段。 */
+/** 缓存的看板快照形状；测试只关心 tokens/tokensTotal 这一段。 */
 type CachedSnapshot = {
   status: unknown;
   user: unknown;
   logStat: unknown;
   quotaDates: unknown;
   tokens: TokenItem[];
+  tokensTotal?: number;
 };
 
 function cachedSnapshots(): CachedSnapshot[] {
@@ -108,11 +109,16 @@ function textsOf(tree: ReactTestRenderer.ReactTestRenderer): string[] {
     .map(node => [node.props.children].flat(Infinity).join(''));
 }
 
-function mockClient(tokens: TokenItem[]): void {
+/** 看板只发一次 `getTokensPage(1, 100)`：这里按服务端分页响应伪造。 */
+function tokenPage(tokens: TokenItem[], total = tokens.length) {
+  return { items: tokens, total, page: 1, page_size: 100 };
+}
+
+function mockClient(tokens: TokenItem[], total = tokens.length): void {
   (NewApiClient as unknown as jest.Mock).mockImplementation(() => ({
     getStatus: jest.fn().mockResolvedValue({}),
     getSelf: jest.fn().mockResolvedValue(session.user),
-    getTokens: jest.fn().mockResolvedValue(tokens),
+    getTokensPage: jest.fn().mockResolvedValue(tokenPage(tokens, total)),
     getSelfLogStat: jest.fn().mockResolvedValue({}),
     getQuotaDates: jest.fn().mockResolvedValue(null),
     logout: jest.fn().mockResolvedValue(undefined),
@@ -124,7 +130,7 @@ function mockStalledClient(): void {
   (NewApiClient as unknown as jest.Mock).mockImplementation(() => ({
     getStatus: stall,
     getSelf: stall,
-    getTokens: stall,
+    getTokensPage: stall,
     getSelfLogStat: stall,
     getQuotaDates: stall,
     logout: jest.fn().mockResolvedValue(undefined),
@@ -184,6 +190,24 @@ describe('dashboard snapshot cache', () => {
     );
   });
 
+  test('缓存写入服务端总数，界面卡片用的是总数而不是这一页的条数', async () => {
+    // 服务端说还有更多：列表只有这 1 条，总数是 250。
+    mockClient([token()], 250);
+
+    await renderApp();
+
+    const dashboard = tree!.root.findByType(DashboardScreen);
+    expect(dashboard.props.tokens).toHaveLength(1);
+    expect(dashboard.props.tokensTotal).toBe(250);
+
+    const snapshots = cachedSnapshots();
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0].tokensTotal).toBe(250);
+
+    // 提示“没显示全”，但不为剩余部分再发任何请求。
+    expect(textsOf(tree!)).toContain('仅显示前 1 个令牌，共 250 个');
+  });
+
   test('降级读回旧缓存时也不回显明文 key，卡片显示 “-”', async () => {
     jest.mocked(readCache).mockResolvedValue({
       savedAt: Date.now(),
@@ -205,6 +229,8 @@ describe('dashboard snapshot cache', () => {
     expect(dashboard.props.tokens).toHaveLength(1);
     expect(dashboard.props.tokens[0].name).toBe('生产密钥');
     expect(dashboard.props.tokens[0].key).toBe('');
+    // 旧缓存没有 tokensTotal：退回已缓存的条数，不显示 0，也不假装还有更多。
+    expect(dashboard.props.tokensTotal).toBe(1);
     expect(textsOf(tree!)).toContain('-');
   });
 });

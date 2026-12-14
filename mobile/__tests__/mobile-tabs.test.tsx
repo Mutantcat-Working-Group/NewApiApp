@@ -727,6 +727,67 @@ describe('App mobile tab integration', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  test('an account switch drops the visited tabs and only the new dashboard loads page 1', async () => {
+    jest
+      .mocked(loadSession)
+      .mockResolvedValueOnce(admin)
+      .mockResolvedValue(regularUser);
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+      await drainMicrotasks();
+    });
+
+    // 管理员把三个标签页都打开一遍：每个标签页只为自己发一次第 1 页。
+    pressTab(tree!, '密钥');
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+    pressTab(tree!, '日志');
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+    pressTab(tree!, '渠道');
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+    expect(clientSpies.getUsageLogs).toHaveBeenCalledTimes(1);
+    expect(clientSpies.getChannels).toHaveBeenCalledTimes(1);
+
+    const tokenCallsBeforeSwitch = clientSpies.getTokensPage.mock.calls.length;
+
+    await ReactTestRenderer.act(async () => {
+      await tree!.root
+        .findByType(MockedDashboardScreen)
+        .props.onSwitchAccount(accountIdOf(regularUser));
+      await drainMicrotasks();
+    });
+
+    // 换账号就换整棵子树：旧账号的密钥/日志/渠道页不会被重新挂载，
+    // 也不会替新账号预取；新账号的看板仍然只拉第 1 页（100 条）。
+    expect(tree!.root.findByType(MobileTabShell).props.activeTab).toBe(
+      'dashboard',
+    );
+    expect(clientSpies.getUsageLogs).toHaveBeenCalledTimes(1);
+    expect(clientSpies.getChannels).toHaveBeenCalledTimes(1);
+    expect(
+      clientSpies.getTokensPage.mock.calls.slice(tokenCallsBeforeSwitch),
+    ).toEqual([[1, 100]]);
+
+    // 新账号第一次打开密钥页：还是只有第 1 页（20 条），不补页。
+    pressTab(tree!, '密钥');
+    await ReactTestRenderer.act(async () => {
+      await drainMicrotasks();
+    });
+    expect(clientSpies.getTokensPage.mock.calls).toEqual([
+      [1, 100],
+      [1, 20],
+      [1, 100],
+      [1, 20],
+    ]);
+    expect(clientSpies.getUsageLogs).toHaveBeenCalledTimes(1);
+    expect(clientSpies.getChannels).toHaveBeenCalledTimes(1);
+  });
+
   test('gates channels on the live self role instead of a stale session snapshot', async () => {
     // 会话快照里还是普通用户，刷新后的 self 已经是管理员：以实时资料为准。
     const staleSession = makeSession(3, 1);

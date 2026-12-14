@@ -2,11 +2,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   NewApiClient,
   PermissionError,
+  RateLimitError,
   SessionExpiredError,
   __resetSecureMigrationStateForTests,
   isPermissionError,
   loadSession,
 } from '../src/api';
+import * as rateLimit from '../src/rate-limit';
 import { readSecret } from '../src/secure-store';
 import type {
   Channel,
@@ -738,6 +740,141 @@ describe('NewApiClient management API', () => {
 
     await expect(new NewApiClient(SITE).deleteChannel(8)).resolves.toBeUndefined();
     expectRequest('/api/channel/8', 'DELETE');
+  });
+});
+
+/**
+ * 请求预算的接线测试：移动端所有接口都必须经过 `NewApiClient.request`，
+ * 再由它走 `rate-limit.ts` 的 acquireSlot。这里不测调度算法本身
+ * （见 rate-limit.test.ts），只证明管理接口真的在花这份预算、429 不重试、
+ * 失败也把名额还回去。
+ */
+describe('management API request budget', () => {
+  let acquireSlot: jest.SpyInstance;
+  let releaseSlot: jest.SpyInstance;
+  let noteLimited: jest.SpyInstance;
+  let noteServed: jest.SpyInstance;
+
+  beforeEach(() => {
+    // 调度器是模块级单例：拦下来既能断言“走了预算”，也不会让某个用例
+    // 伪造的 429 把后面用例按住几十秒。
+    acquireSlot = jest.spyOn(rateLimit, 'acquireSlot').mockResolvedValue(undefined);
+    releaseSlot = jest.spyOn(rateLimit, 'releaseSlot').mockImplementation(() => undefined);
+    noteLimited = jest.spyOn(rateLimit, 'noteLimited').mockReturnValue(0);
+    noteServed = jest.spyOn(rateLimit, 'noteServed').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const readCalls: Array<{
+    label: string;
+    data: unknown;
+    critical: boolean;
+    call: (client: NewApiClient) => Promise<unknown>;
+  }> = [
+    {
+      label: 'getStatus',
+      data: { version: 'v1' },
+      critical: false,
+      call: (client) => client.getStatus(),
+    },
+    {
+      label: 'getTokensPage',
+      data: { items: [], total: 0, page: 1, page_size: 20 },
+      critical: false,
+      call: (client) => client.getTokensPage(1, 20),
+    },
+    {
+      label: 'getUsageLogs',
+      data: { items: [], total: 0, page: 1, page_size: 20 },
+      critical: false,
+      call: (client) => client.getUsageLogs(1, 20, { model_name: 'gpt-4o' }),
+    },
+    {
+      label: 'getChannels',
+      data: { items: [], total: 0, page: 1, page_size: 20 },
+      critical: false,
+      call: (client) => client.getChannels(1, 20),
+    },
+    {
+      // 明文密钥读取走 new-api 的 CriticalRateLimit（20 次 / 20 分钟）。
+      label: 'getTokenKey',
+      data: { key: 'sk-mobile-secret' },
+      critical: true,
+      call: (client) => client.getTokenKey(12),
+    },
+  ];
+
+  test.each(readCalls)(
+    '$label takes exactly one budget slot and gives it back',
+    async ({ data, critical, call }) => {
+      jest.mocked(global.fetch).mockResolvedValue(successResponse(data));
+
+      await call(new NewApiClient(SITE));
+
+      expect(acquireSlot).toHaveBeenCalledTimes(1);
+      expect(acquireSlot.mock.calls[0][0]).toBe(critical);
+      expect(releaseSlot).toHaveBeenCalledTimes(1);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  test('surfaces a 429 as a retryable limit without retrying and keeps the session', async () => {
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: false,
+      status: 429,
+      headers: { 'retry-after': '7' },
+      json: async () => ({ success: false, message: 'too many requests' }),
+    } as unknown as Response);
+
+    const error = await new NewApiClient(SITE)
+      .getTokensPage(1, 20)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(RateLimitError);
+    expect(error).toHaveProperty('retryAfterMs', 7_000);
+    // 一次请求、一次拒答：客户端不自己重发，等待交给界面和预算调度。
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(noteLimited).toHaveBeenCalledWith('global', 7_000);
+    expect(noteServed).not.toHaveBeenCalled();
+    // 429 一样要归还并发名额，否则队列会被一次限流卡死。
+    expect(releaseSlot).toHaveBeenCalledTimes(1);
+    // 限流不是掉线：会话和刷新令牌原样留着。
+    await expect(loadSession()).resolves.toMatchObject({
+      access_token: ACCESS_TOKEN,
+      refresh_token: '',
+    });
+  });
+
+  test('records a critical-route 429 against the critical budget', async () => {
+    jest.mocked(global.fetch).mockResolvedValue({
+      ok: false,
+      status: 429,
+      headers: { 'retry-after': '3' },
+      json: async () => ({ success: false, message: 'too many requests' }),
+    } as unknown as Response);
+
+    const error = await new NewApiClient(SITE)
+      .getTokenKey(12)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(RateLimitError);
+    expect(error).toHaveProperty('retryAfterMs', 3_000);
+    expect(acquireSlot.mock.calls[0][0]).toBe(true);
+    expect(noteLimited).toHaveBeenCalledWith('critical', 3_000);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(releaseSlot).toHaveBeenCalledTimes(1);
+  });
+
+  test('releases the budget slot when the request never reaches the site', async () => {
+    jest.mocked(global.fetch).mockRejectedValue(new Error('Network request failed'));
+
+    await expect(new NewApiClient(SITE).getChannels()).rejects.toThrow(/无法连接/);
+
+    expect(acquireSlot).toHaveBeenCalledTimes(1);
+    expect(releaseSlot).toHaveBeenCalledTimes(1);
   });
 });
 

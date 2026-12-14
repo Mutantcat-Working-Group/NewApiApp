@@ -5,6 +5,7 @@ import App from '../App';
 import DashboardScreen from '../src/components/DashboardScreen';
 import {
   NewApiClient,
+  RateLimitError,
   accountIdOf,
   listAccounts,
   loadSession,
@@ -137,6 +138,21 @@ function mockStalledClient(): void {
   }));
 }
 
+/** 第一轮请求全部 429：看板只能靠缓存快照和降级提示撑住。 */
+function mockRateLimitedClient(): jest.Mock {
+  const limit = () => Promise.reject(new RateLimitError(9_000));
+  const factory = jest.fn().mockImplementation(() => ({
+    getStatus: limit,
+    getSelf: limit,
+    getTokensPage: limit,
+    getSelfLogStat: limit,
+    getQuotaDates: limit,
+    logout: jest.fn().mockResolvedValue(undefined),
+  }));
+  (NewApiClient as unknown as jest.Mock).mockImplementation(factory);
+  return factory;
+}
+
 describe('dashboard snapshot cache', () => {
   let tree: ReactTestRenderer.ReactTestRenderer | undefined;
 
@@ -206,6 +222,36 @@ describe('dashboard snapshot cache', () => {
 
     // 提示“没显示全”，但不为剩余部分再发任何请求。
     expect(textsOf(tree!)).toContain('仅显示前 1 个令牌，共 250 个');
+  });
+
+  test('429 时保留缓存快照，不丢数据也不立即重发整批请求', async () => {
+    jest.mocked(readCache).mockResolvedValue({
+      savedAt: Date.now(),
+      data: {
+        status: null,
+        user: null,
+        logStat: null,
+        quotaDates: null,
+        tokens: [token()],
+        tokensTotal: 250,
+      },
+    });
+    const factory = mockRateLimitedClient();
+
+    await renderApp();
+
+    const dashboard = tree!.root.findByType(DashboardScreen);
+    // 缓存铺底仍在：限流不该把界面清空，也不该把上一轮快照写回去。
+    expect(dashboard.props.tokens).toHaveLength(1);
+    expect(dashboard.props.tokens[0].name).toBe('生产密钥');
+    expect(dashboard.props.tokens[0].key).toBe('');
+    expect(dashboard.props.tokensTotal).toBe(250);
+    expect(dashboard.props.error).toContain('站点请求频率已到上限');
+    expect(dashboard.props.loading).toBe(false);
+    expect(jest.mocked(writeCache)).not.toHaveBeenCalled();
+
+    // 同一轮最多一批请求：重试排在服务器给的 Retry-After 之后，不是当场再来一轮。
+    expect(factory).toHaveBeenCalledTimes(1);
   });
 
   test('降级读回旧缓存时也不回显明文 key，卡片显示 “-”', async () => {

@@ -301,6 +301,35 @@ test('“加载更多”只请求下一页并追加，短页即末页', async ()
   expect(textsOf(screen)).not.toContain('加载更多');
 });
 
+test('同一帧连点“加载更多”只发一次第 2 页请求', async () => {
+  const firstPage = Array.from({ length: 20 }, (_, index) =>
+    channel({ id: index + 1, name: `渠道${index + 1}` }),
+  );
+  const secondPage = deferred<PageResult<Channel>>();
+  mockChannelsPage(page(firstPage, 60), secondPage.promise);
+  const screen = render();
+  await flush();
+
+  const loadMore = screen.root.findByProps({ accessibilityLabel: '加载更多' });
+  await ReactTestRenderer.act(async () => {
+    // 加载态要等下一次提交才生效：同一帧里的第二下只能由在飞请求去重。
+    loadMore.props.onPress();
+    loadMore.props.onPress();
+  });
+  expect(client().getChannels).toHaveBeenCalledTimes(2);
+  expect(client().getChannels).toHaveBeenLastCalledWith(2, 20);
+  // 翻页不会顺手测试渠道：一次列表请求就是一次列表请求。
+  expect(client().testChannel).not.toHaveBeenCalled();
+
+  await ReactTestRenderer.act(async () => {
+    secondPage.resolve(page([channel({ id: 21, name: '第二页唯一' })], 60));
+  });
+
+  // 复用同一个在飞请求：同一张卡片不会被追加两遍。
+  expect(textsOf(screen).filter(text => text === '第二页唯一')).toHaveLength(1);
+  expect(client().getChannels).toHaveBeenCalledTimes(2);
+});
+
 test('下拉刷新只重拉第 1 页并替换列表', async () => {
   mockChannelsPage(
     page([channel({ id: 1, name: '旧渠道' })], 3),

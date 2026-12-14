@@ -406,6 +406,26 @@ test('防抖后的查询与上一次相同时不重复请求', async () => {
   });
 });
 
+test('只有空格的条件按空查询处理：不发请求，也不带过滤参数', async () => {
+  mockUsageLogs(page([logItem()]));
+  const tree = render();
+  await flush();
+  expect(mountClient().getUsageLogs).toHaveBeenCalledTimes(1);
+
+  await type(tree, 'logs-model-query', '   ');
+  await advance(500);
+  await type(tree, 'logs-token-query', '  ');
+  await advance(500);
+
+  // trim 之后还是空条件：不换 scope、不新建客户端、也不发请求。
+  expect(apiMock.__clients).toHaveLength(1);
+  expect(apiMock.__config.getUsageLogs).toHaveBeenCalledTimes(1);
+  expect(apiMock.__config.getUsageLogs).toHaveBeenLastCalledWith(1, 20, {
+    model_name: undefined,
+    token_name: undefined,
+  });
+});
+
 test('“加载更多”只请求第 2 页并追加到列表', async () => {
   mockUsageLogs(
     page(fullPage('模型'), 21),
@@ -427,6 +447,35 @@ test('“加载更多”只请求第 2 页并追加到列表', async () => {
   expect(texts).toContain('最后一条');
   // 第 2 页不足一页 → 夹住 total，页脚消失。
   expect(texts).not.toContain('加载更多');
+});
+
+test('同一帧连点“加载更多”只发一次第 2 页请求', async () => {
+  const secondPage = deferred<PageResult<LogItem>>();
+  mockUsageLogs(page(fullPage('模型'), 60), secondPage.promise);
+  const tree = render();
+  await flush();
+
+  const loadMore = tree.root.findByProps({ accessibilityLabel: '加载更多' });
+  await ReactTestRenderer.act(async () => {
+    // 加载态要等下一次提交才生效：同一帧里的第二下只能由在飞请求去重。
+    loadMore.props.onPress();
+    loadMore.props.onPress();
+  });
+  expect(mountClient().getUsageLogs).toHaveBeenCalledTimes(2);
+  expect(mountClient().getUsageLogs).toHaveBeenLastCalledWith(2, 20, {
+    model_name: undefined,
+    token_name: undefined,
+  });
+
+  await ReactTestRenderer.act(async () => {
+    secondPage.resolve(
+      page([logItem({ id: 21, model_name: '第二页唯一' })], 60),
+    );
+  });
+
+  // 复用同一个在飞请求：同一行不会被追加两遍。
+  expect(textsOf(tree).filter(text => text === '第二页唯一')).toHaveLength(1);
+  expect(mountClient().getUsageLogs).toHaveBeenCalledTimes(2);
 });
 
 test('下拉刷新只重拉第 1 页并替换列表', async () => {

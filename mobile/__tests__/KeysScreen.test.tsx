@@ -275,6 +275,33 @@ test('“加载更多”只请求下一页并追加', async () => {
   expect(texts).not.toContain('加载更多');
 });
 
+test('同一帧连点“加载更多”只发一次第 2 页请求', async () => {
+  const firstPage = Array.from({ length: 20 }, (_, index) =>
+    token({ id: index + 1, name: `令牌${index + 1}` }),
+  );
+  const secondPage = deferred<PageResult<TokenItem>>();
+  mockTokensPage(page(firstPage, 60), secondPage.promise);
+  const screen = render();
+  await flush();
+
+  const loadMore = screen.root.findByProps({ accessibilityLabel: '加载更多' });
+  await ReactTestRenderer.act(async () => {
+    // 加载态要等下一次提交才生效：同一帧里的第二下只能由在飞请求去重。
+    loadMore.props.onPress();
+    loadMore.props.onPress();
+  });
+  expect(client().getTokensPage).toHaveBeenCalledTimes(2);
+  expect(client().getTokensPage).toHaveBeenLastCalledWith(2, 20);
+
+  await ReactTestRenderer.act(async () => {
+    secondPage.resolve(page([token({ id: 21, name: '第二页唯一' })], 60));
+  });
+
+  // 复用同一个在飞请求：同一页不会被追加两遍。
+  expect(textsOf(screen).filter(text => text === '第二页唯一')).toHaveLength(1);
+  expect(client().getTokensPage).toHaveBeenCalledTimes(2);
+});
+
 test('下拉刷新只重拉第 1 页并替换列表', async () => {
   mockTokensPage(
     page([token({ id: 1, name: '旧名称' })], 3),

@@ -1552,7 +1552,7 @@ function scheduleAccountStoreMigration(migration: AccountStoreMigration): void {
  * secure write and the v3 metadata write succeed.
  */
 export async function migrateLegacyAccountStore(): Promise<SecureStorageMigrationStatus> {
-  return serializeAccountWrite(async () => {
+  const migrate = async (): Promise<SecureStorageMigrationStatus> => {
     await retryMemorySessionsAfterWrite();
     if (memorySessions.size > 0) {
       return { secureWriteFailed: true, cleanupPending: false };
@@ -1594,8 +1594,20 @@ export async function migrateLegacyAccountStore(): Promise<SecureStorageMigratio
     await secureAccountStore(legacyStore);
     await reconcileKnownSecretKeys(await readReferencedSecretKeys());
     return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
+  };
+  let callbackEntered = false;
+  return serializeAccountWrite(async () => {
+    callbackEntered = true;
+    try {
+      return await migrate();
+    } catch (error) {
+      blockPlaintextPersistence = true;
+      throw error;
+    }
   }).catch((error: unknown) => {
-    blockPlaintextPersistence = true;
+    if (!callbackEntered) {
+      blockPlaintextPersistence = true;
+    }
     console.warn('Session secure-storage migration was skipped; legacy data was preserved', error);
     return { secureWriteFailed: true, cleanupPending: false };
   });

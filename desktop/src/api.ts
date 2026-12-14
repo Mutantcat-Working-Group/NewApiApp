@@ -1705,52 +1705,64 @@ async function withAccountStoreLock<T>(mutation: () => T | Promise<T>): Promise<
  * metadata write succeed. Failures are deliberately non-destructive.
  */
 export async function migrateLegacyAccountStore(): Promise<SecureStorageMigrationStatus> {
-  try {
-    return await withAccountStoreLock(async () => {
-      await retryMemorySessionsAfterWrite();
-      if (memorySessions.size > 0) {
+  const migrate = async (): Promise<SecureStorageMigrationStatus> => {
+    await retryMemorySessionsAfterWrite();
+    if (memorySessions.size > 0) {
+      return { secureWriteFailed: true, cleanupPending: false };
+    }
+    const secureRaw = localStorage.getItem(ACCOUNTS_V3_KEY);
+    if (secureRaw !== null) {
+      const secureStore = parseAccountStore(secureRaw);
+      if (secureStore?.version !== 3) {
+        console.warn('Cannot migrate sessions because the v3 account store is invalid');
         return { secureWriteFailed: true, cleanupPending: false };
       }
-      const secureRaw = localStorage.getItem(ACCOUNTS_V3_KEY);
-      if (secureRaw !== null) {
-        const secureStore = parseAccountStore(secureRaw);
-        if (secureStore?.version !== 3) {
-          console.warn('Cannot migrate sessions because the v3 account store is invalid');
-          return { secureWriteFailed: true, cleanupPending: false };
-        }
-        const migration = migrateAccountKeys(filterTombstonedAccounts(secureStore));
-        reconcileMemorySessionMarkers(migration.store);
-        if (migration.changed) {
-          await persistSecretDeletionIntent(migration.discardedSecretKeys);
-          writeAccountStore(migration.store);
-        }
-        await flushSecretDeletions();
-        await reconcileKnownSecretKeys(await readReferencedSecretKeys());
-        cleanupLegacyAccountKeys();
-        return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
-      }
-
-      const legacyAccountRaw = localStorage.getItem(ACCOUNTS_V2_KEY);
-      const legacySessionRaw = localStorage.getItem(LEGACY_SESSION_KEY);
-      if (legacyAccountRaw === null && legacySessionRaw === null) {
-        await flushSecretDeletions();
-        await reconcileKnownSecretKeys([]);
-        legacyCleanupPending = false;
-        return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
-      }
-      const legacyStore = readAccountStore({ scheduleMigrations: false });
-      if (legacyStore.version !== 2) {
-        console.warn('Cannot migrate sessions because the legacy account store is invalid');
-        return { secureWriteFailed: true, cleanupPending: false };
+      const migration = migrateAccountKeys(filterTombstonedAccounts(secureStore));
+      reconcileMemorySessionMarkers(migration.store);
+      if (migration.changed) {
+        await persistSecretDeletionIntent(migration.discardedSecretKeys);
+        writeAccountStore(migration.store);
       }
       await flushSecretDeletions();
-      await secureAccountStore(legacyStore);
-      notifyAccountsChanged();
       await reconcileKnownSecretKeys(await readReferencedSecretKeys());
+      cleanupLegacyAccountKeys();
       return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
+    }
+
+    const legacyAccountRaw = localStorage.getItem(ACCOUNTS_V2_KEY);
+    const legacySessionRaw = localStorage.getItem(LEGACY_SESSION_KEY);
+    if (legacyAccountRaw === null && legacySessionRaw === null) {
+      await flushSecretDeletions();
+      await reconcileKnownSecretKeys([]);
+      legacyCleanupPending = false;
+      return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
+    }
+    const legacyStore = readAccountStore({ scheduleMigrations: false });
+    if (legacyStore.version !== 2) {
+      console.warn('Cannot migrate sessions because the legacy account store is invalid');
+      return { secureWriteFailed: true, cleanupPending: false };
+    }
+    await flushSecretDeletions();
+    await secureAccountStore(legacyStore);
+    notifyAccountsChanged();
+    await reconcileKnownSecretKeys(await readReferencedSecretKeys());
+    return { secureWriteFailed: false, cleanupPending: hasPendingCleanup() };
+  };
+  let callbackEntered = false;
+  try {
+    return await withAccountStoreLock(async () => {
+      callbackEntered = true;
+      try {
+        return await migrate();
+      } catch (error) {
+        blockPlaintextPersistenceAfterSecureFailure();
+        throw error;
+      }
     });
   } catch (error) {
-    blockPlaintextPersistenceAfterSecureFailure();
+    if (!callbackEntered) {
+      blockPlaintextPersistenceAfterSecureFailure();
+    }
     console.warn('Session secure-storage migration was skipped; legacy data was preserved', error);
     return { secureWriteFailed: true, cleanupPending: false };
   }

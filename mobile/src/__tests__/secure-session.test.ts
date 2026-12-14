@@ -101,6 +101,16 @@ function serviceFor(key: string): string {
   return `${SERVICE}.${encodeURIComponent(key)}`;
 }
 
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
 function seedV2Accounts(
   activeAccountId: string,
   accounts: Record<string, StoredSession>,
@@ -306,6 +316,49 @@ describe('mobile secure session storage', () => {
     await expect(activation).rejects.toBeInstanceOf(api.SessionNetworkError);
     await expect(activation).rejects.toThrow(/plaintext account storage/i);
 
+    expect(values.get(V2_KEY)).toBe(original);
+    expect(values.has(V3_KEY)).toBe(false);
+    expect(storage.setItem.mock.calls.every(([key]) => key === OUTBOX_KEY)).toBe(true);
+  });
+
+  test('blocks an activation queued behind a failing migration before rewriting v2', async () => {
+    const active = makeSession();
+    const target = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'second-access',
+      refresh_token: 'second-refresh',
+      session_id: 'second-session',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const targetId = api.accountIdOf(target);
+    const original = seedV2Accounts(ACCOUNT_ID, {
+      [ACCOUNT_ID]: active,
+      [targetId]: target,
+    });
+    const writeStarted = deferred<void>();
+    const failWrite = deferred<never>();
+    jest
+      .mocked(Keychain.setGenericPassword)
+      .mockResolvedValueOnce({ service: serviceFor(ACCOUNT_ID), storage: 'keychain' })
+      .mockImplementationOnce(() => {
+        writeStarted.resolve();
+        return failWrite.promise;
+      });
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migration = api.migrateLegacyAccountStore();
+    await writeStarted.promise;
+    const activation = api.setActiveAccount(targetId);
+    const activationError = activation.then(
+      () => null,
+      (error: unknown) => error,
+    );
+
+    failWrite.reject(new Error('keychain unavailable'));
+
+    await expect(migration).resolves.toEqual({ secureWriteFailed: true, cleanupPending: false });
+    expect(await activationError).toBeInstanceOf(api.SessionNetworkError);
+    expect(await activationError).toHaveProperty('message', expect.stringMatching(/plaintext account storage/i));
     expect(values.get(V2_KEY)).toBe(original);
     expect(values.has(V3_KEY)).toBe(false);
     expect(storage.setItem.mock.calls.every(([key]) => key === OUTBOX_KEY)).toBe(true);

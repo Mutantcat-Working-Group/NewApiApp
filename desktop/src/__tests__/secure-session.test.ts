@@ -122,6 +122,16 @@ function createLockManager() {
   };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
 function createWindow() {
   const listeners = new Map<string, Set<(event: Event) => void>>();
   return {
@@ -378,6 +388,53 @@ describe('desktop secure session storage', () => {
     await expect(activation).rejects.toBeInstanceOf(api.SessionNetworkError);
     await expect(activation).rejects.toThrow(/plaintext account storage/i);
 
+    expect(storage.values.get(V2_KEY)).toBe(original);
+    expect(storage.values.has(V3_KEY)).toBe(false);
+    expect(
+      storage.setItem.mock.calls.every(
+        ([key]) => key === OUTBOX_KEY || key === PLAINTEXT_BLOCKED_KEY,
+      ),
+    ).toBe(true);
+  });
+
+  it('blocks an activation queued behind a failing migration before rewriting v2', async () => {
+    const active = makeSession();
+    const target = makeSession({
+      baseUrl: 'https://b.example',
+      access_token: 'second-access',
+      refresh_token: 'second-refresh',
+      session_id: 'second-session',
+      user: makeUser({ id: 9, username: 'bob' }),
+    });
+    const targetId = api.accountIdOf(target);
+    const original = seedV2Accounts(ACCOUNT_ID, {
+      [ACCOUNT_ID]: active,
+      [targetId]: target,
+    });
+    const writeStarted = deferred<void>();
+    const failWrite = deferred<void>();
+    secure.writeSecret
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => {
+        writeStarted.resolve();
+        return failWrite.promise;
+      });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const migration = api.migrateLegacyAccountStore();
+    await writeStarted.promise;
+    const activation = api.setActiveAccount(targetId);
+    const activationError = activation.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(navigator.locks.request).toHaveBeenCalledTimes(2);
+
+    failWrite.reject(new Error('keychain unavailable'));
+
+    await expect(migration).resolves.toEqual({ secureWriteFailed: true, cleanupPending: false });
+    expect(await activationError).toBeInstanceOf(api.SessionNetworkError);
+    expect(await activationError).toHaveProperty('message', expect.stringMatching(/plaintext account storage/i));
     expect(storage.values.get(V2_KEY)).toBe(original);
     expect(storage.values.has(V3_KEY)).toBe(false);
     expect(

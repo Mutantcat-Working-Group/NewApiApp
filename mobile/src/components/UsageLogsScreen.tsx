@@ -13,6 +13,14 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NewApiClient, RateLimitError, accountIdOf, formatQuota } from '../api';
 import type { StoredSession } from '../api';
 import { cacheKey, formatCacheAge, readCache, writeCache } from '../cache';
+import {
+  CHANNEL_NAMES_PAGE_SIZE,
+  channelNameEntriesFromCache,
+  channelNamesCacheKey,
+  toChannelNameEntries,
+  toChannelNameMap,
+} from '../channel-names';
+import type { ChannelNameMap } from '../channel-names';
 import type { LogItem, NewApiStatus, PageResult } from '../types';
 import { colors, radius, spacing } from '../theme';
 import LoadMoreFooter from './LoadMoreFooter';
@@ -81,17 +89,30 @@ export function logsCacheKey(accountId: string, query: LogQuery): string {
   return cacheKey(accountId, `${CACHE_PREFIX}${queryFingerprint(query)}`);
 }
 
-/** /api/log/self 通常只带数字渠道 ID，名称缺省时用 ID 兜底。 */
-function formatLogChannel(item: LogItem): string {
-  const channelName = item.channel_name?.trim();
-  if (channelName) {
-    return channelName;
-  }
-  return typeof item.channel === 'number' &&
+/** /api/log/self 通常只带数字渠道 ID，名称缺省时用日志名或拉到的渠道名补全。 */
+export function formatLogChannel(
+  item: LogItem,
+  channelNames: ChannelNameMap = {},
+): string {
+  const logName = item.channel_name?.trim();
+  const id =
+    typeof item.channel === 'number' &&
     Number.isFinite(item.channel) &&
     item.channel > 0
-    ? `#${item.channel}`
-    : '-';
+      ? item.channel
+      : undefined;
+  const mappedName =
+    id !== undefined && typeof channelNames[id] === 'string'
+      ? channelNames[id].trim()
+      : '';
+  const name = logName || mappedName;
+  if (id !== undefined && name) {
+    return `${name} (#${id})`;
+  }
+  if (name) {
+    return name;
+  }
+  return id !== undefined ? `#${id}` : '-';
 }
 
 /** use_time 以秒为单位返回；0 表示瞬时完成，负数/缺值不编造耗时。 */
@@ -162,6 +183,8 @@ export type UsageLogsScreenProps = {
   session: StoredSession;
   /** 看板拉到的站点设置：quota 按站点币种显示。 */
   status: NewApiStatus | null;
+  /** 只有管理员才允许拉一次渠道名来补全日志里的渠道 ID。 */
+  canManageChannels?: boolean;
 };
 
 /**
@@ -177,6 +200,7 @@ export type UsageLogsScreenProps = {
 export default function UsageLogsScreen({
   session,
   status,
+  canManageChannels = false,
 }: UsageLogsScreenProps) {
   const insets = useSafeAreaInsets();
   const baseUrl = session.baseUrl;
@@ -227,6 +251,9 @@ export default function UsageLogsScreen({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [channelNames, setChannelNames] = useState<ChannelNameMap>({});
+  /** 每个账号/base-url 作用域最多发一次渠道名请求，查询/刷新/翻页都不重发。 */
+  const channelNamesRequestedScopesRef = useRef<Set<string>>(new Set());
 
   const itemsRef = useRef<LogItem[]>([]);
 
@@ -377,6 +404,51 @@ export default function UsageLogsScreen({
     },
     [applyItems],
   );
+
+  // 管理员专属：先读本账号缓存让渠道名立刻出现，再只请求一次渠道第 1 页
+  // （最多 100 条）。失败/429/403 一律静默忽略；渠道名只是锦上添花。
+  // 这个 effect 只跟账号/base-url/权限走，不跟日志查询、翻页或刷新重跑。
+  useEffect(() => {
+    if (!canManageChannels) {
+      return;
+    }
+    const scopeKey = `${accountId}|${baseUrl}`;
+    setChannelNames({});
+    const controller = new AbortController();
+    let active = true;
+    void (async () => {
+      const cached = await readCache<unknown>(channelNamesCacheKey(accountId));
+      if (!active) {
+        return;
+      }
+      if (cached) {
+        setChannelNames(
+          toChannelNameMap(channelNameEntriesFromCache(cached.data)),
+        );
+      }
+      if (channelNamesRequestedScopesRef.current.has(scopeKey)) {
+        return;
+      }
+      channelNamesRequestedScopesRef.current.add(scopeKey);
+      try {
+        const client = new NewApiClient(baseUrl, accountId, controller.signal);
+        const result = await client.getChannels(1, CHANNEL_NAMES_PAGE_SIZE);
+        if (!active || controller.signal.aborted) {
+          return;
+        }
+        const entries = toChannelNameEntries(result?.items ?? []);
+        setChannelNames(toChannelNameMap(entries));
+        // 只写 id/name 对：渠道 key 等任何其它字段都不会落到 AsyncStorage。
+        void writeCache(channelNamesCacheKey(accountId), entries);
+      } catch {
+        // 名称是可选增强：网络错误、429、403 都保留缓存里的名字即可。
+      }
+    })();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [accountId, baseUrl, canManageChannels]);
 
   // 新 scope（首次挂载、换账号或换查询）清空旧界面重新拉第 1 页；
   // 离开这一代时中断它的在途请求。
@@ -611,7 +683,7 @@ export default function UsageLogsScreen({
             </Text>
             <Text style={styles.cardMeta} numberOfLines={1}>
               令牌 {item.token_name || '未知令牌'} · 渠道{' '}
-              {formatLogChannel(item)}
+              {formatLogChannel(item, channelNames)}
             </Text>
             <Text style={styles.cardMeta} numberOfLines={1}>
               Tokens {item.prompt_tokens ?? 0} + {item.completion_tokens ?? 0} ={' '}

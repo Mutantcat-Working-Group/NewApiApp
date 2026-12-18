@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, RefreshControl, Text, TextInput } from 'react-native';
+import { Alert, RefreshControl, StyleSheet, Text, TextInput } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import ChannelsScreen from '../src/components/ChannelsScreen';
 import type { ChannelsCachePage } from '../src/components/ChannelsScreen';
@@ -469,6 +469,88 @@ test('卡片展示名称、类型、状态、分组、模型、余额、响应�
   expect(joined).toContain('优先级 7');
 });
 
+test('渠道卡片把 ID 作为独立标识展示，长名称截断也不会隐藏 ID', async () => {
+  const longName =
+    '这是一个非常非常长的渠道名称用来验证即使名称被截断渠道 ID 也必须完整可见';
+  mockChannelsPage(
+    page(
+      [
+        channel({ id: 12, name: '生产渠道' }),
+        channel({ id: 34, name: longName }),
+      ],
+      2,
+    ),
+  );
+  const screen = render();
+  await flush();
+
+  const texts = textsOf(screen);
+  expect(texts).toContain('生产渠道');
+  expect(texts).toContain('#12');
+  expect(texts).toContain(longName);
+  expect(texts).toContain('#34');
+
+  const longNameNode = screen.root
+    .findAllByType(Text)
+    .find(node => node.props.children === longName);
+  expect(longNameNode).toBeDefined();
+  expect(longNameNode?.props.numberOfLines).toBe(1);
+
+  const idNode = screen.root
+    .findAllByType(Text)
+    .find(
+      node => [node.props.children].flat(Infinity).join('') === '#34',
+    );
+  expect(idNode).toBeDefined();
+  // ID 不放在被截断的名称里，且自身不收缩；名称再长也挤不掉它。
+  expect(idNode?.props.numberOfLines).toBe(1);
+  const idStyle = StyleSheet.flatten(idNode?.props.style);
+  expect(idStyle.flexShrink).toBe(0);
+  expect(longName.includes('#34')).toBe(false);
+});
+
+test('渠道卡片的可访问标签、删除确认和测试回执都包含名称与 ID', async () => {
+  mockChannelsPage(page([channel({ id: 5, name: '渠道A' })], 1));
+  apiMock.__config.testChannel = () =>
+    Promise.resolve({ message: 'ok' });
+  const screen = render();
+  await flush();
+
+  [
+    '测试 渠道A (#5)',
+    '停用 渠道A (#5)',
+    '编辑 渠道A (#5)',
+    '删除 渠道A (#5)',
+  ].forEach(label => {
+    expect(
+      screen.root.findAllByProps({ accessibilityLabel: label }).length,
+    ).toBeGreaterThan(0);
+  });
+
+  await press(screen, '测试 渠道A (#5)');
+  expect(joinedText(screen)).toContain('渠道「渠道A (#5)」测试通过');
+
+  const alertSpy = jest
+    .spyOn(Alert, 'alert')
+    .mockImplementation(() => undefined);
+  await press(screen, '删除 渠道A (#5)');
+  expect(alertSpy).toHaveBeenCalledTimes(1);
+  expect(String(alertSpy.mock.calls[0][1])).toContain('渠道A (#5)');
+  alertSpy.mockRestore();
+});
+
+test('无名称渠道的卡片和有可访问标签都用「渠道 #id」兜底', async () => {
+  mockChannelsPage(page([channel({ id: 6, name: '' })], 1));
+  const screen = render();
+  await flush();
+
+  const texts = textsOf(screen);
+  expect(texts).toContain('#6');
+  expect(
+    screen.root.findAllByProps({ accessibilityLabel: '测试 渠道 #6' }).length,
+  ).toBeGreaterThan(0);
+});
+
 test('未知渠道类型显示为「类型 N」而不是空白', async () => {
   mockChannelsPage(page([channel({ id: 5, type: 97, name: '自定义' })], 1));
   const screen = render();
@@ -529,20 +611,20 @@ test('403 到达后（即便有数据）启停/测试/编辑/删除全部禁用'
   const screen = render();
   await flush();
 
-  await press(screen, '停用 A');
+  await press(screen, '停用 A (#5)');
   expect(client().updateChannelStatus).toHaveBeenCalledTimes(1);
   expect(joinedText(screen)).toContain('无权限管理渠道');
 
   // 状态没变（写操作失败）：卡片上还是“停用”，但按钮已经禁用。
-  const writeLabels = ['停用 A', '测试 A', '编辑 A', '删除 A'];
+  const writeLabels = ['停用 A (#5)', '测试 A (#5)', '编辑 A (#5)', '删除 A (#5)'];
   writeLabels.forEach(label => {
     expect(isDisabled(screen, { accessibilityLabel: label })).toBe(true);
   });
   expect(isDisabled(screen, { testID: 'channels-create' })).toBe(true);
 
   // 禁用之后所有写入入口都不发请求。
-  await press(screen, '测试 A');
-  await press(screen, '删除 A');
+  await press(screen, '测试 A (#5)');
+  await press(screen, '删除 A (#5)');
   expect(client().testChannel).not.toHaveBeenCalled();
   expect(client().deleteChannel).not.toHaveBeenCalled();
 });
@@ -583,16 +665,16 @@ test('429 缓存铺底后锁住所有写入口，并提示先刷新再管理', a
 
   // 新建 + 每张卡片上的测试/启停/编辑/删除全部禁用。
   expect(isDisabled(screen, { testID: 'channels-create' })).toBe(true);
-  ['测试 缓存渠道', '停用 缓存渠道', '编辑 缓存渠道', '删除 缓存渠道'].forEach(
+  ['测试 缓存渠道 (#21)', '停用 缓存渠道 (#21)', '编辑 缓存渠道 (#21)', '删除 缓存渠道 (#21)'].forEach(
     label => expect(isDisabled(screen, { accessibilityLabel: label })).toBe(true),
   );
 
   // 就算有办法触发，也一个写请求都不发、编辑弹窗也不打开。
   await pressTestId(screen, 'channels-create');
-  await press(screen, '停用 缓存渠道');
-  await press(screen, '测试 缓存渠道');
-  await press(screen, '编辑 缓存渠道');
-  await press(screen, '删除 缓存渠道');
+  await press(screen, '停用 缓存渠道 (#21)');
+  await press(screen, '测试 缓存渠道 (#21)');
+  await press(screen, '编辑 缓存渠道 (#21)');
+  await press(screen, '删除 缓存渠道 (#21)');
   expect(client().createChannel).not.toHaveBeenCalled();
   expect(client().updateChannelStatus).not.toHaveBeenCalled();
   expect(client().testChannel).not.toHaveBeenCalled();
@@ -640,12 +722,12 @@ test('刷新成功后解除缓存锁：提示消失、写入口重新放行', as
   expect(joinedText(screen)).not.toContain('缓存渠道');
   expect(joinedText(screen)).toContain('实时渠道');
   expect(isDisabled(screen, { testID: 'channels-create' })).toBe(false);
-  ['测试 实时渠道', '停用 实时渠道', '编辑 实时渠道', '删除 实时渠道'].forEach(
+  ['测试 实时渠道 (#22)', '停用 实时渠道 (#22)', '编辑 实时渠道 (#22)', '删除 实时渠道 (#22)'].forEach(
     label => expect(isDisabled(screen, { accessibilityLabel: label })).toBe(false),
   );
 
   // 放行是真的：启停立刻发一次请求。
-  await press(screen, '停用 实时渠道');
+  await press(screen, '停用 实时渠道 (#22)');
   expect(client().updateChannelStatus).toHaveBeenCalledWith(22, 2);
 });
 
@@ -706,7 +788,7 @@ test('启停只发一次状态更新，就地翻转状态且不回拉第 1 页',
   const screen = render();
   await flush();
 
-  await press(screen, '停用 A');
+  await press(screen, '停用 A (#5)');
 
   expect(client().updateChannelStatus).toHaveBeenCalledTimes(1);
   expect(client().updateChannelStatus).toHaveBeenCalledWith(5, 2);
@@ -726,7 +808,7 @@ test('测试只在用户按下时发，payload 带渠道的 test_model 并回显
   // 挂载/加载都不会自动测试渠道。
   expect(client().testChannel).not.toHaveBeenCalled();
 
-  await press(screen, '测试 A');
+  await press(screen, '测试 A (#5)');
 
   expect(client().testChannel).toHaveBeenCalledTimes(1);
   expect(client().testChannel).toHaveBeenCalledWith(5, 'gpt-4o-mini');
@@ -740,7 +822,7 @@ test('测试失败给出失败提示，不动列表也不重拉', async () => {
   const screen = render();
   await flush();
 
-  await press(screen, '测试 A');
+  await press(screen, '测试 A (#5)');
 
   expect(joinedText(screen)).toContain('测试失败：连接超时');
   expect(client().getChannels).toHaveBeenCalledTimes(1);
@@ -755,7 +837,7 @@ test('同一帧连点启停只发一次请求，闩在收尾后复位', async ()
   await flush();
 
   await ReactTestRenderer.act(async () => {
-    const button = screen.root.findByProps({ accessibilityLabel: '停用 A' });
+    const button = screen.root.findByProps({ accessibilityLabel: '停用 A (#5)' });
     button.props.onPress();
     button.props.onPress();
   });
@@ -766,7 +848,7 @@ test('同一帧连点启停只发一次请求，闩在收尾后复位', async ()
     togglePending.resolve();
   });
 
-  await press(screen, '启用 A');
+  await press(screen, '启用 A (#5)');
   expect(client().updateChannelStatus).toHaveBeenCalledTimes(2);
   expect(client().updateChannelStatus).toHaveBeenLastCalledWith(5, 1);
 });
@@ -781,7 +863,7 @@ test('同一帧连点删除确认只发一次请求', async () => {
   const alertSpy = jest
     .spyOn(Alert, 'alert')
     .mockImplementation(() => undefined);
-  await press(screen, '删除 A');
+  await press(screen, '删除 A (#9)');
   expect(alertSpy).toHaveBeenCalledTimes(1);
   const buttons = alertSpy.mock.calls[0][2] as
     | Array<{ style?: string; onPress?: () => void }>
@@ -810,7 +892,7 @@ test('同一帧连点测试只发一次请求', async () => {
   await flush();
 
   await ReactTestRenderer.act(async () => {
-    const button = screen.root.findByProps({ accessibilityLabel: '测试 A' });
+    const button = screen.root.findByProps({ accessibilityLabel: '测试 A (#5)' });
     button.props.onPress();
     button.props.onPress();
   });
@@ -832,7 +914,7 @@ test('删除确认后就地移除条目并减少总数，不回拉第 1 页', as
   const alertSpy = jest
     .spyOn(Alert, 'alert')
     .mockImplementation(() => undefined);
-  await press(screen, '删除 A');
+  await press(screen, '删除 A (#9)');
   expect(alertSpy).toHaveBeenCalledTimes(1);
   expect(client().deleteChannel).not.toHaveBeenCalled();
   const buttons = alertSpy.mock.calls[0][2] as
@@ -913,7 +995,7 @@ test('编辑就地更新条目：不带状态只读字段，也不回拉第 1 �
   const screen = render();
   await flush();
 
-  await press(screen, '编辑 渠道A');
+  await press(screen, '编辑 渠道A (#5)');
   expect(
     screen.root.findByProps({ testID: 'channel-form-name' }).props.value,
   ).toBe('渠道A');
@@ -967,7 +1049,7 @@ test('编辑里清空 settings / 数字字段后，本地行不会被清空', as
   const screen = render();
   await flush();
 
-  await press(screen, '编辑 渠道A');
+  await press(screen, '编辑 渠道A (#5)');
   await ReactTestRenderer.act(async () => {
     screen.root
       .findByProps({ testID: 'channel-form-settings' })
@@ -1007,7 +1089,7 @@ test('编辑里清空 settings / 数字字段后，本地行不会被清空', as
   expect(joinedText(screen)).toContain('优先级 5 · 权重 10');
 
   // 重新打开编辑，表单里读到的也是原值：本地行没有被 null 抹平。
-  await press(screen, '编辑 渠道A');
+  await press(screen, '编辑 渠道A (#5)');
   expect(
     screen.root.findByProps({ testID: 'channel-form-settings' }).props.value,
   ).toBe('{"force_format":true}');
@@ -1029,7 +1111,7 @@ test('编辑失败保留弹窗，列表保持原样', async () => {
   const screen = render();
   await flush();
 
-  await press(screen, '编辑 渠道A');
+  await press(screen, '编辑 渠道A (#5)');
   await pressTestId(screen, 'channel-form-submit');
 
   expect(joinedText(screen)).toContain('参数错误');
@@ -1052,7 +1134,7 @@ test('启停之后，先于写操作发出的刷新结果不会覆盖本地更�
   });
   expect(client().getChannels).toHaveBeenCalledTimes(2);
 
-  await press(screen, '停用 A');
+  await press(screen, '停用 A (#5)');
   expect(client().updateChannelStatus).toHaveBeenCalledWith(5, 2);
   expect(textsOf(screen)).toContain('禁用');
 
@@ -1106,7 +1188,7 @@ test('切账号会清掉上一轮动作留下的禁用态', async () => {
   await flush();
 
   await ReactTestRenderer.act(async () => {
-    tree.root.findByProps({ accessibilityLabel: '停用 A' }).props.onPress();
+    tree.root.findByProps({ accessibilityLabel: '停用 A (#5)' }).props.onPress();
   });
   expect(isDisabled(tree, { testID: 'channels-create' })).toBe(true);
 
@@ -1118,14 +1200,14 @@ test('切账号会清掉上一轮动作留下的禁用态', async () => {
   await flush();
 
   expect(isDisabled(tree, { testID: 'channels-create' })).toBe(false);
-  expect(isDisabled(tree, { accessibilityLabel: '停用 B' })).toBe(false);
-  expect(isDisabled(tree, { accessibilityLabel: '测试 B' })).toBe(false);
-  expect(isDisabled(tree, { accessibilityLabel: '删除 B' })).toBe(false);
+  expect(isDisabled(tree, { accessibilityLabel: '停用 B (#7)' })).toBe(false);
+  expect(isDisabled(tree, { accessibilityLabel: '测试 B (#7)' })).toBe(false);
+  expect(isDisabled(tree, { accessibilityLabel: '删除 B (#7)' })).toBe(false);
 
   apiMock.__config.updateChannelStatus = () => newToggle.promise;
   const newClient = apiMock.__clients[1];
   await ReactTestRenderer.act(async () => {
-    tree.root.findByProps({ accessibilityLabel: '停用 B' }).props.onPress();
+    tree.root.findByProps({ accessibilityLabel: '停用 B (#7)' }).props.onPress();
   });
   expect(newClient.updateChannelStatus).toHaveBeenCalledTimes(1);
 
@@ -1134,14 +1216,14 @@ test('切账号会清掉上一轮动作留下的禁用态', async () => {
     oldToggle.resolve();
   });
   await ReactTestRenderer.act(async () => {
-    tree.root.findByProps({ accessibilityLabel: '停用 B' }).props.onPress();
+    tree.root.findByProps({ accessibilityLabel: '停用 B (#7)' }).props.onPress();
   });
   expect(newClient.updateChannelStatus).toHaveBeenCalledTimes(1);
 
   await ReactTestRenderer.act(async () => {
     newToggle.resolve();
   });
-  expect(isDisabled(tree, { accessibilityLabel: '启用 B' })).toBe(false);
+  expect(isDisabled(tree, { accessibilityLabel: '启用 B (#7)' })).toBe(false);
 });
 
 test('提示横幅用 alert/live-region 播报，重试按钮留在播报区外且标签可区分', async () => {
@@ -1198,7 +1280,7 @@ test('测试结果横幅通过 alert 播报', async () => {
   const screen = render();
   await flush();
 
-  await press(screen, '测试 A');
+  await press(screen, '测试 A (#5)');
 
   const feedback = screen.root.findByProps({ testID: 'channels-feedback' });
   const alerting = feedback
@@ -1326,8 +1408,8 @@ test('429 铺底读缓存时也过白名单：旧缓存里的密钥和覆盖配�
   expect(
     screen.root.findAllByType(TextInput).map(input => String(input.props.value ?? '')),
   ).not.toContain('sk-cached-key-123456');
-  expect(isDisabled(screen, { accessibilityLabel: '编辑 缓存渠道' })).toBe(true);
-  await press(screen, '编辑 缓存渠道');
+  expect(isDisabled(screen, { accessibilityLabel: '编辑 缓存渠道 (#21)' })).toBe(true);
+  await press(screen, '编辑 缓存渠道 (#21)');
   expect(
     screen.root.findAllByProps({ testID: 'channel-form-header-override' }),
   ).toHaveLength(0);

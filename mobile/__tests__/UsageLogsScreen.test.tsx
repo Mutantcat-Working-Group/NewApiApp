@@ -6,10 +6,17 @@ import UsageLogsScreen, {
   logsCacheKey,
 } from '../src/components/UsageLogsScreen';
 import type { UsageLogsCachePage } from '../src/components/UsageLogsScreen';
-import { RateLimitError, accountIdOf } from '../src/api';
+import { PermissionError, RateLimitError, accountIdOf } from '../src/api';
 import type { StoredSession } from '../src/api';
 import { writeCache } from '../src/cache';
-import type { LogItem, NewApiStatus, PageResult, SelfUser } from '../src/types';
+import { channelNamesCacheKey } from '../src/channel-names';
+import type {
+  Channel,
+  LogItem,
+  NewApiStatus,
+  PageResult,
+  SelfUser,
+} from '../src/types';
 
 /**
  * 这里守的是日志页的请求预算：挂载只拉第 1 页、搜索 500ms 防抖、
@@ -47,6 +54,8 @@ jest.mock('../src/api', () => {
   const config = {
     getUsageLogs: (..._args: unknown[]) =>
       Promise.resolve({ items: [], total: 0, page: 1, page_size: 20 }),
+    getChannels: (..._args: unknown[]) =>
+      Promise.resolve({ items: [], total: 0, page: 1, page_size: 100 }),
   };
   class FakeNewApiClient {
     readonly baseUrl: string;
@@ -54,6 +63,9 @@ jest.mock('../src/api', () => {
     readonly signal?: AbortSignal;
     getUsageLogs = jest.fn((...args: unknown[]) =>
       config.getUsageLogs(...args),
+    );
+    getChannels = jest.fn((...args: unknown[]) =>
+      config.getChannels(...args),
     );
     constructor(baseUrl: string, accountId?: string, signal?: AbortSignal) {
       this.baseUrl = baseUrl;
@@ -75,10 +87,12 @@ type FakeClient = {
   accountId?: string;
   signal?: AbortSignal;
   getUsageLogs: jest.Mock;
+  getChannels: jest.Mock;
 };
 
 type ClientConfig = {
   getUsageLogs: (...args: unknown[]) => Promise<unknown>;
+  getChannels: (...args: unknown[]) => Promise<unknown>;
 };
 
 const apiMock = jest.requireMock('../src/api') as unknown as {
@@ -146,6 +160,31 @@ function page(items: LogItem[], total = items.length): PageResult<LogItem> {
   return { items, total, page: 1, page_size: 20 };
 }
 
+function channel(overrides: Partial<Channel> = {}): Channel {
+  return {
+    id: 12,
+    type: 1,
+    status: 1,
+    name: '生产',
+    key: 'sk-channel-secret-123456',
+    models: 'gpt-4o',
+    group: 'default',
+    balance: 0,
+    used_quota: 0,
+    response_time: 0,
+    test_time: 0,
+    created_time: 0,
+    ...overrides,
+  };
+}
+
+function channelPage(
+  items: Channel[],
+  total = items.length,
+): PageResult<Channel> {
+  return { items, total, page: 1, page_size: 100 };
+}
+
 function fullPage(prefix: string): LogItem[] {
   return Array.from({ length: 20 }, (_, index) =>
     logItem({ id: index + 1, model_name: `${prefix}${index + 1}` }),
@@ -176,6 +215,23 @@ function mockUsageLogs(
     }
   }
   apiMock.__config.getUsageLogs = mock;
+  return mock;
+}
+
+function mockChannelNames(
+  ...results: Array<Promise<unknown> | Error | unknown>
+): jest.Mock {
+  const mock = jest.fn();
+  for (const result of results) {
+    if (result instanceof Error) {
+      mock.mockRejectedValueOnce(result);
+    } else if (result instanceof Promise) {
+      mock.mockReturnValueOnce(result);
+    } else {
+      mock.mockResolvedValueOnce(result);
+    }
+  }
+  apiMock.__config.getChannels = mock;
   return mock;
 }
 
@@ -270,7 +326,17 @@ beforeEach(() => {
   jest.useFakeTimers();
   apiMock.__clients.length = 0;
   storageMock.__store.clear();
-  apiMock.__config.getUsageLogs = () => Promise.resolve(page([]) as never);
+  apiMock.__config.getUsageLogs = jest.fn(() =>
+    Promise.resolve(page([]) as never),
+  );
+  apiMock.__config.getChannels = jest.fn(() =>
+    Promise.resolve({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 100,
+    } as never),
+  );
 });
 
 afterEach(() => {
@@ -867,9 +933,9 @@ test('缺失字段回退到未知模型/未知令牌/短横线，零耗时不编
 
 test.each([
   {
-    case: '优先显示非空渠道名',
+    case: '优先显示日志里的非空渠道名并带上数字 ID',
     item: logItem({ channel: 12, channel_name: '主渠道' }),
-    expected: '主渠道',
+    expected: '主渠道 (#12)',
   },
   {
     case: '渠道名为空时显示数字 ID',
@@ -880,6 +946,11 @@ test.each([
     case: '渠道名仅为空白时显示数字 ID',
     item: logItem({ channel: 12, channel_name: '   ' }),
     expected: '#12',
+  },
+  {
+    case: '缺少渠道 ID 时只显示渠道名',
+    item: logItem({ channel: undefined, channel_name: '主渠道' }),
+    expected: '主渠道',
   },
   {
     case: '缺少渠道 ID 时显示短横线',
@@ -899,7 +970,269 @@ test.each([
   expect(joinedText(tree)).toContain(`渠道 ${expected}`);
   // 渠道展示只使用当前日志响应，不增加渠道列表请求或自动翻页。
   expect(mountClient().getUsageLogs).toHaveBeenCalledTimes(1);
+  expect(apiMock.__config.getChannels).not.toHaveBeenCalled();
   expect(apiMock.__clients).toHaveLength(1);
+});
+
+test('管理员拉一次渠道名（第 1 页 100 条）并把数字 ID 映射成 name (#id)', async () => {
+  mockUsageLogs(
+    page([logItem({ id: 1, channel: 12, channel_name: '' })]),
+  );
+  const names = mockChannelNames(
+    channelPage([channel({ id: 12, name: '生产' })]),
+  );
+  const tree = render(
+    <UsageLogsScreen
+      session={session}
+      status={status}
+      canManageChannels
+    />,
+  );
+  await flush();
+
+  expect(names).toHaveBeenCalledTimes(1);
+  expect(names).toHaveBeenCalledWith(1, 100);
+  expect(apiMock.__config.getUsageLogs).toHaveBeenCalledTimes(1);
+  expect(apiMock.__config.getUsageLogs).toHaveBeenCalledWith(1, 20, {
+    model_name: undefined,
+    token_name: undefined,
+  });
+  const text = joinedText(tree);
+  expect(text).toContain('生产 (#12)');
+  expect(text).not.toContain('sk-channel-secret-123456');
+
+  // 渠道名缓存只存 id/name 对，任何明文 key 都不落盘。
+  const raw = storageMock.__store.get(channelNamesCacheKey(accountIdOf(session)));
+  expect(raw).toBeTruthy();
+  expect(raw).not.toContain('sk-channel-secret-123456');
+  expect(raw).not.toContain('"key"');
+  const cached = JSON.parse(raw as string) as {
+    savedAt: number;
+    data: unknown;
+  };
+  expect(cached.data).toEqual([{ id: 12, name: '生产' }]);
+});
+
+test('日志自带的 channel_name 优先于拉到的渠道名', async () => {
+  mockUsageLogs(
+    page([logItem({ id: 1, channel: 12, channel_name: '日志渠道' })]),
+  );
+  mockChannelNames(channelPage([channel({ id: 12, name: '渠道表名称' })]));
+  const tree = render(
+    <UsageLogsScreen
+      session={session}
+      status={status}
+      canManageChannels
+    />,
+  );
+  await flush();
+
+  const text = joinedText(tree);
+  expect(text).toContain('日志渠道 (#12)');
+  expect(text).not.toContain('渠道表名称');
+});
+
+test('缓存里的渠道名先渲染，不等待唯一的网络刷新请求', async () => {
+  await writeCache(channelNamesCacheKey(accountIdOf(session)), [
+    { id: 12, name: '缓存渠道' },
+  ]);
+  mockUsageLogs(
+    page([logItem({ id: 1, channel: 12, channel_name: '' })]),
+  );
+  const pending = deferred<PageResult<Channel>>();
+  const names = mockChannelNames(pending.promise);
+  const tree = render(
+    <UsageLogsScreen
+      session={session}
+      status={status}
+      canManageChannels
+    />,
+  );
+  await flush();
+  await flush();
+
+  expect(names).toHaveBeenCalledTimes(1);
+  expect(names).toHaveBeenCalledWith(1, 100);
+  expect(joinedText(tree)).toContain('缓存渠道 (#12)');
+
+  await ReactTestRenderer.act(async () => {
+    pending.resolve(channelPage([channel({ id: 12, name: '新渠道' })]));
+  });
+  const text = joinedText(tree);
+  expect(text).toContain('新渠道 (#12)');
+  expect(text).not.toContain('缓存渠道 (#12)');
+
+  const raw = storageMock.__store.get(channelNamesCacheKey(accountIdOf(session)));
+  expect(raw).toContain('新渠道');
+});
+
+test('非管理员不发任何渠道名请求，日志只显示 #id', async () => {
+  mockUsageLogs(
+    page([logItem({ id: 1, channel: 12, channel_name: '' })]),
+  );
+  const names = mockChannelNames(
+    channelPage([channel({ id: 12, name: '生产' })]),
+  );
+  const tree = render();
+
+  await flush();
+
+  const text = joinedText(tree);
+  expect(text).toContain('渠道 #12');
+  expect(text).not.toContain('生产 (#12)');
+  expect(names).not.toHaveBeenCalled();
+  expect(mountClient().getChannels).not.toHaveBeenCalled();
+  expect(apiMock.__clients).toHaveLength(1);
+});
+
+test.each([
+  ['普通错误', new Error('channel names unavailable')],
+  ['429 限流', new RateLimitError(15_000)],
+  ['403 无权限', new PermissionError(403, '需要管理员权限')],
+])('渠道名请求失败（%s）被静默忽略，日志照常加载', async (_label, failure) => {
+  mockUsageLogs(
+    page([
+      logItem({
+        id: 1,
+        model_name: '日志照常加载',
+        channel: 12,
+        channel_name: '',
+      }),
+    ]),
+  );
+  mockChannelNames(failure);
+  const tree = render(
+    <UsageLogsScreen
+      session={session}
+      status={status}
+      canManageChannels
+    />,
+  );
+  await flush();
+
+  const text = joinedText(tree);
+  expect(text).toContain('日志照常加载');
+  expect(text).toContain('渠道 #12');
+  expect(
+    tree.root.findAllByProps({ testID: 'logs-error' }),
+  ).toHaveLength(0);
+  expect(
+    tree.root.findAllByProps({ testID: 'logs-notice' }),
+  ).toHaveLength(0);
+  expect(
+    tree.root.findAllByProps({ testID: 'logs-empty' }),
+  ).toHaveLength(0);
+});
+
+test('管理员挂载只发一次渠道名请求，翻页、刷新和搜索都不重发', async () => {
+  const firstPage = Array.from({ length: 20 }, (_, index) =>
+    logItem({
+      id: index + 1,
+      model_name: `模型${index + 1}`,
+      channel: 12,
+      channel_name: '',
+    }),
+  );
+  mockUsageLogs(
+    page(firstPage, 40),
+    page([logItem({ id: 21, model_name: '第二页', channel: 12, channel_name: '' })], 40),
+    page([logItem({ id: 30, model_name: '刷新结果', channel: 12, channel_name: '' })], 1),
+    page([logItem({ id: 31, model_name: '搜索结果', channel: 12, channel_name: '' })], 1),
+  );
+  const names = mockChannelNames(
+    channelPage([channel({ id: 12, name: '生产' })]),
+  );
+  const tree = render(
+    <UsageLogsScreen
+      session={session}
+      status={status}
+      canManageChannels
+    />,
+  );
+  await flush();
+
+  expect(names).toHaveBeenCalledTimes(1);
+  expect(names).toHaveBeenCalledWith(1, 100);
+  expect(joinedText(tree)).toContain('生产 (#12)');
+
+  await press(tree, '加载更多');
+  expect(mountClient().getUsageLogs).toHaveBeenCalledTimes(2);
+  expect(names).toHaveBeenCalledTimes(1);
+
+  await refresh(tree);
+  expect(mountClient().getUsageLogs).toHaveBeenCalledTimes(3);
+  expect(names).toHaveBeenCalledTimes(1);
+  expect(joinedText(tree)).toContain('刷新结果');
+  expect(joinedText(tree)).toContain('生产 (#12)');
+
+  await type(tree, 'logs-model-query', 'gpt');
+  await advance(500);
+  expect(apiMock.__config.getUsageLogs).toHaveBeenCalledTimes(4);
+  expect(names).toHaveBeenCalledTimes(1);
+  expect(joinedText(tree)).toContain('生产 (#12)');
+});
+
+test('管理员卸载/切换账号会中断旧作用域的渠道名请求', async () => {
+  const oldNames = deferred<PageResult<Channel>>();
+  const other: StoredSession = {
+    ...session,
+    baseUrl: 'https://other.example',
+    user: { ...selfUser, id: 8 },
+  };
+  const newNames = deferred<PageResult<Channel>>();
+  mockUsageLogs(
+    page([logItem({ id: 1, channel: 12, channel_name: '' })]),
+    page([logItem({ id: 2, channel: 12, channel_name: '' })]),
+  );
+  const names = mockChannelNames(oldNames.promise, newNames.promise);
+  const tree = render(
+    <UsageLogsScreen
+      session={session}
+      status={status}
+      canManageChannels
+    />,
+  );
+  await flush();
+
+  const oldNamesClient = apiMock.__clients.find(
+    entry => entry.getChannels.mock.calls.length > 0,
+  );
+  expect(oldNamesClient).toBeDefined();
+  expect(oldNamesClient?.signal?.aborted).toBe(false);
+
+  await ReactTestRenderer.act(async () => {
+    tree.update(
+      <UsageLogsScreen
+        session={other}
+        status={status}
+        canManageChannels
+      />,
+    );
+  });
+
+  expect(oldNamesClient?.signal?.aborted).toBe(true);
+  expect(names).toHaveBeenCalledTimes(2);
+
+  await ReactTestRenderer.act(async () => {
+    newNames.resolve(channelPage([channel({ id: 12, name: '新站渠道' })]));
+  });
+  await ReactTestRenderer.act(async () => {
+    oldNames.resolve(channelPage([channel({ id: 12, name: '旧站渠道' })]));
+  });
+
+  const text = joinedText(tree);
+  expect(text).toContain('新站渠道 (#12)');
+  expect(text).not.toContain('旧站渠道');
+
+  const newNamesClient = apiMock.__clients.find(
+    entry =>
+      entry.baseUrl === other.baseUrl && entry.getChannels.mock.calls.length > 0,
+  );
+  expect(newNamesClient?.signal?.aborted).toBe(false);
+  await ReactTestRenderer.act(async () => {
+    tree.unmount();
+  });
+  expect(newNamesClient?.signal?.aborted).toBe(true);
 });
 
 test('formatUseTime 保留两位小数并区分零/缺值', () => {

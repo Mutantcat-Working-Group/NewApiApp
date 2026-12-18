@@ -125,8 +125,9 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
-function channelLabel(channel: Channel): string {
-  return channel.name || `渠道 #${channel.id}`;
+export function channelLabel(channel: Pick<Channel, 'id' | 'name'>): string {
+  const name = channel.name?.trim();
+  return name ? `${name} (#${channel.id})` : `渠道 #${channel.id}`;
 }
 
 /** 追加时按 id 去重：翻页间隙新建或删除会让列表错位。 */
@@ -773,7 +774,7 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
         current.id === editing.id ? { ...current, ...local } : current,
       ),
     );
-    setFeedback(`已保存「${values.name}」`);
+    setFeedback(`已保存「${channelLabel({ id: editing.id, name: values.name })}」`);
   }
 
   const hasMore = items.length > 0 && items.length < total;
@@ -1003,9 +1004,18 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
             testID={`channel-card-${item.id}`}
           >
             <View style={styles.cardHead}>
-              <Text style={styles.cardName} numberOfLines={1}>
-                {channelLabel(item)}
-              </Text>
+              <View style={styles.cardTitle}>
+                <Text style={styles.cardName} numberOfLines={1}>
+                  {item.name?.trim() || '未命名渠道'}
+                </Text>
+                <Text
+                  style={styles.channelId}
+                  numberOfLines={1}
+                  testID={`channel-id-${item.id}`}
+                >
+                  #{item.id}
+                </Text>
+              </View>
               <View
                 style={[
                   styles.badge,
@@ -1293,13 +1303,34 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: spacing.sm,
   },
-  cardName: {
+  cardTitle: {
     flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  cardName: {
+    flexShrink: 1,
     fontSize: 15,
     fontWeight: '600',
     color: colors.text,
   },
+  channelId: {
+    flexShrink: 0,
+    overflow: 'hidden',
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border,
+    backgroundColor: colors.background,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.textSecondary,
+  },
   badge: {
+    flexShrink: 0,
     borderRadius: radius.sm,
     paddingHorizontal: spacing.sm,
     paddingVertical: 2,

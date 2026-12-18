@@ -128,7 +128,11 @@ function MobileDashboard(props: DashboardScreenProps) {
           // 日志页同理：分页、搜索防抖、限流回退都在组件内部，
           // 打开这个 tab 只发一次第 1 页请求。
           return (
-            <UsageLogsScreen session={props.session} status={props.status} />
+            <UsageLogsScreen
+              session={props.session}
+              status={props.status}
+              canManageChannels={showChannels}
+            />
           );
         }
         // 渠道页只有管理员看得到（标签栏已经按角色过滤），

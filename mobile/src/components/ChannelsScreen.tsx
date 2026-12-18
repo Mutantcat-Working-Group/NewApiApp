@@ -219,9 +219,31 @@ function degradedText(
  *   只能说“刷新成功后会出现在列表里”；
  * - failed：刷新失败，原因另有横幅，回执照样只承诺它确实建成了。
  */
-function createFeedback(name: string, outcome: LoadOutcome): string {
+function matchingCreatedChannel(
+  name: string,
+  items: readonly Channel[],
+): Pick<Channel, 'id' | 'name'> | null {
+  const target = name.trim();
+  let match: Pick<Channel, 'id' | 'name'> | null = null;
+  for (const item of items) {
+    if (item.name?.trim() !== target) {
+      continue;
+    }
+    // 重名时取最大 ID：新建的渠道通常是最新的一条。
+    if (!match || item.id > match.id) {
+      match = { id: item.id, name: item.name };
+    }
+  }
+  return match;
+}
+
+function createFeedback(
+  name: string,
+  outcome: LoadOutcome,
+  created: Pick<Channel, 'id' | 'name'> | null = null,
+): string {
   if (outcome === 'loaded') {
-    return `已创建渠道「${name}」`;
+    return `已创建渠道「${created ? channelLabel(created) : name}」`;
   }
   if (outcome === 'degraded') {
     return `已创建渠道「${name}」，列表暂未刷新（显示的是缓存数据），刷新成功后会出现在列表里`;
@@ -747,7 +769,11 @@ export default function ChannelsScreen({ session }: ChannelsScreenProps) {
       if (scopeRef.current !== target || outcome === 'stale') {
         return;
       }
-      setFeedback(createFeedback(values.name, outcome));
+      const created =
+        outcome === 'loaded'
+          ? matchingCreatedChannel(values.name, itemsRef.current)
+          : null;
+      setFeedback(createFeedback(values.name, outcome, created));
       return;
     }
 

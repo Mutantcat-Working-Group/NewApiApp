@@ -1435,7 +1435,7 @@ test('状态 3 显示为「自动禁用」，状态 2 仍是「禁用」', async
   expect(texts).toContain('自动禁用');
 });
 
-test('新建成功后反馈已创建渠道，并仍然只刷新第 1 页', async () => {
+test('新建成功后反馈带上新渠道的 ID，并仍然只刷新第 1 页', async () => {
   mockChannelsPage(page([]), page([channel({ id: 11, name: '新渠道' })], 1));
   const screen = render();
   await flush();
@@ -1443,10 +1443,43 @@ test('新建成功后反馈已创建渠道，并仍然只刷新第 1 页', async
   await fillCreateForm(screen);
   await pressTestId(screen, 'channel-form-submit');
 
-  expect(joinedText(screen)).toContain('已创建渠道「新渠道」');
+  expect(joinedText(screen)).toContain('已创建渠道「新渠道 (#11)」');
   expect(client().createChannel).toHaveBeenCalledTimes(1);
   expect(client().getChannels).toHaveBeenCalledTimes(2);
   expect(client().getChannels).toHaveBeenLastCalledWith(1, 20);
+});
+
+test('新建成功后刷新列表里同名渠道取最大 ID 作为回执', async () => {
+  mockChannelsPage(
+    page([]),
+    page(
+      [
+        channel({ id: 5, name: '新渠道' }),
+        channel({ id: 12, name: '新渠道' }),
+        channel({ id: 30, name: '其它渠道' }),
+      ],
+      3,
+    ),
+  );
+  const screen = render();
+  await flush();
+
+  await fillCreateForm(screen);
+  await pressTestId(screen, 'channel-form-submit');
+
+  expect(joinedText(screen)).toContain('已创建渠道「新渠道 (#12)」');
+});
+
+test('新建成功后刷新列表里没有同名渠道时回执保持纯名称', async () => {
+  mockChannelsPage(page([]), page([channel({ id: 30, name: '其它渠道' })], 1));
+  const screen = render();
+  await flush();
+
+  await fillCreateForm(screen);
+  await pressTestId(screen, 'channel-form-submit');
+
+  expect(joinedText(screen)).toContain('已创建渠道「新渠道」');
+  expect(joinedText(screen)).not.toContain('新渠道 (#');
 });
 
 test('渠道重名的普通报错不会把页面切进无权限态', async () => {
@@ -1503,7 +1536,7 @@ test('下拉刷新会清掉上一轮的回执', async () => {
 
   await fillCreateForm(screen);
   await pressTestId(screen, 'channel-form-submit');
-  expect(joinedText(screen)).toContain('已创建渠道「新渠道」');
+  expect(joinedText(screen)).toContain('已创建渠道「新渠道 (#11)」');
 
   // 回执描述的是刷新前的列表，刷新一发起就该收起来。
   await ReactTestRenderer.act(async () => {

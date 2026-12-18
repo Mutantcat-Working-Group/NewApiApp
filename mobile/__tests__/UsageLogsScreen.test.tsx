@@ -1085,6 +1085,42 @@ test('非管理员不发任何渠道名请求，日志只显示 #id', async () =
   expect(apiMock.__clients).toHaveLength(1);
 });
 
+test('管理员权限被收回后清空缓存的渠道名，日志回退到 #id 且不再请求渠道', async () => {
+  mockUsageLogs(
+    page([logItem({ id: 1, channel: 12, channel_name: '' })]),
+  );
+  const names = mockChannelNames(
+    channelPage([channel({ id: 12, name: '生产' })]),
+  );
+  const tree = render(
+    <UsageLogsScreen
+      session={session}
+      status={status}
+      canManageChannels
+    />,
+  );
+  await flush();
+
+  expect(names).toHaveBeenCalledTimes(1);
+  expect(joinedText(tree)).toContain('生产 (#12)');
+
+  await ReactTestRenderer.act(async () => {
+    tree.update(
+      <UsageLogsScreen
+        session={session}
+        status={status}
+        canManageChannels={false}
+      />,
+    );
+  });
+
+  const text = joinedText(tree);
+  expect(text).not.toContain('生产 (#12)');
+  expect(text).toContain('渠道 #12');
+  expect(names).toHaveBeenCalledTimes(1);
+  expect(apiMock.__config.getChannels).toHaveBeenCalledTimes(1);
+});
+
 test.each([
   ['普通错误', new Error('channel names unavailable')],
   ['429 限流', new RateLimitError(15_000)],

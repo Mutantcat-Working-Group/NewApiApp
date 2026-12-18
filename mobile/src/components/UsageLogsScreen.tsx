@@ -409,11 +409,12 @@ export default function UsageLogsScreen({
   // （最多 100 条）。失败/429/403 一律静默忽略；渠道名只是锦上添花。
   // 这个 effect 只跟账号/base-url/权限走，不跟日志查询、翻页或刷新重跑。
   useEffect(() => {
+    // 权限被收回或作用域切换时先清掉旧名字：不能继续显示上一个账号/权限下的缓存。
+    setChannelNames({});
     if (!canManageChannels) {
       return;
     }
     const scopeKey = `${accountId}|${baseUrl}`;
-    setChannelNames({});
     const controller = new AbortController();
     let active = true;
     void (async () => {
